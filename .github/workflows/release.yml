@@ -29,10 +29,8 @@ jobs:
       - name: Install native toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl tar clang-16 lld-16 gcc libc6-dev git
-          sudo ln -sf /usr/bin/clang-16 /usr/local/bin/clang
-          sudo ln -sf /usr/bin/lld-16 /usr/local/bin/lld
-          sudo ln -sf /usr/bin/ld.lld-16 /usr/local/bin/ld.lld
+          sudo apt-get install -y --no-install-recommends ca-certificates curl tar clang lld gcc libc6-dev git
+          clang --version
       - name: Install Blood v${{ env.BLOOD_VERSION }}
         run: |
           curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
@@ -45,8 +43,6 @@ jobs:
           sudo ln -sf "$BLOOD_BIN" /usr/local/bin/blood
           blood --version
       - name: Build and verify release binary
-        env:
-          BLOOD_CC: /usr/bin/clang-16
         run: |
           blood pkg fetch
           mkdir -p dist/arbo

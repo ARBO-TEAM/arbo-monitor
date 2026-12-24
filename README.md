@@ -41,13 +41,13 @@ bun scripts/benchmark/run.ts --only arbo,monita --warm 60 --measure 120
 | Metric | ARBO v0.1.0 (Blood `0.0.22`) | Monita v1.3.0 (Rust) |
 | --- | ---: | ---: |
 | Linux x86-64 release binary | **9.70 MB** (`9,696,744 B`) | 13.88 MB (published) |
-| Docker image size (`inspect`) | **14.34 MB** (`14,340,224 B`) | 16.01 MB (`16,009,317 B`) |
-| Docker unpacked (`export`) | **14.37 MB** (`14,373,376 B`) | 17.02 MB (`17,024,000 B`) |
-| Start to first `/healthz` (median of 5) | **0.699 s** | 0.702 s |
+| Docker image size (`inspect`) | **14.34 MB** (`14,340,451 B`) | 16.01 MB (`16,009,317 B`) |
+| Docker unpacked (`export`) | **14.37 MB** (`14,373,888 B`) | 17.02 MB (`17,024,000 B`) |
+| Start to first `/healthz` (median of 5) | **0.699 s** | 0.701 s |
 | Checks completed per minute (of 500) | 500 (0 failed) | 500 (0 failed) |
-| CPU mean (% of 1 core) | 0.51% (median 0.59%) | **0.29%** (median 0.32%) |
-| Memory median (`docker stats`) | 29.26 MiB (max 29.35 MiB) | **5.58 MiB** (max 5.89 MiB) |
-| Resident memory (`top` RSS) | 39.36 MiB | **11.86 MiB** |
+| CPU mean (% of 1 core) | 0.54% (median 0.71%) | **0.37%** (median 0.41%) |
+| Memory median (`docker stats`) | 11.73 MiB (max 12.16 MiB) | **5.30 MiB** (max 5.71 MiB) |
+| Resident memory (`top` RSS) | 22.02 MiB (max 22.28 MiB) | **12.00 MiB** (max 12.05 MiB) |
 
 ### Scheduler micro-benchmark
 
@@ -59,7 +59,7 @@ In-process deterministic test (`sql.sqlite.Memory`, `Prober.Stub`, 500 monitors 
 
 ### Honest notes on current limits
 
-- Memory usage is higher than Monita in the pre-override Docker benchmark (`29.26 MiB` vs `5.58 MiB`). Profiling showed the idle container before login uses `7.33 MiB` (`RssAnon 7,072 kB`), and one login jumps by `+19.00 MiB` (`RssAnon 26,524 kB`). Blood `0.0.22`'s Linux runtime (`std/rt/buf.blood`) calls glibc `mallopt` to lock `M_MMAP_THRESHOLD` at `32 MiB + 64 KiB` and `M_TRIM_THRESHOLD` at `64 MiB + 128 KiB`, keeping the freed 19 MiB Argon2id matrix on the `brk` heap. `Dockerfile` and `deploy/arbo.service` now set `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072`, bypassing that override and dropping RAM across 500 active monitors in the 4-stage audit from `29.13 MiB` to `11.25 MiB` (`7.10 MiB` right after login). The table above reflects the earlier full benchmark before those env vars were added. The remaining gap (`11.25 MiB` vs `5.58 MiB`) reflects baseline runtime overhead plus `bsqlite`'s default `PRAGMA cache_size = -8192` KiB (8 MiB, 4x SQLite's standard 2 MiB); `PRAGMA cache_size = -2000` has not been benchmarked yet.
+- Memory usage dropped from `29.26 MiB` to `11.73 MiB` median (`39.36 MiB` to `22.02 MiB` RSS) after setting `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` in `Dockerfile` and `deploy/arbo.service`. Without those variables, Blood `0.0.22`'s Linux runtime (`std/rt/buf.blood`) locks glibc `M_MMAP_THRESHOLD` to `32 MiB + 64 KiB` and `M_TRIM_THRESHOLD` to `64 MiB + 128 KiB`, retaining the freed 19 MiB Argon2id login matrix on the `brk` heap (`26.37 MiB` vs `7.10 MiB` right after login in the 4-stage audit). The remaining gap (`11.73 MiB` vs `5.30 MiB`) reflects baseline runtime overhead plus `bsqlite`'s default `PRAGMA cache_size = -8192` KiB (8 MiB, 4x SQLite's standard 2 MiB); `PRAGMA cache_size = -2000` has not been benchmarked yet.
 - Blood `0.0.22` README marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited. Put ARBO behind Caddy or nginx for inbound HTTPS.
 - `pkg/http` client currently dials IPv4 only and speaks TLS 1.3 only without `skip_tls_verify`. `Prober` is isolated behind a Blood service so an audited TLS 1.2 / IPv6 adapter can plug in without changing domain code.
 - `pkg/http` `serve_on_signals` executes scheduler ticks and `/api/v1/probe/work` inline on the single-threaded reactor. Idle ticks are non-blocking and query-free.

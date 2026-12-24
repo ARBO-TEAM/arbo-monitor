@@ -12,11 +12,11 @@ For released changes, see [CHANGELOG.md](CHANGELOG.md).
 - Maintenance windows, incidents, reclassification, post-mortems, and pure Blood SMTP plus webhook alerts (`json`, `discord`, `telegram`, `telegram_bot`, `ntfy`, `pagerduty`).
 - Public bilingual (`EN` / `ID`) status pages, changelog, and bug ticket board with SEC-19/35 image sanitization and local/S3 storage.
 - Remote probe locations (`al_` tokens, `arbo probe`, quorum verdict), A4 PDF reports, scheduled emails, and streaming WAL `TRUNCATE` backups.
-- Rebranded React 19 SPA, `scratch` Docker image (~14.34 MB), CI workflow, benchmark runner, and Linux glibc memory audit (`29.13 MiB` to `11.25 MiB` under 500 active monitors).
+- Rebranded React 19 SPA, `scratch` Docker image (~14.34 MB), CI workflow, benchmark runner, and Linux glibc memory tuning (`29.26 MiB` to `11.73 MiB` median under 500 active monitors).
 
 ## Next candidates
 
-- Benchmark `PRAGMA cache_size = -2000` (2 MiB) against `bsqlite`'s default `-8192` KiB (8 MiB) to shrink active RAM further toward Monita's `5.58 MiB`.
+- Benchmark `PRAGMA cache_size = -2000` (2 MiB) against `bsqlite`'s default `-8192` KiB (8 MiB) to shrink active RAM further toward Monita's `5.30 MiB`.
 - Track Blood `0.0.22+` runtime updates for `std.crypto`, `pkg/tls`, IPv6 outbound HTTP dialing, TLS 1.2 / `skip_tls_verify` support, and peer socket addresses.
 - Offload active scheduler ticks and `/api/v1/probe/work` off the single-threaded reactor once non-blocking worker hooks are wired cleanly.
 - Expand end-to-end automated browser tests across all tabs and admin settings inside CI.
