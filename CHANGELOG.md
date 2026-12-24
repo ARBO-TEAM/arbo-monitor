@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
+Performance and footprint release cutting Docker image size by 24% and median RAM under 500 active monitors by 73.7% compared to the initial dynamic glibc build.
+
+### Changed
+
+- Switched Linux container and release binary builds (`Dockerfile`, `.github/workflows/release.yml`) to statically linked `x86_64-unknown-linux-musl` with `--opt z --lto full` (binary `9.37 MB`, Docker image `10.87 MB`, zero shared libraries).
+- Set `BLOOD_RT_NOCACHE=1` in `Dockerfile` and `deploy/arbo.service` so allocations go straight to musl `mallocng`, eliminating the redundant Blood free cache.
+- Set `PRAGMA cache_size = -1024` (1 MiB) in `init_database()` (`pkg/server/src/app.blood`) instead of `bsqlite`'s default `-8192` KiB (8 MiB).
+- Median RAM under 500 active monitors improved from `29.26 MiB` (initial glibc) / `11.73 MiB` (glibc tuned) to `7.70 MiB` (`20.07 MiB` RSS); startup median improved to `0.695 s`.
+
 ## [0.1.0] - 2026-12-24
 
 Initial release of ARBO (`arbo-monitor`), a single-binary, single-SQLite-file rewrite of [Monita v1.3.0](https://github.com/PT-Perkasa-Pilar-Utama/monita) in Blood `0.0.22`.

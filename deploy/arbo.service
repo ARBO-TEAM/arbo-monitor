@@ -7,8 +7,7 @@ Wants=network-online.target
 User=arbo
 Group=arbo
 EnvironmentFile=/etc/arbo/arbo.env
-Environment=MALLOC_MMAP_THRESHOLD_=131072
-Environment=MALLOC_TRIM_THRESHOLD_=131072
+Environment=BLOOD_RT_NOCACHE=1
 ExecStart=/usr/local/bin/arbo serve
 Restart=on-failure
 RestartSec=2

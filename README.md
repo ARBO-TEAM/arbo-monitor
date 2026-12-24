@@ -30,24 +30,30 @@ ARBO (`arbo-monitor`) is a single-binary, single-SQLite-file rewrite of [Monita 
 | :---: | :---: |
 | ![ARBO public status page light theme](assets/screenshots/05-public-status.png) | ![ARBO public status page dark theme](assets/screenshots/06-public-status-dark.png) |
 
-## Benchmark: ARBO v0.1.0 vs Monita v1.3.0
+## Benchmark: ARBO v0.1.1 vs Monita v1.3.0
 
-Both tools ran sequentially on the same machine under Docker `27.3.1 linux/x86_64`, checking **500 HTTP endpoints every 60 seconds** against `nginx:1.29-alpine` (`--warm 60 --measure 120`, 11 samples, 5 container restarts). Check counts come from nginx's own access log. Reproduce with:
+Both tools ran on the same machine under Docker `27.3.1 linux/x86_64`, checking **500 HTTP endpoints every 60 seconds** against `nginx:1.29-alpine` (`--warm 60 --measure 120`, 11 samples, 5 container restarts). Check counts come from nginx's own access log. Reproduce with:
 
 ```sh
 bun scripts/benchmark/run.ts --only arbo,monita --warm 60 --measure 120
 ```
 
-| Metric | ARBO v0.1.0 (Blood `0.0.22`) | Monita v1.3.0 (Rust) |
+| Metric | ARBO v0.1.1 (Blood `0.0.22`, static musl) | Monita v1.3.0 (Rust) |
 | --- | ---: | ---: |
-| Linux x86-64 release binary | **9.70 MB** (`9,696,744 B`) | 13.88 MB (published) |
-| Docker image size (`inspect`) | **14.34 MB** (`14,340,451 B`) | 16.01 MB (`16,009,317 B`) |
-| Docker unpacked (`export`) | **14.37 MB** (`14,373,888 B`) | 17.02 MB (`17,024,000 B`) |
-| Start to first `/healthz` (median of 5) | **0.699 s** | 0.701 s |
+| Linux x86-64 release binary | **9.37 MB** (`9,368,592 B`, static) | 13.88 MB (published) |
+| Docker image size (`inspect`) | **10.87 MB** (`10,873,939 B`) | 16.01 MB (`16,009,317 B`) |
+| Docker unpacked (`export`) | **10.90 MB** (`10,900,992 B`) | 17.02 MB (`17,024,000 B`) |
+| Start to first `/healthz` (median of 5) | **0.695 s** | 0.701 s |
 | Checks completed per minute (of 500) | 500 (0 failed) | 500 (0 failed) |
-| CPU mean (% of 1 core) | 0.54% (median 0.71%) | **0.37%** (median 0.41%) |
-| Memory median (`docker stats`) | 11.73 MiB (max 12.16 MiB) | **5.30 MiB** (max 5.71 MiB) |
-| Resident memory (`top` RSS) | 22.02 MiB (max 22.28 MiB) | **12.00 MiB** (max 12.05 MiB) |
+| CPU mean (% of 1 core) | 0.63% (median 0.55%) | **0.37%** (median 0.41%) |
+| Memory median (`docker stats`) | 7.70 MiB (max 8.38 MiB) | **5.30 MiB** (max 5.71 MiB) |
+| Resident memory (`top` RSS) | 20.07 MiB (max 20.30 MiB) | **12.00 MiB** (max 12.05 MiB) |
+
+Optimization progression for ARBO under the same 500-monitor workload:
+
+- Initial dynamic glibc build: `29.26 MiB` median (`39.36 MiB` RSS), `14.34 MB` image
+- glibc with `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072`: `11.73 MiB` median (`22.02 MiB` RSS), `14.34 MB` image
+- Static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, and `PRAGMA cache_size = -1024`: **`7.70 MiB` median (`20.07 MiB` RSS), `10.87 MB` image**
 
 ### Scheduler micro-benchmark
 
@@ -59,7 +65,7 @@ In-process deterministic test (`sql.sqlite.Memory`, `Prober.Stub`, 500 monitors 
 
 ### Honest notes on current limits
 
-- Memory usage dropped from `29.26 MiB` to `11.73 MiB` median (`39.36 MiB` to `22.02 MiB` RSS) after setting `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` in `Dockerfile` and `deploy/arbo.service`. Without those variables, Blood `0.0.22`'s Linux runtime (`std/rt/buf.blood`) locks glibc `M_MMAP_THRESHOLD` to `32 MiB + 64 KiB` and `M_TRIM_THRESHOLD` to `64 MiB + 128 KiB`, retaining the freed 19 MiB Argon2id login matrix on the `brk` heap (`26.37 MiB` vs `7.10 MiB` right after login in the 4-stage audit). The remaining gap (`11.73 MiB` vs `5.30 MiB`) reflects baseline runtime overhead plus `bsqlite`'s default `PRAGMA cache_size = -8192` KiB (8 MiB, 4x SQLite's standard 2 MiB); `PRAGMA cache_size = -2000` has not been benchmarked yet.
+- Memory usage is `7.70 MiB` median (`20.07 MiB` RSS) vs Monita's `5.30 MiB` (`12.00 MiB` RSS) under 500 active monitors. Switching to static `x86_64-unknown-linux-musl` (`--opt z`), setting `BLOOD_RT_NOCACHE=1` (bypassing Blood's slab cache in favor of musl `mallocng`), and setting `PRAGMA cache_size = -1024` (1 MiB instead of `bsqlite`'s 8 MiB default) cut median RAM by 73.7% (`29.26 MiB` to `7.70 MiB`) and Docker image size by 32.1% vs Monita (`10.87 MB` vs `16.01 MB`). The remaining ~`2.4 MiB` gap reflects Blood `0.0.22`'s idle baseline (~`5.57 MiB` vs Monita's ~`2.80 MiB`) and `~744–816 kB` main stack vs Monita's `52 kB`.
 - Blood `0.0.22` README marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited. Put ARBO behind Caddy or nginx for inbound HTTPS.
 - `pkg/http` client currently dials IPv4 only and speaks TLS 1.3 only without `skip_tls_verify`. `Prober` is isolated behind a Blood service so an audited TLS 1.2 / IPv6 adapter can plug in without changing domain code.
 - `pkg/http` `serve_on_signals` executes scheduler ticks and `/api/v1/probe/work` inline on the single-threaded reactor. Idle ticks are non-blocking and query-free.

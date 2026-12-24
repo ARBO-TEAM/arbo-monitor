@@ -131,6 +131,7 @@ pub layer ArboApp(move state: arbo.server.state.AppState): http.App needs { sql.
 pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    sql.sqlite.Sqlite.pragma_exec("cache_size = -1024")?
     let applied = arbo.server.schema.apply_init()?
     arbo.server.settings.seed_defaults()?
     applied

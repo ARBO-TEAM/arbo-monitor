@@ -65,7 +65,7 @@ test "healthz reports ok, pending outbox count, and 503 when scheduler lags" {
             assert b0.db == "ok"
             assert b0.scheduler_lag_s == 0
             assert b0.outbox_pending == .Some(0)
-            assert b0.version == "0.1.0"
+            assert b0.version == "0.1.1"
             assert r0.header("vary") == .Some("accept-encoding")
             assert r0.header("x-content-type-options") == .Some("nosniff")
             assert r0.header("referrer-policy") == .Some("same-origin")

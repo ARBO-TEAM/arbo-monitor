@@ -29,7 +29,7 @@ jobs:
       - name: Install native toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl tar clang lld gcc libc6-dev git
+          sudo apt-get install -y --no-install-recommends ca-certificates curl tar clang lld gcc libc6-dev musl musl-dev musl-tools git
           clang --version
       - name: Install Blood v${{ env.BLOOD_VERSION }}
         run: |
@@ -46,7 +46,7 @@ jobs:
         run: |
           blood pkg fetch
           mkdir -p dist/arbo
-          blood build arbo.server.main -o dist/arbo/arbo --release --opt s --lto full
+          blood build arbo.server.main -o dist/arbo/arbo --target x86_64-unknown-linux-musl --release --opt z --lto full
           strip dist/arbo/arbo
           dist/arbo/arbo --version
           TAG_VER="${GITHUB_REF_NAME#v}"
