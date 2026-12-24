@@ -1,0 +1,75 @@
+namespace arbo.core.token
+
+priv fn sha256_bytes(token: str) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let raw = std.bytes.of_str(token)
+    std.crypto.Sha256.update(mut h, raw.view_of())
+    std.crypto.Sha256.finish(mut h)
+}
+
+/// SHA-256 as lowercase hex (64 characters). The only form a secret token is stored in.
+pub fn hash(token: str) -> str {
+    std.enc.hex_32(sha256_bytes(token))
+}
+
+/// Constant-time comparison of two secret tokens over their fixed 32-byte SHA-256 digests.
+pub fn hash_eq(a: str, b: str) -> bool {
+    let da = sha256_bytes(a)
+    let db = sha256_bytes(b)
+    std.crypto.ct_eq(da, db)
+}
+
+/// RFC 4648 base32 in lowercase, without padding.
+pub fn base32_lower(bytes: [u8]) -> str {
+    std.text.ascii_lower_str(std.enc.base32_str(bytes, .StandardNoPad))
+}
+
+/// 128 bits of entropy encoded as 26 lowercase base32 characters.
+pub fn token_from_entropy(bytes: [u8; 16]) -> str {
+    base32_lower(bytes)
+}
+
+/// Little-endian `u64` modulo `max(n, 1)` for spreading offsets. Not for secrets.
+pub fn random_below_from(bytes: [u8; 8], n: u64) -> u64 {
+    if n <= 1 {
+        return 0
+    }
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (bytes[i].to_u64() << (i * 8))
+    }
+    v % n
+}
+
+/// Leading prefix up to `count` bytes without splitting a UTF-8 code point.
+pub fn prefix_of(token: str, count: u64) -> str {
+    let len = token.len()
+    let cap = if count < len { count } else { len }
+    let end = std.text.floor_char_boundary(token, cap)
+    if std.text.get_view(token, 0, end) is .Some(v) {
+        let out = std.text.with_capacity(end)
+        out.push(v)
+        out
+    } else {
+        ""
+    }
+}
+
+/// Trailing suffix up to `count` bytes without splitting a UTF-8 code point.
+pub fn tail_of(token: str, count: u64) -> str {
+    let len = token.len()
+    let raw_start = if count >= len { 0 } else { len - count }
+    let start = loop (i: u64 = raw_start) {
+        if i >= len || std.text.is_char_boundary(token, i) {
+            break i
+        }
+        continue(i + 1)
+    }
+    if std.text.get_view(token, start, len) is .Some(v) {
+        let out = std.text.with_capacity(len - start)
+        out.push(v)
+        out
+    } else {
+        ""
+    }
+}

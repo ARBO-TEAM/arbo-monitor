@@ -1,0 +1,543 @@
+namespace arbo.server.checks.series
+
+/// Aggregated chart and totals returned for one monitor or heartbeat detail page.
+@derive(Show)
+pub struct Series {
+    pub chart: arbo.server.checks.chart.Chart
+    pub range: arbo.server.checks.chart.Range
+    pub total: i64
+    pub ok: i64
+    pub mean_ms: Option<i64>
+}
+
+/// Project-wide state summary for one source kind (monitors or heartbeats).
+@derive(Eq, Show)
+pub struct SourceSummary {
+    pub total: i64
+    pub kind: str
+    pub text: str
+    pub watched: Vec<(i64, i64)>
+}
+
+priv fn spans_to_pairs(spans: [arbo.server.incidents.Span]) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        out.push((spans[i].start, spans[i].end))
+    }
+    out
+}
+
+priv fn live_down_pairs(
+    intervals: std.Map<arbo.server.incidents.ItemRef, Vec<arbo.server.incidents.Span>>,
+    live_keys: [arbo.server.incidents.ItemRef],
+    kind: arbo.core.incidents.SourceKind,
+) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for i in 0..live_keys.len() {
+        let key = live_keys[i]
+        if key.kind != kind {
+            continue
+        }
+        if intervals.get_view(key) is .Some(list) {
+            for j in 0..list.len() {
+                out.push((list[j].start, list[j].end))
+            }
+        }
+    }
+    out
+}
+
+priv fn raw_to_buckets(rows: [arbo.server.checks.store.RawBucketRow]) -> Vec<arbo.server.checks.chart.Bucket> {
+    let out: Vec<arbo.server.checks.chart.Bucket> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.b < 0 {
+            continue
+        }
+        out.push(arbo.server.checks.chart.Bucket {
+            index: r.b.to_u64(),
+            total: r.total,
+            ok: r.good,
+            avg_ms: r.avg_ms,
+        })
+    }
+    out
+}
+
+priv fn month_buckets(
+    is_monitor: bool,
+    id: i64,
+    w: arbo.server.checks.chart.Window,
+    now: i64,
+) -> Vec<arbo.server.checks.chart.Bucket> needs { sql.Db } fails { sql.Error } {
+    if w.buckets == 0 {
+        return []
+    }
+    let days: Vec<str> = Vec.with_capacity(w.buckets)
+    for i in 0..w.buckets {
+        let t = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+        days.push(arbo.core.time.day(t))
+    }
+    let kind_str = if is_monitor { "monitor" } else { "heartbeat" }
+    let daily = arbo.server.checks.store.daily_buckets(kind_str, id, days[0], w.buckets.to_i64())?
+    let out: Vec<arbo.server.checks.chart.Bucket> = []
+    for i in 0..daily.len() {
+        let row = daily[i]
+        let found_idx: Option<u64> = for j in 0..days.len() {
+            if days[j] == row.day {
+                break .Some(j)
+            }
+        } else {
+            .None
+        }
+        if found_idx is .Some(idx) && idx + 1 < w.buckets {
+            out.push(arbo.server.checks.chart.Bucket {
+                index: idx,
+                total: row.checks_total,
+                ok: row.checks_ok,
+                avg_ms: row.avg_latency_ms,
+            })
+        }
+    }
+    let today = arbo.core.time.day_start(now)
+    let raw = if is_monitor {
+        arbo.server.checks.store.check_buckets(id, today, 86_400, 1)?
+    } else {
+        arbo.server.checks.store.ping_buckets(id, today, 86_400, 1)?
+    }
+    let today_idx = w.buckets - 1
+    for i in 0..raw.len() {
+        let r = raw[i]
+        out.push(arbo.server.checks.chart.Bucket {
+            index: today_idx,
+            total: r.total,
+            ok: r.good,
+            avg_ms: r.avg_ms,
+        })
+    }
+    out
+}
+
+priv fn build_series(
+    move chart: arbo.server.checks.chart.Chart,
+    range: arbo.server.checks.chart.Range,
+    buckets: [arbo.server.checks.chart.Bucket],
+) -> Series {
+    let total: i64 = 0
+    let ok: i64 = 0
+    let weight: i64 = 0
+    let weighted_sum: i64 = 0
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        total = std.i64.saturating_add(total, b.total)
+        ok = std.i64.saturating_add(ok, b.ok)
+        if b.avg_ms is .Some(v) {
+            weight = std.i64.saturating_add(weight, b.total)
+            weighted_sum = std.i64.saturating_add(weighted_sum, std.i64.saturating_mul(v, b.total))
+        }
+    }
+    let mean_ms: Option<i64> = if weight > 0 { .Some(weighted_sum / weight) } else { .None }
+    Series { chart, range, total, ok, mean_ms }
+}
+
+/// Reads bucketed history for one monitor and lays out its chart.
+pub fn monitor_series(
+    m: arbo.server.checks.Monitor,
+    range: arbo.server.checks.chart.Range,
+    now: i64,
+    off: i64,
+) -> Series needs { sql.Db } fails { sql.Error } {
+    let w = arbo.server.checks.chart.Window.new(range, now, off)
+    let buckets = match range {
+        .Month => month_buckets(true, m.id, w, now)?,
+        _ => raw_to_buckets(arbo.server.checks.store.check_buckets(m.id, w.from, w.step, w.buckets.to_i64())?.view_of()),
+    }
+    let w_end = w.end()
+    let down = spans_to_pairs(
+        arbo.server.incidents.history_spans(
+            arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id },
+            w.from,
+            w_end,
+            now,
+        )?.view_of(),
+    )
+    let windows = arbo.server.maintenance.spans(.Monitor, m.id, w.from, w_end)?
+    let step_i = if w.step < 1 { 1i64 } else { w.step }
+    let gap_raw = m.interval_s / step_i
+    let max_gap: u64 = (if gap_raw < 1 { 1i64 } else { gap_raw }).to_u64() + 1
+    let chart = arbo.server.checks.chart.latency(
+        range,
+        w,
+        buckets.view_of(),
+        max_gap,
+        m.created_at,
+        now,
+        down.view_of(),
+    )
+    chart.held = arbo.server.checks.chart.held(w, now, windows.view_of())
+    build_series(chart, range, buckets.view_of())
+}
+
+/// Reads bucketed history for one heartbeat and lays out its chart.
+pub fn heartbeat_series(
+    hb: arbo.server.checks.Heartbeat,
+    range: arbo.server.checks.chart.Range,
+    now: i64,
+    off: i64,
+) -> Series needs { sql.Db } fails { sql.Error } {
+    let w = arbo.server.checks.chart.Window.new(range, now, off)
+    let buckets = match range {
+        .Month => month_buckets(false, hb.id, w, now)?,
+        _ => raw_to_buckets(arbo.server.checks.store.ping_buckets(hb.id, w.from, w.step, w.buckets.to_i64())?.view_of()),
+    }
+    let w_end = w.end()
+    let down = spans_to_pairs(
+        arbo.server.incidents.history_spans(
+            arbo.server.incidents.ItemRef { kind: .Heartbeat, id: hb.id },
+            w.from,
+            w_end,
+            now,
+        )?.view_of(),
+    )
+    let windows = arbo.server.maintenance.spans(.Heartbeat, hb.id, w.from, w_end)?
+    let chart = arbo.server.checks.chart.pings(
+        range,
+        w,
+        buckets.view_of(),
+        hb.created_at,
+        now,
+        down.view_of(),
+    )
+    chart.held = arbo.server.checks.chart.held(w, now, windows.view_of())
+    build_series(chart, range, buckets.view_of())
+}
+
+priv fn contains_id(ids: [i64], target: i64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the 24-hour overview chart for one project (viewer pins come first).
+pub fn project_overview_chart(
+    project_id: i64,
+    viewer: Option<i64>,
+    now: i64,
+    off: i64,
+) -> arbo.server.checks.chart.OverviewChart needs { sql.Db } fails { sql.Error } {
+    let w = arbo.server.checks.chart.Window.new(.Day, now, off)
+    let states = arbo.server.incidents.team_states_for(project_id, now)?
+    let intervals = arbo.server.incidents.history_intervals(project_id, w.from, now)?
+    let monitors = arbo.server.checks.list_monitors(project_id)?
+    let beats = arbo.server.checks.list_heartbeats(project_id)?
+    let pinned_m = arbo.server.checks.pin_ids(viewer, project_id, .Monitor)?
+    let pinned_h = arbo.server.checks.pin_ids(viewer, project_id, .Heartbeat)?
+
+    let ms: Vec<arbo.server.checks.chart.MonitorSeries> = Vec.with_capacity(monitors.len())
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+        let state = m.state(states.get_cloned(key)).0
+        let buckets: Vec<arbo.server.checks.chart.Bucket> = if state == "paused" {
+            []
+        } else {
+            raw_to_buckets(arbo.server.checks.store.check_buckets(m.id, w.from, w.step, w.buckets.to_i64())?.view_of())
+        }
+        let down_list: Vec<(i64, i64)> = match intervals.get_cloned(key) {
+            .Some(list) => spans_to_pairs(list.view_of()),
+            .None => [],
+        }
+        ms.push(arbo.server.checks.chart.MonitorSeries {
+            id: m.id,
+            name: m.name.clone(),
+            state,
+            interval_s: m.interval_s,
+            buckets,
+            down: down_list,
+            pinned: contains_id(pinned_m.view_of(), m.id),
+        })
+    }
+
+    let bs: Vec<arbo.server.checks.chart.BeatSeries> = Vec.with_capacity(beats.len())
+    for i in 0..beats.len() {
+        let h = beats[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+        let state = h.state(states.get_cloned(key)).0
+        let buckets: Vec<arbo.server.checks.chart.Bucket> = if state == "paused" {
+            []
+        } else {
+            raw_to_buckets(arbo.server.checks.store.ping_buckets(h.id, w.from, w.step, w.buckets.to_i64())?.view_of())
+        }
+        let down_list: Vec<(i64, i64)> = match intervals.get_cloned(key) {
+            .Some(list) => spans_to_pairs(list.view_of()),
+            .None => [],
+        }
+        let since = h.last_ping_at ?? h.created_at
+        let denom_raw = std.i64.saturating_add(h.period_s, h.grace_s)
+        let denom = if denom_raw < 1 { 1i64 } else { denom_raw }
+        let due_pct = std.i64.saturating_mul(std.i64.saturating_sub(now, since), 100) / denom
+        bs.push(arbo.server.checks.chart.BeatSeries {
+            id: h.id,
+            name: h.name.clone(),
+            state,
+            buckets,
+            down: down_list,
+            due: due_pct,
+            pinned: contains_id(pinned_h.view_of(), h.id),
+        })
+    }
+    arbo.server.checks.chart.overview(w, ms, bs)
+}
+
+/// Builds the 24-hour overview chart across a page of projects (one line per project, optional beat lane).
+pub fn projects_list_chart(
+    projects: [(i64, str)],
+    pinned: [i64],
+    now: i64,
+    off: i64,
+) -> arbo.server.checks.chart.OverviewChart needs { sql.Db } fails { sql.Error } {
+    let w = arbo.server.checks.chart.Window.new(.Day, now, off)
+    let series: Vec<arbo.server.checks.chart.MonitorSeries> = Vec.with_capacity(projects.len())
+    let lanes: Vec<arbo.server.checks.chart.BeatSeries> = []
+    for pi in 0..projects.len() {
+        let proj = projects[pi]
+        let pid = proj.0
+        let pname = proj.1
+        let states = arbo.server.incidents.team_states_for(pid, now)?
+        let intervals = arbo.server.incidents.history_intervals(pid, w.from, now)?
+        let monitors = arbo.server.checks.list_monitors(pid)?
+        let beats = arbo.server.checks.list_heartbeats(pid)?
+        let live_keys: Vec<arbo.server.incidents.ItemRef> = Vec.with_capacity(monitors.len() + beats.len())
+        let state = "unknown"
+        let sum_total: Vec<i64> = Vec.with_capacity(w.buckets)
+        let sum_ok: Vec<i64> = Vec.with_capacity(w.buckets)
+        let sum_ms: Vec<i64> = Vec.with_capacity(w.buckets)
+        let sum_timed: Vec<i64> = Vec.with_capacity(w.buckets)
+        let ping_total: Vec<i64> = Vec.with_capacity(w.buckets)
+        let ping_ok: Vec<i64> = Vec.with_capacity(w.buckets)
+        for _ in 0..w.buckets {
+            sum_total.push(0)
+            sum_ok.push(0)
+            sum_ms.push(0)
+            sum_timed.push(0)
+            ping_total.push(0)
+            ping_ok.push(0)
+        }
+        let interval_s: i64 = 300
+        for mi in 0..monitors.len() {
+            let m = monitors[mi]
+            let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+            live_keys.push(key)
+            let (s, _) = m.state(states.get_cloned(key))
+            if arbo.server.checks.chart.rank(s) < arbo.server.checks.chart.rank(state) {
+                state = s.clone()
+            }
+            if m.paused_at is .Some(_) {
+                continue
+            }
+            if m.interval_s < interval_s {
+                interval_s = m.interval_s
+            }
+            let raw = arbo.server.checks.store.check_buckets(m.id, w.from, w.step, w.buckets.to_i64())?
+            for bi in 0..raw.len() {
+                let r = raw[bi]
+                if r.b < 0 || w.buckets == 0 {
+                    continue
+                }
+                let raw_idx = r.b.to_u64()
+                let idx = if raw_idx >= w.buckets { w.buckets - 1 } else { raw_idx }
+                sum_total[idx] = std.i64.saturating_add(sum_total[idx], r.total)
+                sum_ok[idx] = std.i64.saturating_add(sum_ok[idx], r.good)
+                if r.avg_ms is .Some(v) {
+                    sum_ms[idx] = std.i64.saturating_add(sum_ms[idx], std.i64.saturating_mul(v, r.total))
+                    sum_timed[idx] = std.i64.saturating_add(sum_timed[idx], r.total)
+                }
+            }
+        }
+        let beat_state = "unknown"
+        let has_active_beat = false
+        let max_due: i64 = 0
+        for hi in 0..beats.len() {
+            let h = beats[hi]
+            let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+            live_keys.push(key)
+            let (s, _) = h.state(states.get_cloned(key))
+            if arbo.server.checks.chart.rank(s) < arbo.server.checks.chart.rank(state) {
+                state = s.clone()
+            }
+            if arbo.server.checks.chart.rank(s) < arbo.server.checks.chart.rank(beat_state) {
+                beat_state = s.clone()
+            }
+            if h.paused_at is .Some(_) {
+                continue
+            }
+            has_active_beat = true
+            let since = h.last_ping_at ?? h.created_at
+            let denom_raw = std.i64.saturating_add(h.period_s, h.grace_s)
+            let denom = if denom_raw < 1 { 1i64 } else { denom_raw }
+            let d = std.i64.saturating_mul(std.i64.saturating_sub(now, since), 100) / denom
+            if d > max_due {
+                max_due = d
+            }
+            let raw = arbo.server.checks.store.ping_buckets(h.id, w.from, w.step, w.buckets.to_i64())?
+            for bi in 0..raw.len() {
+                let r = raw[bi]
+                if r.b < 0 || w.buckets == 0 {
+                    continue
+                }
+                let raw_idx = r.b.to_u64()
+                let idx = if raw_idx >= w.buckets { w.buckets - 1 } else { raw_idx }
+                ping_total[idx] = std.i64.saturating_add(ping_total[idx], r.total)
+                ping_ok[idx] = std.i64.saturating_add(ping_ok[idx], r.good)
+            }
+        }
+        let is_pinned = contains_id(pinned, pid)
+        if has_active_beat {
+            let p_buckets: Vec<arbo.server.checks.chart.Bucket> = []
+            for idx in 0..w.buckets {
+                if ping_total[idx] > 0 {
+                    p_buckets.push(arbo.server.checks.chart.Bucket {
+                        index: idx,
+                        total: ping_total[idx],
+                        ok: ping_ok[idx],
+                        avg_ms: .None,
+                    })
+                }
+            }
+            lanes.push(arbo.server.checks.chart.BeatSeries {
+                id: pid,
+                name: pname.clone(),
+                state: beat_state,
+                buckets: p_buckets,
+                down: live_down_pairs(intervals, live_keys.view_of(), .Heartbeat),
+                due: max_due,
+                pinned: is_pinned,
+            })
+        }
+        let m_buckets: Vec<arbo.server.checks.chart.Bucket> = []
+        for idx in 0..w.buckets {
+            if sum_total[idx] > 0 {
+                let avg: Option<i64> = if sum_timed[idx] > 0 {
+                    .Some(sum_ms[idx] / sum_timed[idx])
+                } else {
+                    .None
+                }
+                m_buckets.push(arbo.server.checks.chart.Bucket {
+                    index: idx,
+                    total: sum_total[idx],
+                    ok: sum_ok[idx],
+                    avg_ms: avg,
+                })
+            }
+        }
+        let all_monitors_paused = for mi in 0..monitors.len() {
+            if monitors[mi].paused_at is .None { break false }
+        } else {
+            true
+        }
+        let all_beats_paused = for hi in 0..beats.len() {
+            if beats[hi].paused_at is .None { break false }
+        } else {
+            true
+        }
+        let any_source = !monitors.is_empty() || !beats.is_empty()
+        let final_state = if any_source && all_monitors_paused && all_beats_paused {
+            "paused"
+        } else {
+            state.clone()
+        }
+        series.push(arbo.server.checks.chart.MonitorSeries {
+            id: pid,
+            name: pname.clone(),
+            state: final_state,
+            interval_s,
+            buckets: m_buckets,
+            down: live_down_pairs(intervals, live_keys.view_of(), .Monitor),
+            pinned: is_pinned,
+        })
+    }
+    arbo.server.checks.chart.overview(w, series, lanes)
+}
+
+/// Computes the 24-hour sparkline map keyed by `monitor_id` for all monitors in `project_id`.
+pub fn last_day_sparklines(
+    project_id: i64,
+    now: i64,
+) -> std.Map<i64, arbo.server.checks.chart.Day> needs { sql.Db } fails { sql.Error } {
+    let rem = std.i64.rem_floor(now, arbo.server.checks.store.SLOT_S)
+    let end = std.i64.saturating_add(std.i64.saturating_sub(now, rem), arbo.server.checks.store.SLOT_S)
+    let span = std.i64.saturating_mul(3_600, arbo.server.checks.chart.SPARK_HOURS.to_i64())
+    let from = std.i64.saturating_sub(end, span)
+    let rows = arbo.server.checks.store.project_check_buckets(
+        project_id,
+        from,
+        3_600,
+        arbo.server.checks.chart.SPARK_HOURS.to_i64(),
+    )?
+    let out: std.Map<i64, arbo.server.checks.chart.Day> = std.Map.new()
+    if rows.is_empty() {
+        return out
+    }
+    // `project_check_buckets` is sorted by `(monitor_id, b)`, so contiguous runs belong to one monitor.
+    let cur_id = rows[0].monitor_id
+    let cur_buckets: Vec<arbo.server.checks.chart.Bucket> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.monitor_id != cur_id {
+            out.insert(cur_id, arbo.server.checks.chart.day(cur_buckets.view_of()))
+            cur_buckets.clear()
+            cur_id = r.monitor_id
+        }
+        if r.b >= 0 {
+            cur_buckets.push(arbo.server.checks.chart.Bucket {
+                index: r.b.to_u64(),
+                total: r.total,
+                ok: r.good,
+                avg_ms: r.avg_ms,
+            })
+        }
+    }
+    out.insert(cur_id, arbo.server.checks.chart.day(cur_buckets.view_of()))
+    out
+}
+
+/// Computes the monitor and heartbeat summary lines for a project overview or pulse row.
+pub fn summaries(project_id: i64, now: i64) -> (SourceSummary, SourceSummary) needs { sql.Db } fails { sql.Error } {
+    let states = arbo.server.incidents.team_states_for(project_id, now)?
+    let monitors = arbo.server.checks.list_monitors(project_id)?
+    let m_states: Vec<str> = Vec.with_capacity(monitors.len())
+    let m_watched: Vec<(i64, i64)> = Vec.with_capacity(monitors.len())
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+        let (st, _) = m.state(states.get_cloned(key))
+        m_states.push(st.clone())
+        m_watched.push((m.created_at, m.paused_at ?? std.i64.MAX))
+    }
+    let beats = arbo.server.checks.list_heartbeats(project_id)?
+    let b_states: Vec<str> = Vec.with_capacity(beats.len())
+    let b_watched: Vec<(i64, i64)> = Vec.with_capacity(beats.len())
+    for i in 0..beats.len() {
+        let h = beats[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+        let (st, _) = h.state(states.get_cloned(key))
+        b_states.push(st.clone())
+        b_watched.push((h.created_at, h.paused_at ?? std.i64.MAX))
+    }
+    let m_sum = if m_states.is_empty() {
+        SourceSummary { total: 0, kind: "unknown", text: "None yet", watched: [] }
+    } else {
+        let (kind, text) = arbo.server.checks.chart.summary(m_states.view_of(), "monitor")
+        SourceSummary { total: m_states.len().to_i64(), kind, text, watched: m_watched }
+    }
+    let b_sum = if b_states.is_empty() {
+        SourceSummary { total: 0, kind: "unknown", text: "None yet", watched: [] }
+    } else {
+        let (kind, text) = arbo.server.checks.chart.summary(b_states.view_of(), "heartbeat")
+        SourceSummary { total: b_states.len().to_i64(), kind, text, watched: b_watched }
+    }
+    (m_sum, b_sum)
+}

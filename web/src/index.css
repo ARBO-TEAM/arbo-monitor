@@ -1,0 +1,201 @@
+/* ARBO's tokens on shadcn's variable names. Structure from Beaverflow; colour, type and shape
+   are ARBO's own (ARBO design tokens). Light is :root, dark is .dark;
+   /static/theme.js sets the class before the first paint. */
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("/static/fonts/inter-latin-wght.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-style: normal; font-weight: 400; font-display: swap; src: url("/static/fonts/geist-mono-latin-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-style: normal; font-weight: 500; font-display: swap; src: url("/static/fonts/geist-mono-latin-500.woff2") format("woff2"); }
+
+@theme inline {
+  --font-sans: "Inter", "SF Pro Display", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --font-heading: var(--font-sans);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-paper: var(--paper);
+  --color-code-comment: var(--code-comment);
+  --color-code-string: var(--code-string);
+  --color-code-keyword: var(--code-keyword);
+  --color-code-flag: var(--code-flag);
+  --color-link: var(--link);
+  /* State colours carry data: up, down, issue, waiting. Never the brand accent. */
+  --color-up: var(--up);
+  --color-mascot-body: var(--mascot-body);
+  --color-mascot-line: var(--mascot-line);
+  --color-mascot-ink: var(--mascot-ink);
+  --color-mascot-shine: var(--mascot-shine);
+  --color-mascot-cheek: var(--mascot-cheek);
+  --color-down: var(--down);
+  --color-issue: var(--issue);
+  --color-unknown: var(--unknown);
+  --color-neutral-strong: var(--neutral-strong);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
+  --color-series-4: var(--series-4);
+  --color-series-5: var(--series-5);
+  --color-series-6: var(--series-6);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --spacing-app: 1440px;
+  --container-app: 1440px;
+}
+
+:root {
+  color-scheme: light;
+  --radius: 0.5rem;
+  --background: #f7f8f8;
+  --foreground: #16171a;
+  --card: #ffffff;
+  --card-foreground: #16171a;
+  --popover: #ffffff;
+  --popover-foreground: #16171a;
+  --primary: #c4258f;
+  --primary-foreground: #ffffff;
+  --link: #a61f79;
+  --secondary: color-mix(in srgb, #ffffff 93%, #16171a);
+  --secondary-foreground: #16171a;
+  --muted: color-mix(in srgb, #16171a 4%, transparent);
+  --muted-foreground: #565a62;
+  --accent: color-mix(in srgb, #16171a 5%, transparent);
+  --accent-foreground: #16171a;
+  --destructive: #d24545;
+  --destructive-foreground: #ffffff;
+  --border: color-mix(in srgb, #16171a 10%, transparent);
+  --input: color-mix(in srgb, #16171a 16%, transparent);
+  --ring: color-mix(in srgb, #c4258f 45%, transparent);
+  --paper: color-mix(in srgb, #16171a 3%, #ffffff);
+  /* Syntax colors for code snippets, GitHub light. Not states: never reuse up, down or issue. */
+  --code-comment: #6e7781;
+  --code-string: #0a3069;
+  --code-keyword: #cf222e;
+  --code-flag: #0550ae;
+  --up: #23784e;
+  --down: #d24545;
+  --issue: #8a6300;
+  --unknown: #7a7f87;
+  --neutral-strong: #565a62;
+  /* Lines on the Overview chart. Never red, green or yellow: those mark a state. */
+  --series-1: #c4258f;
+  --series-2: #2f6fdb;
+  --series-3: #7b5bd6;
+  --series-4: #0e7f9c;
+  --series-5: #8a5a2b;
+  --series-6: #6b7a1f;
+  /* Moni looks the same in both themes, so these are set once here and not under .dark. */
+  /* Barrier tape (StateStamp.tsx): a tint that reads on white turns murky on the dark page, so dark mode scales it,
+     the stamp's thin bars much more than a row, whose text sits on the stripes. */
+  --tape-boost: 1;
+  --row-tape-boost: 1;
+  --mascot-body: #fbe4f2;
+  --mascot-line: #c4258f;
+  --mascot-ink: #1e1a1d;
+  --mascot-shine: #ffffff;
+  --mascot-cheek: #f2a7d4;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #08090a;
+  --foreground: #f7f8f8;
+  --card: #0f1011;
+  --card-foreground: #f7f8f8;
+  --popover: #141516;
+  --popover-foreground: #f7f8f8;
+  --primary: #f25cbf;
+  /* White text on the brand and danger fills: they use the darker gradients below, not the bright tokens. */
+  --primary-foreground: #ffffff;
+  --link: #f25cbf;
+  --secondary: color-mix(in srgb, #0f1011 90%, #f7f8f8);
+  --secondary-foreground: #f7f8f8;
+  --muted: color-mix(in srgb, #f7f8f8 5%, transparent);
+  --muted-foreground: #a9aeb6;
+  --accent: color-mix(in srgb, #f7f8f8 6%, transparent);
+  --accent-foreground: #f7f8f8;
+  --destructive: #eb5757;
+  --destructive-foreground: #ffffff;
+  /* Raised fills for dark mode: dark enough at the middle for 4.5:1 with white text. */
+  --tape-boost: 3.4;
+  --row-tape-boost: 1.8;
+  --primary-raised: linear-gradient(to bottom, #d63fa3, #b5207f);
+  --destructive-raised: linear-gradient(to bottom, #d64848, #b02c2c);
+  --border: color-mix(in srgb, #f7f8f8 9%, transparent);
+  --input: color-mix(in srgb, #f7f8f8 14%, transparent);
+  --ring: color-mix(in srgb, #f25cbf 45%, transparent);
+  --paper: color-mix(in srgb, #f7f8f8 3%, #0f1011);
+  --code-comment: #8b949e;
+  --code-string: #a5d6ff;
+  --code-keyword: #ff7b72;
+  --code-flag: #79c0ff;
+  --up: #4cb782;
+  --down: #eb5757;
+  --issue: #f2c94c;
+  --unknown: #8a8f98;
+  --neutral-strong: #a9aeb6;
+  --series-1: #e15fb4;
+  --series-2: #6f9cf0;
+  --series-3: #a58cf0;
+  --series-4: #4fb6d1;
+  --series-5: #c99a6b;
+  --series-6: #b5c45a;
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; }
+  html { -webkit-text-size-adjust: 100%; }
+  /* Tailwind 4 leaves buttons on the default arrow; anything clickable shows the hand. */
+  button:not(:disabled), [role="button"]:not([aria-disabled="true"]), label[for], summary, select { cursor: pointer; }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-size: 14px;
+    line-height: 1.5;
+    font-feature-settings: "cv01", "ss03";
+  }
+  h1, h2, h3 { letter-spacing: -0.022em; }
+  code, kbd, pre, .font-mono { font-feature-settings: normal; }
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  }
+}
+
+
+/* The sticky top band's height: the top bar, plus the tab bar inside a project. Sticky side
+   panels sit under it. */
+:root { --bar-h: 57px; }
+body:has(header[data-has-tabs]) { --bar-h: 101px; }
+
+/* The footer illustrations. Reduced motion stops them through the rule in the base layer.
+   An edge fades toward the scene and toward the top, so the texture never meets a hard line. */
+.footer-edge-left { mask-image: linear-gradient(to right, black 40%, transparent), linear-gradient(to bottom, transparent, black 25%); mask-composite: intersect; }
+.footer-edge-right { mask-image: linear-gradient(to left, black 40%, transparent), linear-gradient(to bottom, transparent, black 25%); mask-composite: intersect; }
+@keyframes arbo-ping { to { stroke-dashoffset: -22; } }
+@keyframes arbo-blink { 0%, 94%, 100% { transform: scaleY(1); } 97% { transform: scaleY(0.1); } }
+@keyframes arbo-beat { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes arbo-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-22px); } }
+@keyframes arbo-toss { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+@keyframes arbo-rise { 0% { transform: translateY(0); opacity: 0; } 15% { opacity: 1; } 100% { transform: translateY(-70px); opacity: 0; } }
+@keyframes arbo-sway { 0%, 100% { transform: rotate(-6deg); } 50% { transform: rotate(6deg); } }

@@ -1,0 +1,340 @@
+namespace arbo.server.outbox
+
+/// PDF attachment carried by an email outbox row.
+@derive(Eq)
+pub struct Pdf {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+/// One claimed row from `outbox` ready for delivery.
+@derive(Eq)
+pub struct Row {
+    pub id: i64
+    pub channel: str
+    pub recipient: str
+    pub subject: Option<str>
+    pub body: str
+    pub attempts: i64
+    pub attachment: Option<Pdf>
+}
+
+/// Delivery result recorded after one send attempt.
+@derive(Eq, Show)
+pub enum Outcome {
+    Sent
+    Retry { next_at: i64, error: str }
+    Failed { error: str }
+}
+
+/// Email delivery failure timestamp pair shown on the System page. Serializes as JSON `[message, at]`.
+@derive(Eq, Show)
+pub struct EmailError {
+    pub message: str
+    pub at: i64
+}
+
+impl std.Json for EmailError {
+    fn to_json(e: EmailError, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json<str>(e.message, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<i64>(e.at, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EmailError fails { std.json.Bad } {
+        std.Json.from_json_at<EmailError>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EmailError fails { std.json.Bad } {
+        arbo.server.ui.json_begin_tuple(bytes, mut at, depth)?
+        let message: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let when: i64 = std.Json.from_json_at<i64>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .CloseList, "]")?
+        EmailError { message, at: when }
+    }
+    fn absent() -> EmailError fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "EmailError", found: .Missing }
+    }
+}
+
+/// Email delivery summary shown on the System page.
+@derive(Eq, Show, std.Json)
+pub struct EmailHealth {
+    pub sent: i64
+    pub failed: i64
+    pub waiting: i64
+    pub last_sent_at: Option<i64>
+    pub last_error: Option<EmailError>
+}
+
+@derive(sql.Row)
+priv struct RawOutboxRow {
+    priv id: i64
+    priv channel: str
+    priv recipient: str
+    priv subject: Option<str>
+    priv body: str
+    priv attempts: i64
+    priv attachment: Option<Vec<u8>>
+    priv attachment_name: Option<str>
+}
+
+@derive(Copy, sql.Row)
+priv struct EmailCountsRow {
+    priv sent: i64
+    priv failed: i64
+    priv waiting: i64
+}
+
+@derive(sql.Row)
+priv struct EmailErrorRow {
+    priv last_error: str
+    priv at: i64
+}
+
+/// Queues an outbox row for `channel` inside an active write transaction.
+pub fn queue_tx(
+    mut tx: sql.Tx,
+    channel: str,
+    recipient: str,
+    subject: Option<str>,
+    body: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO outbox (channel, recipient, subject, body, next_attempt_at, created_at)
+        VALUES ($channel, $recipient, $subject, $body, $at, $at)
+    """)?
+}
+
+/// Queues an email row inside an active transaction so callers can commit it atomically.
+pub fn queue_email_tx(
+    mut tx: sql.Tx,
+    to: str,
+    subject: str,
+    body: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    queue_tx(mut tx, "email", to, .Some(subject.clone()), body, now)?
+}
+
+/// Queues an email row in `outbox` scheduled for immediate delivery at `now`.
+pub fn queue_email(to: str, subject: str, body: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO outbox (channel, recipient, subject, body, next_attempt_at, created_at)
+        VALUES (${"email"}, $to, $subject, $body, $now, $now)
+    """.exec()?
+}
+
+/// Queues an email carrying a PDF attachment inside an active write transaction.
+pub fn queue_email_with_pdf_tx(
+    mut tx: sql.Tx,
+    recipient: str,
+    subject: str,
+    body: str,
+    pdf: Pdf,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let bytes = pdf.bytes
+    let name = pdf.name
+    let _ = tx.exec(sql"""
+        INSERT INTO outbox (channel, recipient, subject, body, next_attempt_at, created_at, attachment, attachment_name)
+        VALUES (${"email"}, $recipient, $subject, $body, $at, $at, $bytes, $name)
+    """)?
+}
+
+/// Queues one JSON webhook delivery inside an active write transaction.
+pub fn queue_webhook_tx(
+    mut tx: sql.Tx,
+    recipient: str,
+    body: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    queue_tx(mut tx, "webhook", recipient, .None, body, at)?
+}
+
+/// Queues one global Telegram bot delivery inside an active write transaction.
+pub fn queue_telegram_tx(
+    mut tx: sql.Tx,
+    chat_id: str,
+    body: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    queue_tx(mut tx, "telegram", chat_id, .None, body, at)?
+}
+
+/// Outbox rows not yet sent or permanently failed, retries included.
+pub fn pending_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND failed_at IS NULL".scalar_opt<i64>()? ?? 0
+}
+
+/// True when at least one pending outbox row is due at or before `at`.
+pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let flag = sql"""
+        SELECT EXISTS (
+            SELECT 1 FROM outbox
+            WHERE sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= $at
+        )
+    """.scalar_opt<i64>()? ?? 0
+    flag == 1
+}
+
+/// Earliest `next_attempt_at` among pending outbox rows, or `None` when the queue is empty.
+pub fn min_next_outbox_at() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT min(next_attempt_at) FROM outbox
+        WHERE sent_at IS NULL AND failed_at IS NULL
+    """.scalar_opt<i64>()?
+}
+
+/// Moves claimed rows back to `at` without counting an attempt (used for slow-server deferral).
+pub fn defer_tx(
+    mut tx: sql.Tx,
+    ids: [i64],
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let _ = tx.exec(sql"""
+            UPDATE outbox SET next_attempt_at = $at WHERE id = $id AND sent_at IS NULL
+        """)?
+    }
+}
+
+/// Claims up to `limit` due rows by advancing `next_attempt_at` to `lease_until` inside `tx`.
+pub fn claim_due_tx(
+    mut tx: sql.Tx,
+    at: i64,
+    limit: i64,
+    lease_until: i64,
+) -> Vec<Row> needs { sql.Db } fails { sql.Error } {
+    let raw = tx.query_as<RawOutboxRow>(sql"""
+        SELECT id, channel, recipient, subject, body, attempts, attachment, attachment_name
+        FROM outbox
+        WHERE sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= $at
+        ORDER BY next_attempt_at, id
+        LIMIT $limit
+    """)?
+    let out: Vec<Row> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let r = raw[i].clone()
+        let attachment: Option<Pdf> = match (r.attachment, r.attachment_name) {
+            (.Some(bytes), .Some(name)) => .Some(Pdf { name, bytes }),
+            _ => .None,
+        }
+        let id = r.id
+        let _ = tx.exec(sql"""
+            UPDATE outbox SET next_attempt_at = $lease_until WHERE id = $id
+        """)?
+        out.push(Row {
+            id,
+            channel: r.channel,
+            recipient: r.recipient,
+            subject: r.subject,
+            body: r.body,
+            attempts: r.attempts,
+            attachment,
+        })
+    }
+    out
+}
+
+/// Removes one outbox row that will never be delivered (for example, mail to own sender).
+pub fn delete_tx(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM outbox WHERE id = $id")?
+}
+
+/// Marks a row as delivered and clears `body` and `attachment` so live invite links are not kept.
+pub fn mark_sent_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE outbox
+        SET sent_at = $at, attempts = attempts + 1, body = '', attachment = NULL, attachment_name = NULL
+        WHERE id = $id
+    """)?
+}
+
+/// Schedules a failed delivery attempt for retry at `next_at`.
+pub fn mark_retry_tx(mut tx: sql.Tx, id: i64, next_at: i64, error: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE outbox
+        SET attempts = attempts + 1, next_attempt_at = $next_at, last_error = $error
+        WHERE id = $id
+    """)?
+}
+
+/// Marks a row permanently failed and clears `body` and `attachment` (SEC-20).
+pub fn mark_failed_tx(mut tx: sql.Tx, id: i64, at: i64, error: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE outbox
+        SET attempts = attempts + 1, failed_at = $at, last_error = $error,
+            body = '', attachment = NULL, attachment_name = NULL
+        WHERE id = $id
+    """)?
+}
+
+/// Applies `outcome` to outbox row `id` inside `tx`.
+pub fn mark_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    outcome: Outcome,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    match outcome {
+        .Sent => mark_sent_tx(mut tx, id, at)?,
+        .Retry { next_at, error } => mark_retry_tx(mut tx, id, next_at, error)?,
+        .Failed { error } => mark_failed_tx(mut tx, id, at, error)?,
+    }
+}
+
+/// Deletes up to `limit` finished rows older than `cutoff`; returns how many were deleted.
+pub fn purge_delivered_tx(
+    mut tx: sql.Tx,
+    cutoff: i64,
+    limit: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"""
+        DELETE FROM outbox
+        WHERE rowid IN (
+            SELECT rowid FROM outbox
+            WHERE created_at < $cutoff AND (sent_at IS NOT NULL OR failed_at IS NOT NULL)
+            LIMIT $limit
+        )
+    """)?
+}
+
+/// Aggregates email delivery counts and latest outcome since `since` for the System page.
+pub fn email_health(since: i64) -> EmailHealth needs { sql.Db } fails { sql.Error } {
+    let counts = sql"""
+        SELECT coalesce(sum(sent_at IS NOT NULL), 0) AS sent,
+               coalesce(sum(failed_at IS NOT NULL), 0) AS failed,
+               coalesce(sum(sent_at IS NULL AND failed_at IS NULL), 0) AS waiting
+        FROM outbox
+        WHERE channel = 'email' AND created_at >= $since
+    """.query_opt<EmailCountsRow>()?
+    let (sent, failed, waiting) = match counts {
+        .Some(c) => (c.sent, c.failed, c.waiting),
+        .None => (0i64, 0i64, 0i64),
+    }
+    let last_sent_at = sql"""
+        SELECT max(sent_at) FROM outbox WHERE channel = 'email'
+    """.scalar_opt<i64>()?
+    let err_row = sql"""
+        SELECT last_error, coalesce(failed_at, created_at) AS at
+        FROM outbox
+        WHERE channel = 'email' AND last_error IS NOT NULL
+        ORDER BY id DESC
+        LIMIT 1
+    """.query_opt<EmailErrorRow>()?
+    let last_error: Option<EmailError> = match err_row {
+        .Some(r) => .Some(EmailError { message: r.last_error, at: r.at }),
+        .None => .None,
+    }
+    EmailHealth {
+        sent,
+        failed,
+        waiting,
+        last_sent_at,
+        last_error,
+    }
+}

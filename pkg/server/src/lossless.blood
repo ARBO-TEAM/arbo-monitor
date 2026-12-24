@@ -1,0 +1,552 @@
+namespace arbo.server.lossless
+
+/// Maximum megapixels for PNG and baseline single-scan JPEG (matches Monita Q67).
+pub const MAX_MEGAPIXELS: u64 = 25
+
+/// Maximum megapixels for WebP and progressive JPEG.
+pub const MAX_MEGAPIXELS_WHOLE: u64 = 13
+
+/// Maximum megapixels for sequential multi-scan JPEG.
+pub const MAX_MEGAPIXELS_SPLIT: u64 = 6
+
+/// Maximum chunk count permitted during header inspection and decode.
+pub const MAX_IMAGE_CHUNKS: u64 = 4096
+
+/// Maximum output dimension supported by `image.webp_encode`.
+priv const WEBP_MAX_DIM: u32 = 16_384
+
+/// Verified, metadata-stripped image bytes. `Show` omits raw bytes so images never reach logs.
+@derive(Eq)
+pub struct Picture {
+    pub mime: str
+    pub ext: str
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+impl std.Show for Picture {
+    fn show(p: Picture, mut s: str) {
+        s.push(p.mime)
+        s.push(" ")
+        std.text.push_u64(mut s, p.width.to_u64())
+        s.push("x")
+        std.text.push_u64(mut s, p.height.to_u64())
+        s.push(", ")
+        std.text.push_u64(mut s, p.data.len())
+        s.push(" bytes")
+    }
+}
+
+/// Reason an uploaded ticket image was refused (SEC-35).
+@derive(Copy, Eq, Show)
+pub enum PictureError {
+    Type
+    Broken
+    Animated
+    TooManyPixels { megapixels: u64 }
+}
+
+/// User-facing refusal copy matching Monita `lossless/mod.rs`.
+pub fn PictureError.message(e: PictureError) -> str {
+    match e {
+        .Type => "Use PNG, JPEG or WebP images.",
+        .Broken => "An image is damaged or did not arrive whole, so pick it again.",
+        .Animated => "Animated images are not taken, so send a still one.",
+        .TooManyPixels { megapixels } => "An image of this kind takes up to $megapixels megapixels, so make it smaller.",
+    }
+}
+
+priv struct Precheck {
+    width: u32
+    height: u32
+    megapixels: u64
+    cleaned: Vec<u8>
+}
+
+priv fn be16(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 2u64 > data.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u16_be(data, at).to_u32())
+}
+
+priv fn be32(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 4u64 > data.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u32_be(data, at))
+}
+
+priv fn le16(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 2u64 > data.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(data, at).to_u32())
+}
+
+priv fn le24(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 3u64 > data.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u24_le(data, at))
+}
+
+priv fn le32(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || 4u64 > data.len() - at {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(data, at))
+}
+
+priv fn eq4(data: [u8], at: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if at > data.len() || 4u64 > data.len() - at {
+        return false
+    }
+    data[at] == b0 && data[at + 1] == b1 && data[at + 2] == b2 && data[at + 3] == b3
+}
+
+priv fn is_png_sig(data: [u8]) -> bool {
+    data.len() >= 8
+        && data[0] == 0x89
+        && data[1] == 0x50
+        && data[2] == 0x4E
+        && data[3] == 0x47
+        && data[4] == 0x0D
+        && data[5] == 0x0A
+        && data[6] == 0x1A
+        && data[7] == 0x0A
+}
+
+priv fn is_jpeg_sig(data: [u8]) -> bool {
+    data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+}
+
+priv fn is_webp_sig(data: [u8]) -> bool {
+    data.len() >= 12 && eq4(data, 0, 'R', 'I', 'F', 'F') && eq4(data, 8, 'W', 'E', 'B', 'P')
+}
+
+priv fn check_pixels(width: u32, height: u32, megapixels: u64) fails { PictureError } {
+    if width == 0 || height == 0 {
+        fail PictureError.Broken
+    }
+    let pixels = std.u64.checked_mul(width.to_u64(), height.to_u64()) catch {
+        std.Overflow { .. } => fail PictureError.TooManyPixels { megapixels },
+    }
+    let limit = std.u64.checked_mul(megapixels, 1_000_000u64) catch {
+        std.Overflow { .. } => fail PictureError.TooManyPixels { megapixels },
+    }
+    if pixels > limit {
+        fail PictureError.TooManyPixels { megapixels }
+    }
+}
+
+priv fn png_keep_chunk(data: [u8], name_at: u64) -> bool {
+    eq4(data, name_at, 'P', 'L', 'T', 'E')
+        || eq4(data, name_at, 'I', 'D', 'A', 'T')
+        || eq4(data, name_at, 'I', 'E', 'N', 'D')
+        || eq4(data, name_at, 't', 'R', 'N', 'S')
+}
+
+priv fn precheck_png(data: [u8]) -> Precheck fails { PictureError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len())
+    out.push_bytes(data[0..8])
+    let pos: u64 = 8
+    let chunks: u64 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+    let saw_ihdr = false
+    let saw_iend = false
+    while pos < data.len() {
+        chunks = std.u64.saturating_add(chunks, 1)
+        if chunks > MAX_IMAGE_CHUNKS {
+            fail PictureError.Broken
+        }
+        let .Some(raw_len) = be32(data, pos) else {
+            fail PictureError.Broken
+        }
+        let len = raw_len.to_u64()
+        let end = std.u64.checked_add(len, 12u64) catch {
+            std.Overflow { .. } => fail PictureError.Broken,
+        }
+        if pos > data.len() || end > data.len() - pos {
+            fail PictureError.Broken
+        }
+        let name_at = pos + 4
+        if !saw_ihdr {
+            if !eq4(data, name_at, 'I', 'H', 'D', 'R') || len != 13 {
+                fail PictureError.Broken
+            }
+            let .Some(w) = be32(data, pos + 8) else {
+                fail PictureError.Broken
+            }
+            let .Some(h) = be32(data, pos + 12) else {
+                fail PictureError.Broken
+            }
+            width = w
+            height = h
+            saw_ihdr = true
+            // Check dimensions before allocating or decoding any raster.
+            check_pixels(width, height, MAX_MEGAPIXELS)?
+            out.push_bytes(data[pos..pos + end])
+        } else if eq4(data, name_at, 'a', 'c', 'T', 'L') {
+            fail PictureError.Animated
+        } else if png_keep_chunk(data, name_at) {
+            out.push_bytes(data[pos..pos + end])
+            if eq4(data, name_at, 'I', 'E', 'N', 'D') {
+                saw_iend = true
+                break
+            }
+        } else if data[name_at] >= 'A' && data[name_at] <= 'Z' {
+            fail PictureError.Broken
+        }
+        pos += end
+    }
+    if !saw_ihdr || !saw_iend {
+        fail PictureError.Broken
+    }
+    Precheck {
+        width,
+        height,
+        megapixels: MAX_MEGAPIXELS,
+        cleaned: move out,
+    }
+}
+
+priv fn jpeg_scan_end(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 1 < data.len() {
+        let b = data[at]
+        let next = data[at + 1]
+        if b == 0xFF && next != 0x00 && !(next >= 0xD0 && next <= 0xD7) {
+            return at
+        }
+        at += 1
+    }
+    data.len()
+}
+
+priv fn jpeg_keep_marker(marker: u8, body: [u8]) -> bool {
+    if marker == 0xE0 {
+        return body.len() >= 5
+            && body[0] == 'J'
+            && body[1] == 'F'
+            && body[2] == 'I'
+            && body[3] == 'F'
+            && body[4] == 0
+    }
+    if marker == 0xEE {
+        return body.len() >= 5
+            && body[0] == 'A'
+            && body[1] == 'd'
+            && body[2] == 'o'
+            && body[3] == 'b'
+            && body[4] == 'e'
+    }
+    marker == 0xC0
+        || marker == 0xC1
+        || marker == 0xC2
+        || marker == 0xC4
+        || marker == 0xDA
+        || marker == 0xDB
+        || marker == 0xDD
+}
+
+priv fn precheck_jpeg(data: [u8]) -> Precheck fails { PictureError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len())
+    out.push_bytes(data[0..2])
+    let at: u64 = 2
+    let saw_sof = false
+    let scanned = false
+    let width: u32 = 0
+    let height: u32 = 0
+    let parts: u8 = 0
+    let progressive = false
+    let split = false
+    let steps: u64 = 0
+    loop {
+        steps = std.u64.saturating_add(steps, 1)
+        if steps > MAX_IMAGE_CHUNKS {
+            fail PictureError.Broken
+        }
+        if scanned && at >= data.len() {
+            break
+        }
+        if at >= data.len() || data[at] != 0xFF {
+            fail PictureError.Broken
+        }
+        while at + 1 < data.len() && data[at + 1] == 0xFF {
+            at += 1
+        }
+        if at + 1 >= data.len() {
+            fail PictureError.Broken
+        }
+        let marker = data[at + 1]
+        if marker == 0xD9 {
+            break
+        }
+        let .Some(seg_len_u32) = be16(data, at + 2) else {
+            fail PictureError.Broken
+        }
+        let seg_len = seg_len_u32.to_u64()
+        if seg_len < 2 {
+            fail PictureError.Broken
+        }
+        let total = std.u64.checked_add(seg_len, 2u64) catch {
+            std.Overflow { .. } => fail PictureError.Broken,
+        }
+        if at > data.len() || total > data.len() - at {
+            fail PictureError.Broken
+        }
+        if marker <= 0xBF || marker == 0xC3 || (marker >= 0xC5 && marker <= 0xD8) {
+            fail PictureError.Broken
+        }
+        let body = data[at + 4..at + total]
+        if marker >= 0xC0 && marker <= 0xC2 {
+            if saw_sof || body.len() < 6 {
+                fail PictureError.Broken
+            }
+            progressive = marker == 0xC2
+            let .Some(h) = be16(body, 1) else { fail PictureError.Broken }
+            let .Some(w) = be16(body, 3) else { fail PictureError.Broken }
+            width = w
+            height = h
+            parts = body[5]
+            saw_sof = true
+        }
+        if jpeg_keep_marker(marker, body) {
+            out.push_bytes(data[at..at + total])
+        }
+        at += total
+        if marker == 0xDA {
+            if body.is_empty() {
+                fail PictureError.Broken
+            }
+            if body[0] < parts {
+                split = true
+            }
+            let scan_end = jpeg_scan_end(data, at)
+            out.push_bytes(data[at..scan_end])
+            at = scan_end
+            scanned = true
+        }
+    }
+    if !saw_sof || !scanned {
+        fail PictureError.Broken
+    }
+    let megapixels = if progressive {
+        MAX_MEGAPIXELS_WHOLE
+    } else if split {
+        MAX_MEGAPIXELS_SPLIT
+    } else {
+        MAX_MEGAPIXELS
+    }
+    check_pixels(width, height, megapixels)?
+    out.push(0xFF)
+    out.push(0xD9)
+    Precheck {
+        width,
+        height,
+        megapixels,
+        cleaned: move out,
+    }
+}
+
+priv fn webp_chunk_size(data: [u8], tag_at: u64, body_at: u64, body_len: u64) -> Option<(u32, u32)> {
+    if eq4(data, tag_at, 'V', 'P', '8', 'X') {
+        if body_len < 10 {
+            return .None
+        }
+        let .Some(wm1) = le24(data, body_at + 4) else { return .None }
+        let .Some(hm1) = le24(data, body_at + 7) else { return .None }
+        return .Some((wm1 + 1, hm1 + 1))
+    }
+    if eq4(data, tag_at, 'V', 'P', '8', ' ') {
+        if body_len < 10 || data[body_at + 3] != 0x9D || data[body_at + 4] != 0x01 || data[body_at + 5] != 0x2A {
+            return .None
+        }
+        let .Some(wr) = le16(data, body_at + 6) else { return .None }
+        let .Some(hr) = le16(data, body_at + 8) else { return .None }
+        return .Some((wr & 0x3FFF, hr & 0x3FFF))
+    }
+    if eq4(data, tag_at, 'V', 'P', '8', 'L') {
+        if body_len < 5 || data[body_at] != 0x2F {
+            return .None
+        }
+        let .Some(bits) = le32(data, body_at + 1) else { return .None }
+        return .Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+    }
+    .None
+}
+
+priv fn webp_keep_chunk(data: [u8], tag_at: u64) -> bool {
+    eq4(data, tag_at, 'V', 'P', '8', 'X')
+        || eq4(data, tag_at, 'A', 'L', 'P', 'H')
+        || eq4(data, tag_at, 'V', 'P', '8', ' ')
+        || eq4(data, tag_at, 'V', 'P', '8', 'L')
+}
+
+priv fn precheck_webp(data: [u8]) -> Precheck fails { PictureError } {
+    if data.len() < 20 {
+        fail PictureError.Broken
+    }
+    let .Some(riff_hdr_u32) = le32(data, 4) else {
+        fail PictureError.Broken
+    }
+    let riff_hdr_end = std.u64.checked_add(8u64, riff_hdr_u32.to_u64()) catch {
+        std.Overflow { .. } => fail PictureError.Broken,
+    }
+    if riff_hdr_end < 20 || riff_hdr_end > data.len() {
+        fail PictureError.Broken
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(riff_hdr_end)
+    out.push_bytes(data[0..12])
+    let pos: u64 = 12
+    let chunks: u64 = 0
+    let has_size = false
+    let width: u32 = 0
+    let height: u32 = 0
+    let saw_picture = false
+    let animated = false
+    while pos < riff_hdr_end {
+        chunks = std.u64.saturating_add(chunks, 1)
+        if chunks > MAX_IMAGE_CHUNKS {
+            fail PictureError.Broken
+        }
+        if riff_hdr_end - pos < 8 {
+            fail PictureError.Broken
+        }
+        let .Some(chunk_len_u32) = le32(data, pos + 4) else {
+            fail PictureError.Broken
+        }
+        let chunk_len = chunk_len_u32.to_u64()
+        let payload_end = std.u64.checked_add(8u64, chunk_len) catch {
+            std.Overflow { .. } => fail PictureError.Broken,
+        }
+        if payload_end > riff_hdr_end - pos {
+            fail PictureError.Broken
+        }
+        let is_anim = eq4(data, pos, 'A', 'N', 'I', 'M') || eq4(data, pos, 'A', 'N', 'M', 'F')
+        if is_anim {
+            fail PictureError.Animated
+        }
+        if webp_keep_chunk(data, pos) {
+            let is_vp8x = eq4(data, pos, 'V', 'P', '8', 'X')
+            let is_vp8 = eq4(data, pos, 'V', 'P', '8', ' ')
+            let is_vp8l = eq4(data, pos, 'V', 'P', '8', 'L')
+            if is_vp8x || is_vp8 || is_vp8l {
+                if is_vp8x && has_size {
+                    fail PictureError.Broken
+                }
+                if is_vp8x && chunk_len >= 1 && (data[pos + 8] & 0x02) != 0 {
+                    animated = true
+                }
+                let .Some((cw, ch)) = webp_chunk_size(data, pos, pos + 8, chunk_len) else {
+                    fail PictureError.Broken
+                }
+                if has_size && (cw != width || ch != height) {
+                    fail PictureError.Broken
+                }
+                width = cw
+                height = ch
+                has_size = true
+                if !is_vp8x {
+                    saw_picture = true
+                }
+            } else if !has_size {
+                fail PictureError.Broken
+            }
+            let write_at = out.len()
+            out.push_bytes(data[pos..pos + payload_end])
+            if (chunk_len % 2) == 1 {
+                out.push(0)
+            }
+            // Clear ICCP (0x20), EXIF (0x08), and XMP (0x04) flags in VP8X header.
+            if is_vp8x && write_at + 8 < out.len() {
+                out[write_at + 8] = out[write_at + 8] & 0xD3
+            }
+        }
+        let step = std.u64.checked_add(payload_end, chunk_len % 2) catch {
+            std.Overflow { .. } => break,
+        }
+        if step > riff_hdr_end - pos {
+            break
+        }
+        pos += step
+    }
+    if animated {
+        fail PictureError.Animated
+    }
+    if !has_size || !saw_picture {
+        fail PictureError.Broken
+    }
+    check_pixels(width, height, MAX_MEGAPIXELS_WHOLE)?
+    if width > WEBP_MAX_DIM || height > WEBP_MAX_DIM {
+        fail PictureError.Broken
+    }
+    if out.len() < 12 || out.len() - 8 > std.u32.MAX.to_u64() {
+        fail PictureError.Broken
+    }
+    let riff_size = (out.len() - 8).to_u32()
+    let out_mut = out.view_of_mut()
+    std.bytes.store_u32_le_slice(mut out_mut, 4, riff_size)
+    Precheck {
+        width,
+        height,
+        megapixels: MAX_MEGAPIXELS_WHOLE,
+        cleaned: move out,
+    }
+}
+
+priv fn map_image_err(e: image.Error, megapixels: u64) -> PictureError {
+    match e {
+        .PixelLimit { .. } => .TooManyPixels { megapixels },
+        .Malformed => .Broken,
+        .Unsupported => .Broken,
+    }
+}
+
+/// Verifies an uploaded PNG, JPEG, or WebP image (SEC-35), enforces format-specific pixel caps
+/// before decoding, rejects SVG/GIF/animated WebP/APNG, fully decodes all pixels, and re-encodes
+/// to strip EXIF, metadata chunks, and trailing bytes.
+pub fn compress(data: [u8]) -> Picture fails { PictureError } {
+    let (mime, ext, pre) = if is_png_sig(data) {
+        ("image/png", "png", precheck_png(data)?)
+    } else if is_jpeg_sig(data) {
+        ("image/jpeg", "jpg", precheck_jpeg(data)?)
+    } else if is_webp_sig(data) {
+        ("image/webp", "webp", precheck_webp(data)?)
+    } else {
+        fail PictureError.Type
+    }
+    let caps = image.Caps {
+        max_pixels: pre.megapixels * 1_000_000u64,
+        max_chunks: MAX_IMAGE_CHUNKS,
+    }
+    let decoded = image.decode(pre.cleaned.view_of(), caps) catch {
+        err => fail map_image_err(err, pre.megapixels),
+    }
+    if decoded.w != pre.width || decoded.h != pre.height {
+        fail PictureError.Broken
+    }
+    let reencoded = if ext == "png" {
+        image.png_encode(decoded) catch {
+            err => fail map_image_err(err, pre.megapixels),
+        }
+    } else if ext == "jpg" {
+        image.jpeg_encode(decoded, 90u32) catch {
+            err => fail map_image_err(err, pre.megapixels),
+        }
+    } else {
+        image.webp_encode(decoded) catch {
+            err => fail map_image_err(err, pre.megapixels),
+        }
+    }
+    Picture {
+        mime,
+        ext,
+        width: pre.width,
+        height: pre.height,
+        data: move reencoded,
+    }
+}

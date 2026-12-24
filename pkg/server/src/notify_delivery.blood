@@ -1,0 +1,294 @@
+namespace arbo.server.notify.delivery
+
+/// Retry backoff delays (seconds) after the 1st, 2nd, and 3rd failures; the 4th fails permanently.
+pub const RETRY_DELAYS_S: [i64; 3] = [60, 300, 900]
+
+/// Maximum rows claimed per delivery pass.
+pub const BATCH: i64 = 20
+
+/// Lease duration placed on `next_attempt_at` when claiming due rows.
+pub const LEASE_S: i64 = 120
+
+/// Deferral applied to extra rows targeting a slow webhook server.
+pub const DEFER_S: i64 = 5
+
+/// How long an unanswered webhook server stays cooled down (10 minutes).
+pub const SLOW_FOR_S: i64 = 600
+
+/// Per-request webhook timeout in milliseconds.
+pub const WEBHOOK_TIMEOUT_MS: u64 = 10_000
+
+priv const MAX_WEBHOOK_REPLY_BYTES: u64 = 64 * 1024
+
+/// Tracks webhook servers (`host:port`) whose last send got no HTTP answer, preventing
+/// head-of-line blocking across projects. Uses `std.SecureMap` keyed with a `SipKey`.
+pub struct SlowServers {
+    priv until_by_server: std.SecureMap<str, i64>
+}
+
+/// Allocates an empty `SlowServers` tracker using `key`.
+pub fn SlowServers.with_key(key: std.crypto.SipKey) -> SlowServers {
+    SlowServers {
+        until_by_server: std.SecureMap.with_key<str, i64>(key),
+    }
+}
+
+/// True while `server` is still inside its slow-server cooldown at `now`.
+pub fn SlowServers.is_slow(s: SlowServers, server: str, now: i64) -> bool {
+    match s.until_by_server.get_cloned_str(server) {
+        .Some(until) => until > now,
+        .None => false,
+    }
+}
+
+/// Updates cooldown state for `server`, pruning expired entries on every write.
+pub fn SlowServers.record(mut s: SlowServers, server: str, ok: bool, now: i64) {
+    s.until_by_server.retain(|_k: str, until: i64| -> bool { until > now })
+    if ok {
+        let _ = s.until_by_server.remove(server)
+    } else {
+        s.until_by_server.insert(server.clone(), std.i64.saturating_add(now, SLOW_FOR_S))
+    }
+}
+
+/// Clears all tracked slow servers.
+pub fn SlowServers.clear(mut s: SlowServers) {
+    s.until_by_server.clear()
+}
+
+/// Result of attempting one outbox delivery.
+@derive(Eq, Show)
+pub enum Attempt {
+    Sent
+    AnsweredError { status: u16, error: str }
+    UnansweredError { error: str }
+}
+
+/// True when the remote server answered at all (including HTTP 4xx/5xx). Only unanswered
+/// failures (timeout, DNS, connect error) put a webhook host on the slow-server cooldown.
+pub fn answered(attempt: Attempt) -> bool {
+    match attempt {
+        .Sent => true,
+        .AnsweredError { .. } => true,
+        .UnansweredError { .. } => false,
+    }
+}
+
+priv fn default_port_for_scheme(scheme: str) -> u16 {
+    if scheme == "https" {
+        443u16
+    } else if scheme == "http" {
+        80u16
+    } else {
+        0u16
+    }
+}
+
+/// Returns `host:port` for webhook outbox rows, or `None` for shared channels (`email`, `telegram`).
+pub fn server_of(row: arbo.server.outbox.Row) -> Option<str> {
+    if row.channel == "email" || row.channel == "telegram" {
+        return .None
+    }
+    let parsed = std.url.parse(row.recipient) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let port = parsed.port ?? default_port_for_scheme(parsed.scheme)
+    .Some("${parsed.host}:$port")
+}
+
+/// Splits claimed rows into those sent now and those deferred: at most one row to any slow
+/// server proceeds per pass, while healthy servers, email, and telegram keep every row.
+pub fn hold_back_slow(
+    rows: [arbo.server.outbox.Row],
+    is_slow: |str| -> bool,
+) -> (Vec<arbo.server.outbox.Row>, Vec<i64>) {
+    let slow_sent = false
+    let now_rows: Vec<arbo.server.outbox.Row> = []
+    let later_ids: Vec<i64> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let slow = match server_of(row) {
+            .Some(srv) => is_slow(srv),
+            .None => false,
+        }
+        if slow && slow_sent {
+            later_ids.push(row.id)
+        } else {
+            if slow {
+                slow_sent = true
+            }
+            now_rows.push(row)
+        }
+    }
+    (now_rows, later_ids)
+}
+
+/// Computes the retry or terminal-failure outcome given current `attempts` (0-based before this try).
+pub fn failure_outcome(attempts: i64, now: i64, error: str) -> arbo.server.outbox.Outcome {
+    if attempts >= 0 && attempts.to_u64() < RETRY_DELAYS_S.len() {
+        let delay = RETRY_DELAYS_S[attempts.to_u64()]
+        .Retry { next_at: std.i64.saturating_add(now, delay), error: error.clone() }
+    } else {
+        .Failed { error: error.clone() }
+    }
+}
+
+/// True when `to` matches ARBO's own sender address and no active user signs in with that email,
+/// preventing bounce/notification mail loops.
+pub fn to_own_sender(env_mail_from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = arbo.server.settings.mail() catch {
+        arbo.server.settings.Error.UnknownKey { .. }
+            | arbo.server.settings.Error.OutOfRange { .. }
+            | arbo.server.settings.Error.InvalidValue { .. } => .None,
+        err => fail err,
+    }
+    let from_raw = match saved {
+        .Some(m) => m.from,
+        .None => env_mail_from.clone(),
+    }
+    let .Some(from_addr) = arbo.server.notify.smtp.bare_address(from_raw) else {
+        return false
+    }
+    if !std.text.eq_ignore_ascii_case(from_addr, std.text.trim(to)) {
+        return false
+    }
+    !arbo.server.accounts.email_is_active_user(to)?
+}
+
+priv fn post_webhook(url: str, body: str) -> Attempt needs { http.Client } {
+    let req = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: WEBHOOK_TIMEOUT_MS,
+            headers_ms: WEBHOOK_TIMEOUT_MS,
+            total_ms: WEBHOOK_TIMEOUT_MS,
+            idle_ms: WEBHOOK_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_WEBHOOK_REPLY_BYTES)
+        .with_text_body(body)
+    let req2 = req.with_header("content-type", "application/json") catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => {
+            return .UnansweredError { error: "invalid webhook content-type" }
+        }
+    }
+    let res = http.Client.execute(req2) catch {
+        // Never quote the URL: Slack-style webhook URLs are bearer credentials (SEC-20).
+        http.ClientError.Request { .. } => {
+            return .UnansweredError { error: "webhook request failed" }
+        }
+        http.ClientError.Response { status, .. } => {
+            return .AnsweredError { status, error: "webhook answered HTTP $status" }
+        }
+    }
+    let status = res.status
+    if status >= 200 && status <= 299 {
+        .Sent
+    } else {
+        .AnsweredError { status, error: "webhook answered HTTP $status" }
+    }
+}
+
+priv fn attempt_row(
+    row: arbo.server.outbox.Row,
+    env_smtp_url: Option<str>,
+    env_mail_from: str,
+    telegram_api: str,
+) -> Attempt needs { sql.Db, http.Client, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    if row.channel == "email" {
+        let email = arbo.server.notify.smtp.SentEmail {
+            to: row.recipient.clone(),
+            subject: row.subject.clone() ?? "",
+            body: row.body.clone(),
+            attachment: row.attachment.clone(),
+        }
+        let target = arbo.server.notify.smtp.resolve_mail_settings(env_smtp_url, env_mail_from)?
+        try {
+            arbo.server.notify.smtp.Mailer.send(email, target)?
+            .Sent
+        } catch {
+            arbo.server.notify.smtp.Error { message } => .UnansweredError { error: message },
+        }
+    } else if row.channel == "telegram" {
+        let .Some(url) = arbo.server.notify.telegram.send_url(telegram_api)? else {
+            return .UnansweredError { error: "The global Telegram bot is not set" }
+        }
+        match arbo.server.notify.telegram.post(url, row.body) {
+            .Ok(()) => .Sent,
+            .Err(pair) => match pair.0 {
+                .Some(status) => .AnsweredError { status, error: pair.1 },
+                .None => .UnansweredError { error: pair.1 },
+            },
+        }
+    } else {
+        post_webhook(row.recipient, row.body)
+    }
+}
+
+priv fn is_server_slow(state: arbo.server.state.AppState, server: str, now: i64) -> bool {
+    std.sync.Shared.with_mutex<SlowServers, bool>(state.slow_servers, |mut s: SlowServers| -> bool {
+        s.is_slow(server, now)
+    })
+}
+
+priv fn record_server(state: arbo.server.state.AppState, server: str, ok: bool, now: i64) {
+    std.sync.Shared.with_mutex<SlowServers, ()>(state.slow_servers, |mut s: SlowServers| {
+        s.record(server, ok, now)
+    })
+}
+
+/// Claims due outbox rows, defers extras targeting slow webhook servers, sends the rest,
+/// records retries/terminal failures (clearing body and attachment), and refreshes `next_outbox_at`.
+/// Returns the number of rows successfully sent in this pass.
+pub fn deliver_due(
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> u64 needs { sql.Db, http.Client, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    if !arbo.server.outbox.any_due(now)? {
+        let next = arbo.server.outbox.min_next_outbox_at()? ?? std.i64.MAX
+        arbo.server.state.atomic_set_i64(state.next_outbox_at, next)
+        return 0
+    }
+    let lease_until = std.i64.saturating_add(now, LEASE_S)
+    let claimed = sql.tx_write(|mut tx: sql.Tx| -> Vec<arbo.server.outbox.Row> {
+        arbo.server.outbox.claim_due_tx(mut tx, now, BATCH, lease_until)?
+    })?
+    let (due, later) = hold_back_slow(claimed.view_of(), |srv: str| -> bool {
+        is_server_slow(state, srv, now)
+    })
+    if !later.is_empty() {
+        let defer_at = std.i64.saturating_add(now, DEFER_S)
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.defer_tx(mut tx, later.view_of(), defer_at)?
+        })?
+    }
+    let sent: u64 = 0
+    for i in 0..due.len() {
+        let row = due[i].clone()
+        if row.channel == "email" && to_own_sender(state.config.mail_from, row.recipient)? {
+            sql.tx_write(|mut tx: sql.Tx| {
+                arbo.server.outbox.delete_tx(mut tx, row.id)?
+            })?
+            continue
+        }
+        let attempt = attempt_row(row, state.config.smtp_url, state.config.mail_from, state.config.telegram_api)?
+        if server_of(row) is .Some(srv) {
+            record_server(state, srv, answered(attempt), now)
+        }
+        let outcome: arbo.server.outbox.Outcome = match attempt {
+            .Sent => {
+                sent = std.u64.saturating_add(sent, 1)
+                .Sent
+            }
+            .AnsweredError { error, .. } => failure_outcome(row.attempts, now, error),
+            .UnansweredError { error } => failure_outcome(row.attempts, now, error),
+        }
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.mark_tx(mut tx, row.id, outcome, now)?
+        })?
+    }
+    let next = arbo.server.outbox.min_next_outbox_at()? ?? std.i64.MAX
+    arbo.server.state.atomic_set_i64(state.next_outbox_at, next)
+    sent
+}

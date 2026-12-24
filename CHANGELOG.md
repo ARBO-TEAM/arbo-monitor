@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to ARBO are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-24
+
+Initial release of ARBO (`arbo-monitor`), a single-binary, single-SQLite-file rewrite of [Monita v1.3.0](https://github.com/PT-Perkasa-Pilar-Utama/monita) in Blood `0.0.22`.
+
+### Added
+
+- Pure zero-capability domain cores in `pkg/core` (`caps: []`, runtime `deps: []`): fair-share scheduler picker, incident and maintenance state machines, RFC 6238 TOTP, ISO/IEC 18004 Level M QR SVG generator, PDF 1.4 writer (`/Producer (ARBO)`), AWS S3 SigV4 signer, rate limiter, and `pkg/verify` proofs.
+- Squashed SQLite schema in `migrations/0001_init.sql` (40 tables, 26 indexes, 2 slot triggers).
+- Accounts, sessions (`arbo_session`), single-use invites, TOTP 2FA with recovery codes, Argon2id password hashing (`m=19456,t=2,p=1`), RBAC (`super_admin`, `tl`, `supervisor`), and scoped `ak_` project API keys with CIDR IP allowlists.
+- HTTP, TCP, DNS, and ICMP monitors, cron heartbeats (`/ping/{token}` and `/fail`), 15-minute slot rollups, 24-hour sparklines, 90-day daily summaries, and a zero-query-idle fair-share scheduler with micro-batch commits (up to 16 results per write transaction).
+- Maintenance windows, incident lifecycle, manual incidents, post-mortems, and reclassification (`planned`, `false_alarm`).
+- Notification outbox with 120 s claim lease, 1m/5m/15m backoff, `SlowServers` cooldown, pure Blood SMTP client (plain, STARTTLS, TLS 1.3, AUTH PLAIN/LOGIN, MIME PDF attachments), webhook formatters (`json`, `discord`, `telegram`, `telegram_bot`, `ntfy`, `pagerduty`), and Telegram bot linking.
+- Public status pages (`EN` / `ID`), 3-month uptime calendar, CORS JSON API, changelog, and bug ticket board with SEC-14 Triage double-filter, RFC 7578 multipart gating (SEC-19), `pkg/image` metadata stripping (SEC-35), and local or S3 SigV4 image storage.
+- Remote probe locations (`al_` tokens, multi-location quorum) and `arbo probe` CLI command.
+- A4 summary and incident PDF reports, scheduled weekly/monthly emails, WAL `TRUNCATE` streaming backups with `PRAGMA integrity_check` and retention pruning, systemd units (`deploy/arbo.service`, `deploy/arbo-probe.service`), and full `arbo` CLI.
+- Rebranded React 19 SPA (`web/` + `static/`), 3-stage `scratch` Docker image, GitHub Actions CI, benchmark script (`scripts/benchmark/run.ts`), MIT license, and README with live screenshots.
+- Default glibc memory tuning (`MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072`) in `Dockerfile` and `deploy/arbo.service` so freed 19 MiB Argon2id buffers return to the OS immediately on Linux.
+
+### Known limits
+
+- Blood `0.0.22` marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited; deploy ARBO behind Caddy or nginx for inbound HTTPS.
+- `pkg/http` client currently dials IPv4 only and speaks TLS 1.3 only without `skip_tls_verify`.
+- `pkg/http` `serve_on_signals` invokes scheduler ticks and `/api/v1/probe/work` inline on the single-threaded reactor (idle ticks execute zero queries).
+- The `scratch` container image omits the system `ping` binary, so ICMP checks return a clear refusal message inside Docker.

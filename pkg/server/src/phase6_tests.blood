@@ -1,0 +1,778 @@
+namespace arbo.server.app
+
+priv const P6_BASE: str = "http://localhost:7467"
+
+priv fn p6_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P6SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(8800)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p6_next_seed(state), n)
+    }
+}
+
+priv fn p6_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7467,
+        base_url: P6_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@example.test>",
+        ping_url: .None,
+        telegram_api: "http://tg.test",
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p6_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [6, 1, 6, 2, 6, 3, 6, 4, 6, 5, 6, 6, 6, 7, 6, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p6_cookie(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn p6_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn p6_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P6_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", P6_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p6_login(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let res = http.Call.execute(p6_req(.Post, "/api/ui/login", "", "{\"email\":\"$email\",\"password\":\"$password\"}")?)?
+    assert res.status == 204
+    p6_cookie(res)
+}
+
+priv fn p6_invite_token(link: str) -> str {
+    let pair = std.text.rsplit_once(link, "/") catch {
+        NotFound { .. } => std.text.Pair { before: "", after: "" }
+    }
+    pair.after
+}
+
+priv fn p6_data_str(body: str, key: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    c.field("data")?.str_or(key, "")?
+}
+
+priv fn p6_data_i64(body: str, key: str) -> i64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    c.field("data")?.field(key)?.as_i64()?
+}
+
+priv fn p6_data_array_len(body: str, key: str) -> i64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let arr = c.field("data")?.field(key)?
+    let n: i64 = 0
+    loop {
+        if arr.next_elem()? is .None {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn p6_first_item_days_len(body: str) -> i64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let items = c.field("data")?.field("items")?
+    let first = items.next_elem()? ?? {
+        return -1
+    }
+    let days = first.field("days")?
+    let n: i64 = 0
+    loop {
+        if days.next_elem()? is .None {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn p6_invite_and_login(admin_cookie: str, email: str, role: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let inv = http.Call.execute(p6_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"$email\",\"role\":\"$role\"}")?)?
+    assert inv.status == 201
+    let tok = p6_invite_token(p6_data_str(p6_body(inv)?, "link")?)
+    let acc = http.Call.execute(p6_req(.Post, "/api/ui/invites/$tok", "", "{\"password\":\"$password\",\"password_confirm\":\"$password\"}")?)?
+    assert acc.status == 204
+    p6_login(email, password)?
+}
+
+priv fn p6_item(state: str) -> arbo.server.status.ItemStatus {
+    arbo.server.status.ItemStatus {
+        kind: "monitor",
+        id: 1,
+        name: "API",
+        state: state.clone(),
+        uptime_90d: .None,
+        days: [],
+    }
+}
+
+priv fn p6_check_res(checked_at: i64, ok: bool, err: Option<str>) -> arbo.server.checks.probe.CheckResult {
+    arbo.server.checks.probe.CheckResult {
+        checked_at,
+        ok,
+        status_code: if ok { .Some(200) } else { .Some(503) },
+        latency_ms: 25,
+        error: err.clone(),
+        cert_expires_at: .None,
+    }
+}
+
+priv fn p6_create_mon(cookie: str, slug: str, name: str, url: str, is_public: bool, extra: str) -> i64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let pub_s = if is_public { "true" } else { "false" }
+    let body = "{\"name\":\"$name\",\"kind\":\"http\",\"url\":\"$url\",\"interval_s\":60,\"timeout_s\":5,\"expected_status\":\"2xx\",\"severity\":\"critical\",\"is_public\":$pub_s,\"alert\":false,\"auto_incident\":true,\"fails_to_open\":1$extra}"
+    let res = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug/monitors", cookie, body)?)?
+    assert res.status == 201
+    p6_data_i64(p6_body(res)?, "id")?
+}
+
+priv fn p6_create_hb(cookie: str, slug: str, name: str, is_public: bool) -> i64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let pub_s = if is_public { "true" } else { "false" }
+    let body = "{\"name\":\"$name\",\"period_s\":300,\"grace_s\":60,\"severity\":\"warning\",\"is_public\":$pub_s,\"alert\":false,\"auto_incident\":true}"
+    let res = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug/heartbeats", cookie, body)?)?
+    assert res.status == 201
+    p6_data_i64(p6_body(res)?, "id")?
+}
+
+priv fn p6_set_pages(cookie: str, slug: str, incidents: bool, known_issues: bool, report: bool, changelog: bool) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let i_s = if incidents { "true" } else { "false" }
+    let k_s = if known_issues { "true" } else { "false" }
+    let r_s = if report { "true" } else { "false" }
+    let c_s = if changelog { "true" } else { "false" }
+    let body = "{\"incidents\":$i_s,\"known_issues\":$k_s,\"report\":$r_s,\"changelog\":$c_s}"
+    let res = http.Call.execute(p6_req(.Put, "/api/ui/projects/$slug/public-pages", cookie, body)?)?
+    assert res.status == 204
+}
+
+priv fn p6_assert_no_sec21_leaks(body: str) {
+    assert !body.contains("internal-secret.example")
+    assert !body.contains("TOPSECRET")
+    assert !body.contains("tok_secret")
+    assert !body.contains("ops-user")
+    assert !body.contains("secret_body_val")
+    assert !body.contains("10.9.8.7")
+    assert !body.contains("dial tcp")
+    assert !body.contains("admin@example.test")
+    assert !body.contains("\"author_id\"")
+    assert !body.contains("\"author_key\"")
+    assert !body.contains("\"author_email\"")
+    assert !body.contains("\"cause\"")
+    assert !body.contains("\"ping_url\"")
+    assert !body.contains("\"headers\"")
+    assert !body.contains("\"auth_user\"")
+    assert !body.contains("Internal Admin")
+    assert !body.contains("Internal Job")
+    assert !body.contains("Paused Public")
+    assert !body.contains("Private-only outage")
+    assert !body.contains("Planned DB migration")
+    assert !body.contains("False blip")
+    assert !body.contains("Internal maintenance")
+}
+
+test "status overall_of, uptime rounding, day_list, and 3-month window boundaries" {
+    assert arbo.server.status.overall_of([]) == "unknown"
+    assert arbo.server.status.overall_of([p6_item("unknown")]) == "unknown"
+    assert arbo.server.status.overall_of([p6_item("unknown"), p6_item("up")]) == "up"
+    assert arbo.server.status.overall_of([p6_item("up"), p6_item("maintenance")]) == "maintenance"
+    assert arbo.server.status.overall_of([p6_item("maintenance"), p6_item("issue")]) == "issue"
+    assert arbo.server.status.overall_of([p6_item("issue"), p6_item("down")]) == "down"
+
+    assert arbo.server.status.uptime(0, 0, 86_400) == .Some(100.0)
+    assert arbo.server.status.uptime(43, 0, 86_400) == .Some(99.95)
+    assert arbo.server.status.uptime(3600, 0, 86_400) == .Some(95.83)
+    assert arbo.server.status.uptime(86_400, 0, 86_400) == .Some(0.0)
+    assert arbo.server.status.uptime(0, 100, 100) == .None
+
+    let d0: i64 = 1_785_542_400
+    let spans: Vec<arbo.server.incidents.Span> = [arbo.server.incidents.Span { start: d0 + 86_400, end: d0 + 86_400 + 3600 }]
+    let (days, total_down) = arbo.server.status.day_list(spans.view_of(), d0, 3, d0 + 86_400, d0 + 2 * 86_400, 0)
+    assert days.len() == 3
+    assert days[0].uptime == .None
+    assert days[0].downtime_s == 0
+    assert days[1].uptime == .Some(95.83)
+    assert days[1].downtime_s == 3600
+    assert days[2].uptime == .Some(100.0)
+    assert total_down == 3600
+
+    let jun1: i64 = 1_780_272_000
+    let jul1: i64 = 1_782_864_000
+    let aug1: i64 = 1_785_542_400
+    let sep1: i64 = 1_788_220_800
+    let oct1: i64 = 1_790_812_800
+    let nov1: i64 = 1_793_491_200
+    let now = oct1 + 15 * 86_400
+    let w = arbo.server.status.uptime.window(.None, now, 0, jun1)
+    assert w.starts[0] == aug1
+    assert w.starts[1] == sep1
+    assert w.starts[2] == oct1
+    assert w.end == nov1
+    assert w.prev_to == .Some(jul1)
+    assert w.next_to == .None
+    assert arbo.server.status.uptime.window(.Some(nov1 + 86_400), now, 0, jun1).starts[2] == oct1
+    assert arbo.server.status.uptime.window(.None, now, 0, aug1 + 5).prev_to == .None
+    let back = arbo.server.status.uptime.window(.Some(sep1 - 86_400), now, 0, jun1)
+    assert back.starts[2] == aug1
+    assert back.next_to == .Some(oct1)
+}
+
+test "changelog validate strips bullets, rejects latest and bad dates, reports every bad field" {
+    let good = arbo.server.changelog.ReleaseInput {
+        version: "1.4.0",
+        released_on: "2026-10-19",
+        title: "Faster exports",
+        added: "- CSV export\n\n* PDF export \n-- Nested dash",
+        changed: "",
+        fixed: "",
+        removed: "",
+    }
+    match arbo.server.changelog.validate(good) {
+        .Ok(sections) => {
+            assert sections.len() == 1
+            assert sections[0].tag == "Added"
+            assert sections[0].items.len() == 3
+            assert sections[0].items[0] == "CSV export"
+            assert sections[0].items[1] == "PDF export"
+            assert sections[0].items[2] == "Nested dash"
+        }
+        .Err(_) => assert false,
+    }
+
+    assert !arbo.server.changelog.valid_version("latest")
+    assert !arbo.server.changelog.valid_day("2026-02-30")
+    assert !arbo.server.changelog.valid_day("2026-1-1")
+
+    let bad = arbo.server.changelog.ReleaseInput {
+        version: "latest",
+        released_on: "2026-13-01",
+        title: "",
+        added: "",
+        changed: "",
+        fixed: "",
+        removed: "",
+    }
+    match arbo.server.changelog.validate(bad) {
+        .Err(.Invalid { fields }) => {
+            assert fields.len() == 4
+            assert fields[0].0 == "version"
+            assert fields[1].0 == "released_on"
+            assert fields[2].0 == "title"
+            assert fields[3].0 == "added"
+        }
+        _ => assert false,
+    }
+}
+
+test "public status HTTP: SEC-21 redaction, tab switches, offer_indonesian, uptime calendar, CORS and caching" {
+    provide { std.sys.Clock.Test, P6SeqRandom, sql.sqlite.Memory } {
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.test", "CorrectHorseBattery1!", t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = arbo.server.state.AppState.new(p6_config(), p6_sip_key())
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.LogOnly,
+            std.sys.Fs.Empty, arbo.server.storage.BlobStore.Memory, ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin = p6_login("admin@example.test", "CorrectHorseBattery1!")?
+            let p_res = http.Call.execute(p6_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Acme Status\",\"homepage_url\":\"https://acme.example\"}")?)?
+            assert p_res.status == 201
+            let slug = p6_data_str(p6_body(p_res)?, "slug")?
+            let project = arbo.server.projects.find_public(slug)? ?? {
+                assert false
+                return
+            }
+
+            let pub_mon_id = p6_create_mon(admin, slug, "Public API", "https://internal-secret.example/hook?key=TOPSECRET", true, ",\"headers\":\"X-Internal-Token: tok_secret\"")?
+            let _ = sql"UPDATE monitors SET auth_user = 'ops-user', body = 'secret_body_val' WHERE id = $pub_mon_id".exec()?
+            let priv_mon_id = p6_create_mon(admin, slug, "Internal Admin", "https://internal-secret.example/admin", false, "")?
+            let paused_mon_id = p6_create_mon(admin, slug, "Paused Public", "https://internal-secret.example/paused", true, "")?
+            let _ = p6_create_hb(admin, slug, "Public Job", true)?
+            let _ = p6_create_hb(admin, slug, "Internal Job", false)?
+            assert arbo.server.checks.set_paused(project.id, .Monitor, paused_mon_id, true, t0)?
+
+            // Before any check or ping, overall is unknown (never "up").
+            let meta0 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug", "", "")?)?
+            assert meta0.status == 200
+            let meta0_body = p6_body(meta0)?
+            assert meta0_body.contains("\"languages\":[\"en\"]")
+
+            let st0 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/status", "", "")?)?
+            assert st0.status == 200
+            assert st0.header("cache-control") == .Some("public, max-age=30")
+            let st0_body = p6_body(st0)?
+            assert st0_body.contains("\"overall\":\"unknown\"")
+            assert st0_body.contains("Public API")
+            assert st0_body.contains("Public Job")
+            p6_assert_no_sec21_leaks(st0_body)
+
+            // Seed a resolved 3600s auto incident starting at midnight UTC today (or yesterday if early in day).
+            let day_s = arbo.core.time.day_start_at(t0, 0) - 86_400
+            let prev_day = day_s - 86_400
+            let pub_mon = arbo.server.checks.find_monitor(project.id, pub_mon_id)? ?? {
+                assert false
+                return
+            }
+            let _ = sql"UPDATE monitors SET created_at = ${prev_day - 86_400} WHERE id = $pub_mon_id".exec()?
+            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 10, true, .None), P6_BASE)?
+            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 100, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
+            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 3700, true, .None), P6_BASE)?
+
+            // Open an auto incident now (so it shows in open incidents) and post a TL update.
+            arbo.server.checks.record_check(pub_mon, p6_check_res(t0 - 10, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
+            let open_list = arbo.server.incidents.list(project.id, .Some(true), .None, .None)?
+            assert open_list.len() == 1
+            let auto_id = open_list[0].id
+            let _ = arbo.server.incidents.post_update(project.id, auto_id, "identified", "Working on gateway.", .User { id: 1 }, t0 - 5, P6_BASE) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+
+            // Manual incident touching only private item (must stay hidden).
+            let _ = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: project.id,
+                title: "Private-only outage",
+                items: ["monitor:$priv_mon_id"],
+                severity: "warning",
+                message: "Internal note",
+                author: .User { id: 1 },
+            }, t0 - 8) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+
+            // Manual incident touching both public and private items (private item name stripped).
+            let _ = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: project.id,
+                title: "Mixed outage",
+                items: ["monitor:$pub_mon_id", "monitor:$priv_mon_id"],
+                severity: "warning",
+                message: "Investigating slowdown.",
+                author: .User { id: 1 },
+            }, t0 - 6) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+
+            // Planned and false_alarm incidents touching public monitor (must be excluded).
+            let planned_id = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: project.id,
+                title: "Planned DB migration",
+                items: ["monitor:$pub_mon_id"],
+                severity: "warning",
+                message: "Migration",
+                author: .User { id: 1 },
+            }, t0 - 4) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert arbo.server.incidents.reclassify(project.id, planned_id, .Planned, "admin@example.test", .User { id: 1 }, t0 - 3, P6_BASE)?
+
+            let false_id = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: project.id,
+                title: "False blip",
+                items: ["monitor:$pub_mon_id"],
+                severity: "warning",
+                message: "Blip",
+                author: .User { id: 1 },
+            }, t0 - 2) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert arbo.server.incidents.reclassify(project.id, false_id, .FalseAlarm, "admin@example.test", .User { id: 1 }, t0 - 1, P6_BASE)?
+
+            // Active maintenance: private-only hidden, mixed trimmed to public items only.
+            let _ = arbo.server.maintenance.create(project.id, arbo.server.maintenance.WindowInput {
+                title: "Internal maintenance",
+                message: "Secret",
+                starts_at: .Some(t0 - 10),
+                ends_at: .Some(t0 + 600),
+                items: ["monitor:$priv_mon_id"],
+            }, t0 - 10) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            let _ = arbo.server.maintenance.create(project.id, arbo.server.maintenance.WindowInput {
+                title: "Mixed maintenance",
+                message: "Brief blip",
+                starts_at: .Some(t0 - 10),
+                ends_at: .Some(t0 + 600),
+                items: ["monitor:$pub_mon_id", "monitor:$priv_mon_id"],
+            }, t0 - 10) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+
+            let st1 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/status", "", "")?)?
+            assert st1.status == 200
+            assert st1.header("cache-control") == .Some("public, max-age=30")
+            let st1_body = p6_body(st1)?
+            p6_assert_no_sec21_leaks(st1_body)
+            assert st1_body.contains("\"overall\":\"down\"")
+            assert st1_body.contains("Detected.")
+            assert st1_body.contains("Working on gateway.")
+            assert st1_body.contains("Mixed outage")
+            assert st1_body.contains("Mixed maintenance")
+            assert !st1_body.contains("\"id\":$auto_id")
+
+            let hist = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/history", "", "")?)?
+            assert hist.status == 200
+            assert hist.header("cache-control") == .Some("public, max-age=30")
+            let hist_body = p6_body(hist)?
+            p6_assert_no_sec21_leaks(hist_body)
+            assert hist_body.contains("Mixed outage")
+
+            let months = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/incidents", "", "")?)?
+            assert months.status == 200
+            let months_body = p6_body(months)?
+            p6_assert_no_sec21_leaks(months_body)
+            assert months_body.contains("Mixed outage")
+
+            // 3-month uptime calendar accuracy, 2-decimal rounding, and private item 404.
+            let cal = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/uptime?kind=monitor&id=$pub_mon_id", "", "")?)?
+            assert cal.status == 200
+            assert cal.header("cache-control") == .Some("public, max-age=30")
+            let cal_body = p6_body(cal)?
+            p6_assert_no_sec21_leaks(cal_body)
+            assert cal_body.contains("\"downtime_s\":3600")
+            assert cal_body.contains("95.83")
+            assert cal_body.contains("\"downtime_s\":10")
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/uptime?kind=monitor&id=$priv_mon_id", "", "")?)?.status == 404
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/uptime?kind=monitor", "", "")?)?.status == 404
+
+            // /api/v1/public/status/{slug}: CORS * and Cache-Control: public, max-age=30.
+            let v1 = http.Call.execute(p6_req(.Get, "/api/v1/public/status/$slug?days=7", "", "")?)?
+            assert v1.status == 200
+            assert v1.header("access-control-allow-origin") == .Some("*")
+            assert v1.header("cache-control") == .Some("public, max-age=30")
+            let v1_body = p6_body(v1)?
+            p6_assert_no_sec21_leaks(v1_body)
+            assert p6_first_item_days_len(v1_body)? == 7
+
+            let v1_bad = http.Call.execute(p6_req(.Get, "/api/v1/public/status/$slug?days=91", "", "")?)?
+            assert v1_bad.status == 400
+            assert v1_bad.header("access-control-allow-origin") == .Some("*")
+            let v1_miss = http.Call.execute(p6_req(.Get, "/api/v1/public/status/no-such-slug", "", "")?)?
+            assert v1_miss.status == 404
+            assert v1_miss.header("access-control-allow-origin") == .Some("*")
+
+            // offer_indonesian surfaces on GET /api/ui/public/{slug}.
+            let lang_res = http.Call.execute(p6_req(.Put, "/api/ui/projects/$slug/public-languages", admin, "{\"indonesian\":true}")?)?
+            assert lang_res.status == 204
+            let meta1 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug", "", "")?)?
+            assert meta1.status == 200
+            assert p6_body(meta1)?.contains("\"languages\":[\"en\",\"id\"]")
+
+            // Tab switches: show_incidents=false -> 404 on history & incidents; show_changelog=false -> 404 on changelog.
+            p6_set_pages(admin, slug, false, true, true, false)?
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/history", "", "")?)?.status == 404
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/incidents", "", "")?)?.status == 404
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/changelog", "", "")?)?.status == 404
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/changelog/latest", "", "")?)?.status == 404
+            let st_off = p6_body(http.Call.execute(p6_req(.Get, "/api/ui/public/$slug/status", "", "")?)?)?
+            assert st_off.contains("\"incidents\":[]")
+            assert st_off.contains("\"recent\":[]")
+        }
+    }
+}
+
+test "changelog HTTP: CRUD, latest rules, bullet stripping, cross-project 404, keyset pagination, tab switch" {
+    provide { std.sys.Clock.Test, P6SeqRandom, sql.sqlite.Memory } {
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.test", "CorrectHorseBattery1!", t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = arbo.server.state.AppState.new(p6_config(), p6_sip_key())
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.LogOnly,
+            std.sys.Fs.Empty, arbo.server.storage.BlobStore.Memory, ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin = p6_login("admin@example.test", "CorrectHorseBattery1!")?
+            let sup = p6_invite_and_login(admin, "sup@example.test", "supervisor", "CorrectHorseBattery2!")?
+
+            let pa = http.Call.execute(p6_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Alpha\",\"homepage_url\":\"https://alpha.example\"}")?)?
+            let pb = http.Call.execute(p6_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Beta\",\"homepage_url\":\"https://beta.example\"}")?)?
+            let slug_a = p6_data_str(p6_body(pa)?, "slug")?
+            let slug_b = p6_data_str(p6_body(pb)?, "slug")?
+            p6_set_pages(admin, slug_a, true, true, true, true)?
+
+            // Reject "latest" and invalid payloads on write.
+            let bad_latest = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", admin, "{\"version\":\"latest\",\"released_on\":\"2026-10-19\",\"title\":\"Bad\",\"added\":\"Item\"}")?)?
+            assert bad_latest.status == 422
+            assert p6_body(bad_latest)?.contains("\"version\"")
+
+            let bad_all = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", admin, "{\"version\":\"../x\",\"released_on\":\"2026-13-01\",\"title\":\"\",\"added\":\"\"}")?)?
+            assert bad_all.status == 422
+            let bad_body = p6_body(bad_all)?
+            assert bad_body.contains("\"version\"")
+            assert bad_body.contains("\"released_on\"")
+            assert bad_body.contains("\"title\"")
+            assert bad_body.contains("\"added\"")
+
+            // Supervisor cannot write changelog.
+            assert http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", sup, "{\"version\":\"1.0.0\",\"released_on\":\"2026-10-01\",\"title\":\"Nope\",\"added\":\"x\"}")?)?.status == 403
+
+            // Create in Beta for cross-project isolation check.
+            let b_res = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_b/changelog", admin, "{\"version\":\"1.0.0\",\"released_on\":\"2026-10-01\",\"title\":\"Beta init\",\"added\":\"Beta only\"}")?)?
+            assert b_res.status == 201
+            let b_id = p6_data_i64(p6_body(b_res)?, "id")?
+
+            // Cross-project update returns 404; cross-project delete leaves Beta intact.
+            let x_put = http.Call.execute(p6_req(.Put, "/api/ui/projects/$slug_a/changelog/$b_id", admin, "{\"version\":\"9.9.9\",\"released_on\":\"2026-10-02\",\"title\":\"Steal\",\"added\":\"x\"}")?)?
+            assert x_put.status == 404
+            let _ = http.Call.execute(p6_req(.Delete, "/api/ui/projects/$slug_a/changelog/$b_id", admin, "")?)?
+            let b_list = http.Call.execute(p6_req(.Get, "/api/ui/projects/$slug_b/changelog", admin, "")?)?
+            assert p6_body(b_list)?.contains("Beta init")
+
+            // Create 27 releases in Alpha (first one tests bullet stripping + all 4 sections).
+            let r1 = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", admin, "{\"version\":\"1.0.1\",\"released_on\":\"2026-10-01\",\"title\":\"Launch\",\"added\":\"- CSV\\n* PDF\",\"changed\":\"- Speed\",\"fixed\":\"* Bug\",\"removed\":\"- Legacy\"}")?)?
+            assert r1.status == 201
+            let r1_id = p6_data_i64(p6_body(r1)?, "id")?
+            let dup = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", admin, "{\"version\":\"1.0.1\",\"released_on\":\"2026-10-01\",\"title\":\"Dup\",\"added\":\"x\"}")?)?
+            assert dup.status == 422
+            assert p6_body(dup)?.contains("\"version\"")
+
+            // Update r1, reject updating version to "latest".
+            assert http.Call.execute(p6_req(.Put, "/api/ui/projects/$slug_a/changelog/$r1_id", admin, "{\"version\":\"latest\",\"released_on\":\"2026-10-01\",\"title\":\"Launch\",\"added\":\"CSV\"}")?)?.status == 422
+            assert http.Call.execute(p6_req(.Put, "/api/ui/projects/$slug_a/changelog/$r1_id", admin, "{\"version\":\"1.0.1\",\"released_on\":\"2026-10-01\",\"title\":\"Launch v1\",\"added\":\"- CSV\\n* PDF\",\"changed\":\"- Speed\",\"fixed\":\"* Bug\",\"removed\":\"- Legacy\"}")?)?.status == 204
+
+            for n in 2..28i64 {
+                let day = if n < 10 { "2026-10-0$n" } else { "2026-10-$n" }
+                let body = "{\"version\":\"1.0.$n\",\"released_on\":\"$day\",\"title\":\"Release $n\",\"added\":\"Item $n\"}"
+                let cr = http.Call.execute(p6_req(.Post, "/api/ui/projects/$slug_a/changelog", admin, body)?)?
+                assert cr.status == 201
+            }
+
+            // Public /latest resolves newest (1.0.27) with older=1.0.26, no internal id.
+            let latest_res = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog/latest", "", "")?)?
+            assert latest_res.status == 200
+            assert latest_res.header("cache-control") == .Some("public, max-age=30")
+            let latest_body = p6_body(latest_res)?
+            assert latest_body.contains("\"version\":\"1.0.27\"")
+            assert latest_body.contains("\"version\":\"1.0.26\"")
+            assert !latest_body.contains("\"id\":")
+
+            // Bullet stripping + 4 sections on public read.
+            let v1_res = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog/1.0.1", "", "")?)?
+            assert v1_res.status == 200
+            let v1_body = p6_body(v1_res)?
+            assert v1_body.contains("Launch v1")
+            assert v1_body.contains("\"CSV\"")
+            assert v1_body.contains("\"PDF\"")
+            assert v1_body.contains("\"Added\"")
+            assert v1_body.contains("\"Changed\"")
+            assert v1_body.contains("\"Fixed\"")
+            assert v1_body.contains("\"Removed\"")
+            assert !v1_body.contains("- CSV")
+
+            // Keyset index pagination: page 1 has 25 + older cursor, page 2 has 2 and older=null.
+            let idx1 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog", "", "")?)?
+            assert idx1.status == 200
+            assert idx1.header("cache-control") == .Some("public, max-age=30")
+            let idx1_body = p6_body(idx1)?
+            let older_cursor = p6_data_str(idx1_body, "older")?
+            assert older_cursor.starts_with("2026-10-03.")
+            assert p6_data_array_len(idx1_body, "releases")? == 25
+
+            let idx2 = http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog?before=$older_cursor", "", "")?)?
+            assert idx2.status == 200
+            let idx2_body = p6_body(idx2)?
+            assert idx2_body.contains("\"older\":null")
+            assert idx2_body.contains("1.0.2")
+            assert idx2_body.contains("1.0.1")
+
+            // Delete removes entry from team & public reads.
+            assert http.Call.execute(p6_req(.Delete, "/api/ui/projects/$slug_a/changelog/$r1_id", admin, "")?)?.status == 204
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog/1.0.1", "", "")?)?.status == 404
+
+            // Tab off -> 404.
+            p6_set_pages(admin, slug_a, true, true, true, false)?
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog", "", "")?)?.status == 404
+            assert http.Call.execute(p6_req(.Get, "/api/ui/public/$slug_a/changelog/latest", "", "")?)?.status == 404
+        }
+    }
+}
+
+test "home HTTP: cross-project incidents scoping for super_admin, supervisor, TL owner, and TL with no projects" {
+    provide { std.sys.Clock.Test, P6SeqRandom, sql.sqlite.Memory } {
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.test", "CorrectHorseBattery1!", t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = arbo.server.state.AppState.new(p6_config(), p6_sip_key())
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.LogOnly,
+            std.sys.Fs.Empty, arbo.server.storage.BlobStore.Memory, ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin = p6_login("admin@example.test", "CorrectHorseBattery1!")?
+            let sup = p6_invite_and_login(admin, "sup@example.test", "supervisor", "CorrectHorseBattery2!")?
+            let tl1 = p6_invite_and_login(admin, "tl1@example.test", "tl", "CorrectHorseBattery3!")?
+            let tl2 = p6_invite_and_login(admin, "tl2@example.test", "tl", "CorrectHorseBattery4!")?
+            let tl_empty = p6_invite_and_login(admin, "empty@example.test", "tl", "CorrectHorseBattery5!")?
+
+            // Unauthenticated blocked.
+            assert http.Call.execute(p6_req(.Get, "/api/ui/incidents", "", "")?)?.status == 401
+            assert http.Call.execute(p6_req(.Get, "/api/ui/tickets", "", "")?)?.status == 401
+
+            let p1_res = http.Call.execute(p6_req(.Post, "/api/ui/projects", tl1, "{\"name\":\"Proj One\",\"homepage_url\":\"https://p1.example\"}")?)?
+            let p2_res = http.Call.execute(p6_req(.Post, "/api/ui/projects", tl2, "{\"name\":\"Proj Two\",\"homepage_url\":\"https://p2.example\"}")?)?
+            let slug1 = p6_data_str(p6_body(p1_res)?, "slug")?
+            let slug2 = p6_data_str(p6_body(p2_res)?, "slug")?
+            let p1 = arbo.server.projects.find_public(slug1)? ?? {
+                assert false
+                return
+            }
+            let p2 = arbo.server.projects.find_public(slug2)? ?? {
+                assert false
+                return
+            }
+            let m1 = p6_create_mon(tl1, slug1, "M1", "https://m1.example", true, "")?
+            let m2 = p6_create_mon(tl2, slug2, "M2", "https://m2.example", true, "")?
+
+            // Insert 26 open incidents in p1 and 2 in p2 (bypass 20 manual cap via direct auto rows).
+            for i in 0..26i64 {
+                let inc_id = sql"""
+                    INSERT INTO incidents (project_id, origin, title, severity, cause, started_at)
+                    VALUES (${p1.id}, 'auto', ${"P1 Incident $i"}, 'warning', 'boom', ${t0 - 100 + i})
+                    RETURNING id
+                """.scalar<i64>()?
+                let _ = sql"INSERT INTO incident_items (incident_id, source_kind, source_id) VALUES ($inc_id, 'monitor', $m1)".exec()?
+            }
+            for i in 0..2i64 {
+                let inc_id = sql"""
+                    INSERT INTO incidents (project_id, origin, title, severity, cause, started_at)
+                    VALUES (${p2.id}, 'auto', ${"P2 Incident $i"}, 'critical', 'boom', ${t0 - 50 + i})
+                    RETURNING id
+                """.scalar<i64>()?
+                let _ = sql"INSERT INTO incident_items (incident_id, source_kind, source_id) VALUES ($inc_id, 'monitor', $m2)".exec()?
+            }
+
+            let admin_p1 = http.Call.execute(p6_req(.Get, "/api/ui/incidents?page=1", admin, "")?)?
+            assert admin_p1.status == 200
+            assert admin_p1.header("cache-control") == .Some("no-store")
+            let admin_b1 = p6_body(admin_p1)?
+            assert p6_data_i64(admin_b1, "total")? == 28
+            assert p6_data_i64(admin_b1, "page_size")? == 25
+            let admin_p2 = http.Call.execute(p6_req(.Get, "/api/ui/incidents?page=2", admin, "")?)?
+            assert admin_p2.status == 200
+            assert p6_data_array_len(p6_body(admin_p2)?, "incidents")? == 3
+
+            let sup_res = http.Call.execute(p6_req(.Get, "/api/ui/incidents", sup, "")?)?
+            assert sup_res.status == 200
+            assert p6_data_i64(p6_body(sup_res)?, "total")? == 28
+
+            let tl1_res = http.Call.execute(p6_req(.Get, "/api/ui/incidents", tl1, "")?)?
+            assert tl1_res.status == 200
+            let tl1_body = p6_body(tl1_res)?
+            assert p6_data_i64(tl1_body, "total")? == 26
+            assert tl1_body.contains("Proj One")
+            assert !tl1_body.contains("Proj Two")
+
+            let tl2_res = http.Call.execute(p6_req(.Get, "/api/ui/incidents", tl2, "")?)?
+            assert tl2_res.status == 200
+            let tl2_body = p6_body(tl2_res)?
+            assert p6_data_i64(tl2_body, "total")? == 2
+            assert tl2_body.contains("Proj Two")
+            assert !tl2_body.contains("Proj One")
+
+            let empty_res = http.Call.execute(p6_req(.Get, "/api/ui/incidents", tl_empty, "")?)?
+            assert empty_res.status == 200
+            let empty_body = p6_body(empty_res)?
+            assert p6_data_i64(empty_body, "total")? == 0
+            assert empty_body.contains("\"incidents\":[]")
+
+            // Empty cross-project tickets page until Phase 7 wires tickets.across.
+            let tk_res = http.Call.execute(p6_req(.Get, "/api/ui/tickets", tl1, "")?)?
+            assert tk_res.status == 200
+            assert tk_res.header("cache-control") == .Some("no-store")
+            let tk_body = p6_body(tk_res)?
+            assert p6_data_i64(tk_body, "total")? == 0
+            assert tk_body.contains("\"tickets\":[]")
+        }
+    }
+}

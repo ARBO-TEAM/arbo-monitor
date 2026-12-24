@@ -1,0 +1,101 @@
+namespace arbo.server.schema
+
+@derive(Copy, sql.Row, Eq, Show)
+priv struct CheckSlotRow {
+    priv total: i64
+    priv good: i64
+    priv timed: i64
+    priv ms_sum: i64
+}
+
+@derive(Copy, sql.Row, Eq, Show)
+priv struct PingSlotRow {
+    priv total: i64
+    priv good: i64
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct FkViolationRow {
+    priv table: str
+}
+
+test "apply_init creates all 40 tables, 26 indexes, and 2 triggers idempotently" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let applied_first = apply_init()?
+        assert applied_first == 1
+        let applied_second = apply_init()?
+        assert applied_second == 0
+
+        let table_count = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')".scalar<i64>()?
+        assert table_count == 40
+
+        let index_count = sql"SELECT count(*) FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL".scalar<i64>()?
+        assert index_count == 26
+
+        let trigger_count = sql"SELECT count(*) FROM sqlite_master WHERE type = 'trigger'".scalar<i64>()?
+        assert trigger_count == 2
+
+        let fk_rows = sql"PRAGMA foreign_key_check".query_as<FkViolationRow>()?
+        assert fk_rows.is_empty()
+    }
+}
+
+test "check_slots_add and ping_slots_add triggers populate slots accurately" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = apply_init()?
+
+        let user_id = sql"INSERT INTO users (email, role) VALUES (${"owner@example.com"}, ${"super_admin"}) RETURNING id".scalar<i64>()?
+        let project_id = sql"INSERT INTO projects (owner_id, name, slug) VALUES ($user_id, ${"Core"}, ${"core-abc123"}) RETURNING id".scalar<i64>()?
+        let monitor_id = sql"INSERT INTO monitors (project_id, name, url, next_check_at) VALUES ($project_id, ${"API"}, ${"https://api.example.com"}, ${1_800_000i64}) RETURNING id".scalar<i64>()?
+        let location_id = sql"INSERT INTO locations (name, token_hash, token_prefix, created_at) VALUES (${"Jakarta"}, ${"hash-jkt"}, ${"abcd"}, ${1_800_000i64}) RETURNING id".scalar<i64>()?
+        let heartbeat_id = sql"INSERT INTO heartbeats (project_id, name, token, period_s, grace_s) VALUES ($project_id, ${"Nightly"}, ${"tok-nightly"}, ${3600i64}, ${300i64}) RETURNING id".scalar<i64>()?
+
+        let t0: i64 = 1_800_000
+        let slot: i64 = t0 / 900
+
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms, in_window) VALUES ($monitor_id, $t0, ${1i64}, ${200i64}, ${42i64}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, latency_ms, error, in_window) VALUES ($monitor_id, ${t0 + 60}, ${0i64}, ${Option<i64>.None}, ${"Timeout"}, ${1i64})".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms, error, in_window) VALUES ($monitor_id, ${t0 + 120}, ${0i64}, ${503i64}, ${100i64}, ${"HTTP 503"}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms, location_id, in_window) VALUES ($monitor_id, ${t0 + 180}, ${1i64}, ${200i64}, ${999i64}, $location_id, ${0i64})".exec()?
+
+        let cslot = sql"SELECT total, good, timed, ms_sum FROM check_slots WHERE monitor_id = $monitor_id AND slot = $slot".query_one<CheckSlotRow>()?
+        assert cslot == CheckSlotRow { total: 3, good: 2, timed: 2, ms_sum: 142 }
+
+        let _ = sql"INSERT INTO pings (heartbeat_id, received_at, kind, in_window) VALUES ($heartbeat_id, $t0, ${"ok"}, ${0i64})".exec()?
+        let _ = sql"INSERT INTO pings (heartbeat_id, received_at, kind, cause, in_window) VALUES ($heartbeat_id, ${t0 + 60}, ${"fail"}, ${"exit 1"}, ${1i64})".exec()?
+        let _ = sql"INSERT INTO pings (heartbeat_id, received_at, kind, cause, in_window) VALUES ($heartbeat_id, ${t0 + 120}, ${"fail"}, ${"exit 2"}, ${0i64})".exec()?
+
+        let pslot = sql"SELECT total, good FROM ping_slots WHERE heartbeat_id = $heartbeat_id AND slot = $slot".query_one<PingSlotRow>()?
+        assert pslot == PingSlotRow { total: 3, good: 2 }
+
+        assert sql"PRAGMA foreign_key_check".query_as<FkViolationRow>()?.is_empty()
+
+        let _ = sql"DELETE FROM projects WHERE id = $project_id".exec()?
+        assert sql"SELECT count(*) FROM check_slots".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM ping_slots".scalar<i64>()? == 0
+    }
+}
+
+test "CHECK and FOREIGN KEY constraints are enforced" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = apply_init()?
+
+        let bad_role = try sql"INSERT INTO users (email, role) VALUES (${"bad@example.com"}, ${"invalid_role"})".exec()
+        assert bad_role is .Err(.Constraint)
+
+        let bad_fk = try sql"INSERT INTO projects (owner_id, name, slug) VALUES (${99999i64}, ${"Orphan"}, ${"orphan-1"})".exec()
+        assert bad_fk is .Err(.ForeignKeyViolation)
+
+        let user_id = sql"INSERT INTO users (email, role) VALUES (${"tl@example.com"}, ${"tl"}) RETURNING id".scalar<i64>()?
+        let project_id = sql"INSERT INTO projects (owner_id, name, slug) VALUES ($user_id, ${"App"}, ${"app-1"}) RETURNING id".scalar<i64>()?
+
+        let bad_interval = try sql"INSERT INTO monitors (project_id, name, url, interval_s, next_check_at) VALUES ($project_id, ${"M"}, ${"https://example.com"}, ${45i64}, ${100i64})".exec()
+        assert bad_interval is .Err(.Constraint)
+
+        let bad_ticket = try sql"INSERT INTO tickets (project_id, number, title, description, stage) VALUES ($project_id, ${1i64}, ${"Bug"}, ${"Desc"}, ${"done"})".exec()
+        assert bad_ticket is .Err(.Constraint)
+
+        let bad_card = try sql"INSERT INTO alert_cards (project_id, kind, name, critical, new_tickets) VALUES ($project_id, ${"email"}, ${"Mixed"}, ${1i64}, ${1i64})".exec()
+        assert bad_card is .Err(.Constraint)
+    }
+}

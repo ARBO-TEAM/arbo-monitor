@@ -1,0 +1,162 @@
+namespace arbo.server.checks.retention
+
+/// Raw `check_results`, `pings`, `check_slots`, and `ping_slots` retention window (7 days).
+pub const RAW_KEEP_S: i64 = 7 * 86_400
+
+/// Delivered outbox retention window used once Phase 5 wires `notify.purge_delivered` (30 days).
+pub const OUTBOX_KEEP_S: i64 = 30 * 86_400
+
+priv const BACKFILL_DAYS: i64 = 90
+priv const LAST_DAY_KEY: str = "rollup_through"
+
+/// Counts reported by one retention and rollup pass.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    pub days_rolled_up: u64
+    pub raw_deleted: u64
+    pub expired_deleted: u64
+}
+
+@derive(Copy)
+priv struct SummaryEntry {
+    id: i64
+    total: i64
+    ok: i64
+    down_s: i64
+    avg_ms: Option<i64>
+}
+
+priv fn rollup_kind(is_monitor: bool, day: i64, label: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let kind_str = if is_monitor { "monitor" } else { "heartbeat" }
+    let kind: arbo.core.incidents.SourceKind = if is_monitor { .Monitor } else { .Heartbeat }
+    let day_end = std.i64.saturating_add(day, 86_400)
+    let after: i64 = 0
+    let batch = arbo.core.caps.JOB_BATCH
+    loop {
+        let ids = arbo.server.checks.store.source_ids(is_monitor, after, batch)?
+        if ids.is_empty() {
+            break
+        }
+        let rows: Vec<SummaryEntry> = Vec.with_capacity(ids.len())
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let spans = arbo.server.incidents.history_spans(
+                arbo.server.incidents.ItemRef { kind, id },
+                day,
+                day_end,
+                now,
+            )?
+            let per = arbo.server.incidents.history_per_day(spans.view_of(), day, 1)
+            let down_s = if per.is_empty() { 0i64 } else { per[0] }
+            if is_monitor {
+                let c = arbo.server.checks.store.check_counts_for_day(id, day)?
+                rows.push(SummaryEntry {
+                    id,
+                    total: c.total,
+                    ok: c.good,
+                    down_s,
+                    avg_ms: c.avg_ms,
+                })
+            } else {
+                let c = arbo.server.checks.store.ping_counts_for_day(id, day)?
+                rows.push(SummaryEntry {
+                    id,
+                    total: c.total,
+                    ok: c.good,
+                    down_s,
+                    avg_ms: .None,
+                })
+            }
+        }
+        sql.tx_write(|mut tx: sql.Tx| {
+            for i in 0..rows.len() {
+                let entry = rows[i]
+                arbo.server.checks.store.upsert_summary_tx(
+                    mut tx,
+                    kind_str,
+                    entry.id,
+                    label,
+                    entry.total,
+                    entry.ok,
+                    entry.down_s,
+                    entry.avg_ms,
+                )?
+            }
+        })?
+        if ids.len().to_i64() < batch {
+            break
+        }
+        after = ids[ids.len() - 1]
+    }
+}
+
+priv fn rollup_day(day: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    let label = arbo.core.time.day(day)
+    rollup_kind(true, day, label, now)?
+    rollup_kind(false, day, label, now)?
+}
+
+/// Rolls up unsummarized UTC days (at most 90-day backfill, tracked in `settings.rollup_through`),
+/// then deletes raw check/ping/slot rows older than 7 days in bounded chunks, then purges expired
+/// account rows. Never enables `auto_vacuum = INCREMENTAL`.
+pub fn run(now: i64) -> Report needs { sql.Db } fails { sql.Error } {
+    let today = arbo.core.time.day_start(now)
+    let yesterday = std.i64.saturating_sub(today, 86_400)
+    let last_opt: Option<i64> = match arbo.server.settings.get_raw(LAST_DAY_KEY)? {
+        .Some(raw) => {
+            let parsed = std.num.parse_i64(std.text.trim(raw)) catch {
+                std.Malformed { .. } | std.Overflow { .. } => -1i64,
+            }
+            if parsed >= 0 { .Some(parsed) } else { .None }
+        }
+        .None => .None,
+    }
+    let floor = std.i64.saturating_sub(yesterday, std.i64.saturating_mul(BACKFILL_DAYS - 1, 86_400))
+    let start_day = match last_opt {
+        .Some(l) => std.i64.saturating_add(l, 86_400),
+        .None => yesterday,
+    }
+    let day = if start_day > floor { start_day } else { floor }
+    let days_rolled_up: u64 = 0
+    while day <= yesterday {
+        rollup_day(day, now)?
+        arbo.server.settings.set_raw(LAST_DAY_KEY, std.text.show(day))?
+        days_rolled_up = std.u64.saturating_add(days_rolled_up, 1)
+        day = std.i64.saturating_add(day, 86_400)
+    }
+
+    let raw_cutoff = std.i64.saturating_sub(now, RAW_KEEP_S)
+    let raw_deleted: u64 = 0
+    loop {
+        let removed = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            arbo.server.checks.store.sweep_chunk_tx(mut tx, raw_cutoff)?
+        })?
+        if removed <= 0 {
+            break
+        }
+        raw_deleted = std.u64.saturating_add(raw_deleted, removed.to_u64())
+    }
+
+    let outbox_cutoff = std.i64.saturating_sub(now, OUTBOX_KEEP_S)
+    let expired_deleted: u64 = 0
+    loop {
+        let purged_outbox = arbo.server.notify.purge_delivered(outbox_cutoff, arbo.core.caps.JOB_BATCH)?
+        if purged_outbox <= 0 {
+            break
+        }
+        expired_deleted = std.u64.saturating_add(expired_deleted, purged_outbox.to_u64())
+    }
+    loop {
+        let purged = arbo.server.accounts.purge_expired(now, arbo.core.caps.JOB_BATCH)?
+        if purged <= 0 {
+            break
+        }
+        expired_deleted = std.u64.saturating_add(expired_deleted, purged.to_u64())
+    }
+
+    Report {
+        days_rolled_up,
+        raw_deleted,
+        expired_deleted,
+    }
+}

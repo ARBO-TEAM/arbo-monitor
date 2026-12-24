@@ -1,0 +1,180 @@
+namespace arbo.server.settings
+
+priv const UTC_OFFSET_KEY: str = "utc_offset_min"
+priv const MAIL_KEY: str = "mail"
+
+/// Validation or decoding failure when reading or updating runtime settings.
+@derive(Eq, Show)
+pub enum Error {
+    UnknownKey { key: str }
+    OutOfRange { key: str, max: i64 }
+    InvalidValue { key: str, message: str }
+}
+
+@derive(std.Json)
+priv struct MailRecord {
+    host: str
+    port: u16
+    security: str
+    user: Option<str>
+    password: Option<str>
+    from: str
+    skip_verify: bool
+}
+
+/// Inserts Monita's default `settings` rows idempotently when absent.
+pub fn seed_defaults() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT OR IGNORE INTO settings (key, value) VALUES
+            ('check_concurrency', '50'),
+            ('rl_ip_per_min', '60'),
+            ('rl_key_per_min', '120'),
+            ('rl_ping_per_s', '1'),
+            ('tickets_per_ref_per_day', '5'),
+            ('tickets_per_project_per_day', '100')
+    """.exec()?
+}
+
+/// Reads a numeric runtime setting by key.
+pub fn get(key: str) -> i64 needs { sql.Db } fails { sql.Error, Error } {
+    let raw = sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()?
+    let .Some(text) = raw else {
+        fail Error.UnknownKey { key: key.clone() }
+    }
+    std.num.parse_i64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail Error.InvalidValue { key: key.clone(), message: "setting value is not an integer" }
+        }
+    }
+}
+
+/// Reads a numeric runtime setting, falling back to `default` if missing or unreadable.
+pub fn get_or(key: str, default: i64) -> i64 needs { sql.Db } {
+    try {
+        get(key)?
+    } catch {
+        Error.UnknownKey { .. }
+            | Error.OutOfRange { .. }
+            | Error.InvalidValue { .. }
+            | sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => default
+    }
+}
+
+/// Returns all UI-exposed runtime limit settings in display order.
+pub fn all() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error, Error } {
+    let specs = arbo.core.config.setting_keys()
+    let out: Vec<(str, i64)> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        let key = specs[i].key
+        let val = get(key)?
+        out.push((key.clone(), val))
+    }
+    out
+}
+
+/// Validates and stores a known runtime limit setting.
+pub fn set(key: str, value: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let .Some(max) = arbo.core.config.max_for_setting(key) else {
+        fail Error.UnknownKey { key: key.clone() }
+    }
+    if value < 1 || value > max {
+        fail Error.OutOfRange { key: key.clone(), max }
+    }
+    set_raw(key, std.text.show(value))?
+}
+
+/// Reads an internal raw string setting (such as `last_rollup_day` or `mail`).
+pub fn get_raw(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()?
+}
+
+/// Upserts a raw string setting by key.
+pub fn set_raw(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings (key, value) VALUES ($key, $value) ON CONFLICT (key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+/// UTC-12:00 to UTC+14:00 in 15-minute steps.
+pub fn valid_offset(min: i64) -> bool {
+    min >= -720 && min <= 840 && (min % 15) == 0
+}
+
+/// Returns the instance display UTC offset in minutes east of UTC (0 when unset or invalid).
+pub fn utc_offset() -> i64 needs { sql.Db } fails { sql.Error } {
+    let raw = get_raw(UTC_OFFSET_KEY)?
+    if raw is .Some(text) {
+        let parsed = std.num.parse_i64(text) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return 0
+        }
+        if valid_offset(parsed) {
+            return parsed
+        }
+    }
+    0
+}
+
+/// Persists the UTC offset when valid; returns `false` without writing otherwise.
+pub fn set_utc_offset(min: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !valid_offset(min) {
+        return false
+    }
+    set_raw(UTC_OFFSET_KEY, std.text.show(min))?
+    true
+}
+
+/// Decodes the saved SMTP mail server configuration, or `None` when unset.
+pub fn mail() -> Option<arbo.core.config.MailSettings> needs { sql.Db } fails { sql.Error, Error } {
+    let raw = get_raw(MAIL_KEY)?
+    let .Some(text) = raw else {
+        return .None
+    }
+    if text.is_empty() {
+        return .None
+    }
+    let rec = std.json.decode<MailRecord>(text) catch {
+        std.json.Bad { .. } => {
+            fail Error.InvalidValue { key: MAIL_KEY, message: "saved mail settings are invalid JSON" }
+        }
+    }
+    .Some(arbo.core.config.MailSettings {
+        host: rec.host,
+        port: rec.port,
+        security: rec.security,
+        user: rec.user,
+        password: rec.password,
+        from: rec.from,
+        skip_verify: rec.skip_verify,
+    })
+}
+
+/// Saves the SMTP mail server configuration as JSON, or deletes it when `None`.
+pub fn set_mail(m: Option<arbo.core.config.MailSettings>) needs { sql.Db } fails { sql.Error } {
+    match m {
+        .Some(cfg) => {
+            let rec = MailRecord {
+                host: cfg.host.clone(),
+                port: cfg.port,
+                security: cfg.security.clone(),
+                user: cfg.user.clone(),
+                password: cfg.password.clone(),
+                from: cfg.from.clone(),
+                skip_verify: cfg.skip_verify,
+            }
+            set_raw(MAIL_KEY, std.json.encode(rec))?
+        }
+        .None => {
+            let _ = sql"DELETE FROM settings WHERE key = $MAIL_KEY".exec()?
+        }
+    }
+}

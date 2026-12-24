@@ -1,0 +1,322 @@
+namespace arbo.server.assets
+
+/// Route ID for `GET /static/*path`.
+pub const ROUTE_STATIC: u32 = 900
+
+/// Route ID for `GET /assets/*path`.
+pub const ROUTE_ASSETS: u32 = 901
+
+/// Route ID for `GET /`.
+pub const ROUTE_INDEX: u32 = 902
+
+priv const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+priv const CACHE_INDEX: str = "no-cache"
+priv const GZIP_MIN_BYTES: u64 = 256
+priv const GZIP_LEVEL: u8 = 6
+
+/// Looks up the MIME type for a static or SPA asset path by extension.
+pub fn mime_type(path: str) -> str {
+    let lower = std.text.lower(path)
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".json") || lower.ends_with(".map") {
+        "application/json"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Returns whether responses with `mime` benefit from gzip encoding.
+pub fn is_compressible(mime: str) -> bool {
+    mime.starts_with("text/")
+        || mime.starts_with("application/json")
+        || mime.starts_with("image/svg+xml")
+}
+
+/// Validates a relative asset path, rejecting traversal (`..`), backslashes, NUL bytes,
+/// control characters, encoded separators/dots, and empty or rooted paths.
+pub fn is_safe_rel_path(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    if raw.byte(0) == '/' || raw.byte(0) == '\\' {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0 || b == '\\' || b < 0x20 || b == 0x7F {
+            return false
+        }
+    }
+    let lower = std.text.lower(raw)
+    if lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return false
+    }
+    let segments = std.text.split(raw, "/")
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_rel(root: str, rel: str) -> str {
+    let clean_root = if root.len() > 1 && root.byte(root.len() - 1) == '/' {
+        if std.text.get_view(root, 0, root.len() - 1) is .Some(v) {
+            let out = std.text.with_capacity(v.len())
+            out.push(v)
+            out
+        } else {
+            root.clone()
+        }
+    } else {
+        root.clone()
+    }
+    "$clean_root/$rel"
+}
+
+priv fn path_exists_checked(path: str) -> Result<bool, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound | .NotDir {
+                .Ok(false)
+            } else {
+                .Err(std.sys.IoError { kind, path: err_path })
+            }
+        }
+    }
+}
+
+priv fn resolve_roots(static_dir: Option<str>) -> Result<(str, str), std.sys.IoError> needs { std.sys.Fs } {
+    match static_dir {
+        .Some(base) => {
+            let trimmed = base.trim()
+            if trimmed.is_empty() {
+                return .Ok(("./web/dist", "./static"))
+            }
+            let dist = join_rel(trimmed, "web/dist")
+            let st = join_rel(trimmed, "static")
+            let has_dist = path_exists_checked(dist)?
+            if has_dist {
+                .Ok((dist, st))
+            } else {
+                .Ok((trimmed, st))
+            }
+        }
+        .None => .Ok(("./web/dist", "./static")),
+    }
+}
+
+priv fn serve_file(
+    method: http.Method,
+    file_path: str,
+    cache_control: str,
+    accept_encoding: Option<str>,
+) -> http.Response needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(file_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir | .IsDir {
+                return http.Response.status(404)
+            }
+            return http.Response.status(500)
+        }
+    }
+    if !(st.kind is .File) {
+        return http.Response.status(404)
+    }
+    let bytes = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir | .IsDir {
+                return http.Response.status(404)
+            }
+            return http.Response.status(500)
+        }
+    }
+    let mime = mime_type(file_path)
+    let compressible = is_compressible(mime)
+    let wants_gzip = match accept_encoding {
+        .Some(ae) => compressible && arbo.core.security.accepts_encoding(ae, "gzip"),
+        .None => false,
+    }
+    let use_gzip = wants_gzip && (method is .Get) && bytes.len() >= GZIP_MIN_BYTES
+    if method is .Head {
+        let head = http.Response {
+            status: 200,
+            content_type: mime,
+            headers: "",
+            body: .Empty,
+        }
+        let with_cache = head.with_header("Cache-Control", cache_control)
+        if compressible {
+            return with_cache.with_added_header("Vary", "accept-encoding")
+        }
+        return with_cache
+    }
+    if use_gzip {
+        let packed = std.compress.gzip.compress_level(bytes.view_of(), GZIP_LEVEL)
+        if packed.len() < bytes.len() {
+            let res = http.Response {
+                status: 200,
+                content_type: mime,
+                headers: "",
+                body: .Bytes(move packed),
+            }
+            return res
+                .with_header("Cache-Control", cache_control)
+                .with_header("Content-Encoding", "gzip")
+                .with_added_header("Vary", "accept-encoding")
+        }
+    }
+    let res = http.Response {
+        status: 200,
+        content_type: mime,
+        headers: "",
+        body: .Bytes(move bytes),
+    }
+    let with_cache = res.with_header("Cache-Control", cache_control)
+    if compressible {
+        with_cache.with_added_header("Vary", "accept-encoding")
+    } else {
+        with_cache
+    }
+}
+
+priv fn serve_shell(
+    method: http.Method,
+    spa_root: str,
+    shell_name: str,
+    accept_encoding: Option<str>,
+) -> http.Response needs { std.sys.Fs } {
+    let target = join_rel(spa_root, shell_name)
+    let has_target = match path_exists_checked(target) {
+        .Ok(v) => v,
+        .Err(_) => return http.Response.status(500),
+    }
+    if has_target {
+        return serve_file(method, target, CACHE_INDEX, accept_encoding)
+    }
+    if shell_name != "index.html" {
+        let index_path = join_rel(spa_root, "index.html")
+        let has_index = match path_exists_checked(index_path) {
+            .Ok(v) => v,
+            .Err(_) => return http.Response.status(500),
+        }
+        if has_index {
+            return serve_file(method, index_path, CACHE_INDEX, accept_encoding)
+        }
+    }
+    http.Response.text(503, "The web frontend is not built yet.")
+}
+
+priv fn strip_prefix(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    if std.text.get_view(path, prefix.len(), path.len()) is .Some(rest) {
+        let out = std.text.with_capacity(rest.len())
+        out.push(rest)
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn is_machine_path(path: str) -> bool {
+    path.starts_with("/api/")
+        || path.starts_with("/ping/")
+        || path.starts_with("/static/")
+        || path.starts_with("/assets/")
+}
+
+/// Registers static file, hashed asset, and root SPA routes (`900..902`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/static/*path", ROUTE_STATIC)?
+    b.add(.Get, "/assets/*path", ROUTE_ASSETS)?
+    b.add(.Get, "/", ROUTE_INDEX)?
+}
+
+/// Dispatches matched static/asset/index routes (`900..902`).
+pub fn dispatch(
+    rid: u32,
+    method: http.Method,
+    path: str,
+    accept_encoding: Option<str>,
+    static_dir: Option<str>,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    if rid == ROUTE_STATIC {
+        let .Some(rel) = strip_prefix(path, "/static/") else {
+            return .Some(http.Response.status(404))
+        }
+        if !is_safe_rel_path(rel) {
+            return .Some(http.Response.status(404))
+        }
+        let (_, st_root) = match resolve_roots(static_dir) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Some(http.Response.status(500)),
+        }
+        return .Some(serve_file(method, join_rel(st_root, rel), CACHE_IMMUTABLE, accept_encoding))
+    }
+    if rid == ROUTE_ASSETS {
+        let .Some(rel) = strip_prefix(path, "/assets/") else {
+            return .Some(http.Response.status(404))
+        }
+        if !is_safe_rel_path(rel) {
+            return .Some(http.Response.status(404))
+        }
+        let (spa_root, _) = match resolve_roots(static_dir) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Some(http.Response.status(500)),
+        }
+        let asset_root = join_rel(spa_root, "assets")
+        return .Some(serve_file(method, join_rel(asset_root, rel), CACHE_IMMUTABLE, accept_encoding))
+    }
+    if rid == ROUTE_INDEX {
+        let (spa_root, _) = match resolve_roots(static_dir) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Some(http.Response.status(500)),
+        }
+        return .Some(serve_shell(method, spa_root, "index.html", accept_encoding))
+    }
+    .None
+}
+
+/// Handles unmatched requests: returns JSON 404 on machine paths, bare 404 on non-GET/HEAD or
+/// `/admin/reset-state`, and serves the SPA shell for GET/HEAD page routes.
+pub fn fallback(
+    method: http.Method,
+    path: str,
+    accept_encoding: Option<str>,
+    static_dir: Option<str>,
+) -> http.Response needs { std.sys.Fs } {
+    if is_machine_path(path) {
+        return arbo.server.ui.api_error(404, "not_found", "No such endpoint.")
+    }
+    if !(method is .Get | .Head) || path == "/admin/reset-state" {
+        return http.Response.status(404)
+    }
+    let (spa_root, _) = match resolve_roots(static_dir) {
+        .Ok(pair) => pair,
+        .Err(_) => return http.Response.status(500),
+    }
+    let shell = if path.starts_with("/status/") { "status.html" } else { "index.html" }
+    serve_shell(method, spa_root, shell, accept_encoding)
+}

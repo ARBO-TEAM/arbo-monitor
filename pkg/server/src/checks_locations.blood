@@ -1,0 +1,721 @@
+namespace arbo.server.checks.locations
+
+/// Prefix carried by every remote probe location token (ARBO counterpart of `ak_`).
+pub const TOKEN_PREFIX: str = "al_"
+priv const TOKEN_PREFIX_LEN: u64 = 9
+priv const TOUCH_EVERY_S: i64 = 30
+priv const MAX_LATENCY_MS: i64 = 600_000
+priv const MAX_ERROR_BYTES: u64 = 1024
+
+/// Persisted location summary shown on the Admin Locations page.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct LocationRow {
+    pub id: i64
+    pub name: str
+    pub token_prefix: str
+    pub last_seen_at: Option<i64>
+    pub monitors: i64
+    pub created_at: i64
+}
+
+/// Location `(id, name)` pair returned for monitor forms and checks options.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct LocationChoice {
+    pub id: i64
+    pub name: str
+}
+
+/// Monitor reference returned when inspecting which monitors run from a location.
+@derive(Eq, Show, sql.Row)
+pub struct LocationMonitorRow {
+    pub id: i64
+    pub project_id: i64
+    pub name: str
+}
+
+/// Newest check observation recorded at a place for monitor detail views. Serializes as JSON `[checked_at, ok, error]`.
+@derive(Eq, Show)
+pub struct PlaceLastView {
+    pub checked_at: i64
+    pub ok: bool
+    pub error: Option<str>
+}
+
+impl std.Json for PlaceLastView {
+    fn to_json(v: PlaceLastView, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json<i64>(v.checked_at, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<bool>(v.ok, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<Option<str>>(v.error, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PlaceLastView fails { std.json.Bad } {
+        std.Json.from_json_at<PlaceLastView>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PlaceLastView fails { std.json.Bad } {
+        arbo.server.ui.json_begin_tuple(bytes, mut at, depth)?
+        let checked_at: i64 = std.Json.from_json_at<i64>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let ok: bool = std.Json.from_json_at<bool>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let error: Option<str> = std.Json.from_json_at<Option<str>>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .CloseList, "]")?
+        PlaceLastView { checked_at, ok, error }
+    }
+    fn absent() -> PlaceLastView fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "PlaceLastView", found: .Missing }
+    }
+}
+
+/// One place a monitor checks from (`location_id = None` is this server).
+@derive(Eq, Show, std.Json)
+pub struct PlaceView {
+    pub location_id: Option<i64>
+    pub name: str
+    pub last: Option<PlaceLastView>
+}
+
+/// Domain errors returned when creating a remote probe location.
+@derive(Copy, Eq, Show)
+pub enum LocationError {
+    BadName
+    Taken
+    Full
+}
+
+/// Human-readable message for a location creation failure.
+pub fn LocationError.message(e: LocationError) -> str {
+    match e {
+        .BadName => "Enter a name of 1 to 40 characters.",
+        .Taken => "A location already has this name.",
+        .Full => "ARBO takes ${arbo.core.caps.LOCATIONS} locations at most, so delete one first.",
+    }
+}
+
+/// Wire sign-in credentials sent to a remote probe. Omits `Show` so secrets are never formatted.
+@derive(Eq, std.Json)
+pub struct ProbeJobAuth {
+    pub kind: str
+    pub user: Option<str>
+    pub header: Option<str>
+    pub secret: str
+}
+
+/// Wire check job exchanged on `/api/v1/probe/work`. Omits `Show` because `auth` carries a secret.
+@derive(Eq, std.Json)
+pub struct ProbeJob {
+    pub monitor_id: i64
+    pub kind: str
+    pub target: str
+    pub method: str
+    pub headers: str
+    pub body: Option<str>
+    pub timeout_ms: i64
+    pub expected_status: str
+    pub keyword: Option<str>
+    pub skip_tls_verify: bool
+    pub expected_address: Option<str>
+    pub auth: Option<ProbeJobAuth>
+    pub secret_gone: bool
+}
+
+/// One check result posted by a remote probe on `/api/v1/probe/results`.
+@derive(Eq, Show, std.Json)
+pub struct Reported {
+    pub monitor_id: i64
+    pub ok: bool
+    pub status_code: Option<u16>
+    pub latency_ms: i64
+    pub error: Option<str>
+}
+
+/// Converts a domain `probe.Job` into its wire representation for `/api/v1/probe/work`.
+pub fn probe_job_from_job(job: arbo.server.checks.probe.Job) -> ProbeJob {
+    let auth: Option<ProbeJobAuth> = match job.auth {
+        .Some(a) => .Some(ProbeJobAuth {
+            kind: a.kind.clone(),
+            user: a.user.clone(),
+            header: a.header.clone(),
+            secret: a.secret.clone(),
+        }),
+        .None => .None,
+    }
+    ProbeJob {
+        monitor_id: job.monitor_id,
+        kind: job.kind.clone(),
+        target: job.target.clone(),
+        method: job.method.clone(),
+        headers: job.headers.clone(),
+        body: job.body.clone(),
+        timeout_ms: job.timeout_ms,
+        expected_status: job.expected_status.clone(),
+        keyword: job.keyword.clone(),
+        skip_tls_verify: job.skip_tls_verify,
+        expected_address: job.expected_address.clone(),
+        auth,
+        secret_gone: job.secret_gone,
+    }
+}
+
+/// Converts a wire `ProbeJob` back into a `probe.Job` for `arbo probe` execution.
+pub fn job_from_probe_job(job: ProbeJob) -> arbo.server.checks.probe.Job {
+    let auth: Option<arbo.server.checks.probe.JobAuth> = match job.auth {
+        .Some(a) => .Some(arbo.server.checks.probe.JobAuth {
+            kind: a.kind.clone(),
+            user: a.user.clone(),
+            header: a.header.clone(),
+            secret: a.secret.clone(),
+        }),
+        .None => .None,
+    }
+    arbo.server.checks.probe.Job {
+        monitor_id: job.monitor_id,
+        kind: job.kind.clone(),
+        target: job.target.clone(),
+        method: job.method.clone(),
+        headers: job.headers.clone(),
+        body: job.body.clone(),
+        timeout_ms: job.timeout_ms,
+        expected_status: job.expected_status.clone(),
+        keyword: job.keyword.clone(),
+        skip_tls_verify: job.skip_tls_verify,
+        expected_address: job.expected_address.clone(),
+        auth,
+        secret_gone: job.secret_gone,
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct AuthRow {
+    id: i64
+    last_seen_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct NewestResultRow {
+    checked_at: i64
+    ok: i64
+    error: Option<str>
+}
+
+@derive(Copy, sql.Row)
+priv struct IdRow {
+    id: i64
+}
+
+priv fn new_token() -> (str, str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    if raw.len() != 16 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    let bytes: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    let tok = "${TOKEN_PREFIX}${arbo.core.token.token_from_entropy(bytes)}"
+    let prefix = arbo.core.token.prefix_of(tok, TOKEN_PREFIX_LEN)
+    let hash = arbo.core.token.hash(tok)
+    (tok, prefix, hash)
+}
+
+priv fn names_tx(mut tx: sql.Tx) -> Vec<LocationChoice> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.LOCATIONS
+    tx.query_as<LocationChoice>(sql"""
+        SELECT id, name FROM locations ORDER BY name LIMIT $limit
+    """)?
+}
+
+priv fn of_monitor_tx(
+    mut tx: sql.Tx,
+    monitor_id: i64,
+) -> Vec<LocationChoice> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.LOCATIONS
+    tx.query_as<LocationChoice>(sql"""
+        SELECT l.id, l.name
+        FROM monitor_locations ml
+        JOIN locations l ON l.id = ml.location_id
+        WHERE ml.monitor_id = $monitor_id
+        ORDER BY l.name
+        LIMIT $limit
+    """)?
+}
+
+priv fn touch_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE locations SET last_seen_at = $at WHERE id = $id")?
+}
+
+priv fn any_due(location_id: i64, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let flag = sql"""
+        SELECT EXISTS (
+            SELECT 1 FROM monitor_locations ml
+            JOIN monitors m ON m.id = ml.monitor_id
+            WHERE ml.location_id = $location_id AND ml.next_check_at <= $at AND m.paused_at IS NULL
+        )
+    """.scalar_opt<i64>()? ?? 0
+    flag == 1
+}
+
+priv fn claim_for_location_tx(
+    mut tx: sql.Tx,
+    location_id: i64,
+    at: i64,
+    limit: i64,
+) -> Vec<arbo.server.checks.store.RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    let due = tx.query_as<arbo.server.checks.store.RawMonitorRow>(sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        JOIN monitor_locations ml ON ml.monitor_id = m.id
+        WHERE ml.location_id = $location_id AND ml.next_check_at <= $at AND m.paused_at IS NULL
+        ORDER BY ml.next_check_at, m.id
+        LIMIT $limit
+    """)?
+    for i in 0..due.len() {
+        let mid = due[i].id
+        let next = std.i64.saturating_add(at, due[i].interval_s)
+        // Claims a probe never answered expire with their newest claim so stale counts reset to 1.
+        let _ = tx.exec(sql"""
+            UPDATE monitor_locations
+            SET next_check_at = $next,
+                claimed_at = $at,
+                open_claims = CASE
+                    WHEN claimed_at IS NULL
+                      OR claimed_at < $at - (SELECT 2 * interval_s + timeout_ms / 1000 + 30 FROM monitors WHERE id = monitor_locations.monitor_id)
+                    THEN 1
+                    ELSE min(open_claims + 1, 2)
+                END
+            WHERE monitor_id = $mid AND location_id = $location_id
+        """)?
+    }
+    due
+}
+
+priv fn answer_claim_tx(
+    mut tx: sql.Tx,
+    monitor_id: i64,
+    location_id: i64,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    // Spending the claim inside the write also skips deleted monitors and stale claims.
+    let changed = tx.exec(sql"""
+        UPDATE monitor_locations
+        SET open_claims = open_claims - 1
+        WHERE monitor_id = $monitor_id AND location_id = $location_id
+          AND open_claims > 0
+          AND claimed_at >= $now - (SELECT 2 * interval_s + timeout_ms / 1000 + 30 FROM monitors WHERE id = monitor_locations.monitor_id)
+    """)?
+    changed > 0
+}
+
+priv fn newest_sample_tx(
+    mut tx: sql.Tx,
+    monitor_id: i64,
+    location_id: Option<i64>,
+) -> Option<arbo.core.verdict.CheckSample> needs { sql.Db } fails { sql.Error } {
+    let row = match location_id {
+        .Some(lid) => tx.query_opt<NewestResultRow>(sql"""
+            SELECT checked_at, ok, error FROM check_results
+            WHERE monitor_id = $monitor_id AND location_id = $lid
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        """)?,
+        .None => tx.query_opt<NewestResultRow>(sql"""
+            SELECT checked_at, ok, error FROM check_results
+            WHERE monitor_id = $monitor_id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        """)?,
+    }
+    match row {
+        .Some(r) => .Some(arbo.core.verdict.CheckSample {
+            checked_at: r.checked_at,
+            ok: r.ok != 0,
+            error: r.error,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn build_job_tx(
+    mut tx: sql.Tx,
+    m: arbo.server.checks.Monitor,
+) -> arbo.server.checks.probe.Job needs { sql.Db } fails { sql.Error } {
+    let signs_in = m.kind == "http" && m.auth_kind != "none"
+    let secret: Option<str> = if signs_in {
+        match m.auth_secret_id {
+            .Some(sid) => arbo.server.projects.secrets.value_of_tx(mut tx, m.project_id, sid)?,
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let secret_gone = signs_in && secret is .None
+    let auth: Option<arbo.server.checks.probe.JobAuth> = if signs_in {
+        match secret {
+            .Some(val) => .Some(arbo.server.checks.probe.JobAuth {
+                kind: m.auth_kind.clone(),
+                user: m.auth_user.clone(),
+                header: m.auth_header.clone(),
+                secret: val,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    arbo.server.checks.probe.Job {
+        monitor_id: m.id,
+        kind: m.kind.clone(),
+        target: m.url.clone(),
+        method: m.method.clone(),
+        headers: m.headers.clone() ?? "",
+        body: m.body.clone(),
+        timeout_ms: m.timeout_ms,
+        expected_status: m.expected_status.clone(),
+        keyword: m.keyword.clone(),
+        skip_tls_verify: m.skip_tls_verify,
+        expected_address: m.expected_address.clone(),
+        auth,
+        secret_gone,
+    }
+}
+
+priv fn clamp_latency(ms: i64) -> i64 {
+    if ms < 0 {
+        0
+    } else if ms > MAX_LATENCY_MS {
+        MAX_LATENCY_MS
+    } else {
+        ms
+    }
+}
+
+priv fn contains_i64(items: [i64], target: i64) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists all remote probe locations ordered by name (capped at `caps.LOCATIONS`).
+pub fn list() -> Vec<LocationRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.LOCATIONS
+    sql"""
+        SELECT l.id, l.name, l.token_prefix, l.last_seen_at,
+               (SELECT count(*) FROM monitor_locations WHERE location_id = l.id) AS monitors,
+               l.created_at
+        FROM locations l
+        ORDER BY l.name
+        LIMIT $limit
+    """.query_as<LocationRow>()?
+}
+
+/// Counts configured remote probe locations.
+pub fn count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM locations".scalar_opt<i64>()? ?? 0
+}
+
+/// Lists every location as `(id, name)` for monitor forms and `/api/ui/check-options`.
+pub fn names() -> Vec<LocationChoice> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.LOCATIONS
+    sql"SELECT id, name FROM locations ORDER BY name LIMIT $limit".query_as<LocationChoice>()?
+}
+
+/// Creates a new location with a fresh `al_` token (9-byte prefix stored, SHA-256 hash stored).
+pub fn create(
+    raw_name: str,
+    now: i64,
+) -> Result<(i64, str), LocationError> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let name = std.text.trim(raw_name)
+    let len = std.text.char_count(name)
+    if len == 0 || len > 40 {
+        return .Err(.BadName)
+    }
+    let (tok, prefix, hash) = new_token()?
+    let res: Result<i64, LocationError> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, LocationError> {
+        let total = tx.scalar_opt<i64>(sql"SELECT count(*) FROM locations")? ?? 0
+        if total >= arbo.core.caps.LOCATIONS {
+            return .Err(.Full)
+        }
+        let taken = tx.scalar_opt<i64>(sql"SELECT count(*) FROM locations WHERE name = $name")? ?? 0
+        if taken > 0 {
+            return .Err(.Taken)
+        }
+        let id = tx.scalar<i64>(sql"""
+            INSERT INTO locations (name, token_hash, token_prefix, created_at)
+            VALUES ($name, $hash, $prefix, $now)
+            RETURNING id
+        """)?
+        .Ok(id)
+    })?
+    match res {
+        .Ok(id) => .Ok((id, tok)),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Rotates a location's `al_` token immediately and clears `last_seen_at`.
+pub fn rotate(id: i64) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let (tok, prefix, hash) = new_token()?
+    let changed = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        tx.exec(sql"""
+            UPDATE locations SET token_hash = $hash, token_prefix = $prefix, last_seen_at = NULL
+            WHERE id = $id
+        """)?
+    })?
+    if changed > 0 { .Some(tok) } else { .None }
+}
+
+/// Lists monitors assigned to `location_id`, capped at `caps.LOCATION_MONITORS_SHOWN`.
+pub fn monitors_of(location_id: i64) -> Vec<LocationMonitorRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.LOCATION_MONITORS_SHOWN
+    sql"""
+        SELECT m.id, m.project_id, m.name
+        FROM monitor_locations ml
+        JOIN monitors m ON m.id = ml.monitor_id
+        WHERE ml.location_id = $location_id
+        ORDER BY m.name
+        LIMIT $limit
+    """.query_as<LocationMonitorRow>()?
+}
+
+/// Deletes a location (cascading its assignments/results) and clamps affected monitors' quorum.
+pub fn delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let changed = tx.exec(sql"DELETE FROM locations WHERE id = $id")?
+        if changed > 0 {
+            let _ = tx.exec(sql"""
+                UPDATE monitors
+                SET quorum = 1 + (SELECT count(*) FROM monitor_locations WHERE monitor_id = monitors.id)
+                WHERE quorum > 1 + (SELECT count(*) FROM monitor_locations WHERE monitor_id = monitors.id)
+            """)?
+        }
+        changed > 0
+    })?
+}
+
+/// Looks up `(location_id, last_seen_at)` for a raw bearer token (`al_...`).
+pub fn authenticate(raw: str) -> Option<(i64, Option<i64>)> needs { sql.Db } fails { sql.Error } {
+    let hash = arbo.core.token.hash(std.text.trim(raw))
+    let row = sql"SELECT id, last_seen_at FROM locations WHERE token_hash = $hash".query_opt<AuthRow>()?
+    match row {
+        .Some(r) => .Some((r.id, r.last_seen_at)),
+        .None => .None,
+    }
+}
+
+/// Claims up to `free` (clamped to `1..=caps.PROBE_BATCH`) due checks for `location_id`.
+/// Takes the write lock only when work is due or `last_seen_at` is stale by at least 30 s.
+pub fn claim_work(
+    location_id: i64,
+    last_seen_at: Option<i64>,
+    free: i64,
+    now: i64,
+) -> Vec<arbo.server.checks.probe.Job> needs { sql.Db } fails { sql.Error } {
+    if !any_due(location_id, now)? {
+        let should_touch = match last_seen_at {
+            .Some(at) => std.i64.saturating_sub(now, at) >= TOUCH_EVERY_S,
+            .None => true,
+        }
+        if should_touch {
+            sql.tx_write(|mut tx: sql.Tx| {
+                touch_tx(mut tx, location_id, now)?
+            })?
+        }
+        return []
+    }
+    let limit = if free < 1 {
+        1i64
+    } else if free > arbo.core.caps.PROBE_BATCH {
+        arbo.core.caps.PROBE_BATCH
+    } else {
+        free
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<arbo.server.checks.probe.Job> {
+        touch_tx(mut tx, location_id, now)?
+        let raw_rows = claim_for_location_tx(mut tx, location_id, now, limit)?
+        let jobs: Vec<arbo.server.checks.probe.Job> = Vec.with_capacity(raw_rows.len())
+        for i in 0..raw_rows.len() {
+            let m = arbo.server.checks.monitor_from_raw(raw_rows[i].clone())
+            jobs.push(build_job_tx(mut tx, m)?)
+        }
+        jobs
+    })?
+}
+
+/// Stores each remote result that answers a fresh open claim, stamped with server `now`.
+/// Returns `(stored, skipped)`. Per Monita `technical-specs 14.7`, remote results feed the next
+/// local verdict evaluated by `signal_tx` inside `checks.record_check_batch` so `fails_to_open`
+/// counts local check cycles once each.
+pub fn post_results(
+    location_id: i64,
+    results: [Reported],
+    now: i64,
+) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (u64, u64) {
+        let stored: u64 = 0
+        let skipped: u64 = 0
+        for i in 0..results.len() {
+            let r = results[i]
+            if !answer_claim_tx(mut tx, r.monitor_id, location_id, now)? {
+                skipped = std.u64.saturating_add(skipped, 1)
+                continue
+            }
+            let err_opt: Option<str> = match r.error {
+                .Some(msg) => .Some(arbo.core.token.prefix_of(msg, MAX_ERROR_BYTES)),
+                .None => .None,
+            }
+            let check = arbo.server.checks.probe.CheckResult {
+                checked_at: now,
+                ok: r.ok,
+                status_code: r.status_code,
+                latency_ms: clamp_latency(r.latency_ms),
+                error: err_opt,
+                cert_expires_at: .None,
+            }
+            let held = arbo.server.maintenance.covers_tx(mut tx, .Monitor, r.monitor_id, now)? is .Some(_)
+            arbo.server.checks.store.insert_check_tx(mut tx, r.monitor_id, .Some(location_id), check, held)?
+            stored = std.u64.saturating_add(stored, 1)
+        }
+        touch_tx(mut tx, location_id, now)?
+        (stored, skipped)
+    })?
+}
+
+/// Checks whether every id in `ids` exists in `locations` inside `tx`.
+pub fn known_locations_tx(
+    mut tx: sql.Tx,
+    ids: [i64],
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() {
+        return true
+    }
+    let known = names_tx(mut tx)?
+    for i in 0..ids.len() {
+        let want = ids[i]
+        let found = for j in 0..known.len() {
+            if known[j].id == want {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Replaces `monitor_id`'s assigned locations with `ids`; kept locations preserve their schedule.
+pub fn set_for_monitor_tx(
+    mut tx: sql.Tx,
+    monitor_id: i64,
+    ids: [i64],
+    first_check_at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let existing = of_monitor_tx(mut tx, monitor_id)?
+    for i in 0..existing.len() {
+        let lid = existing[i].id
+        if !contains_i64(ids, lid) {
+            let _ = tx.exec(sql"""
+                DELETE FROM monitor_locations WHERE monitor_id = $monitor_id AND location_id = $lid
+            """)?
+        }
+    }
+    for i in 0..ids.len() {
+        let lid = ids[i]
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO monitor_locations (monitor_id, location_id, next_check_at)
+            VALUES ($monitor_id, $lid, $first_check_at)
+        """)?
+    }
+}
+
+/// Evaluates a local check's incident signal, running `arbo.core.verdict.judge` across all fresh
+/// assigned place results when `monitor.located > 0`.
+pub fn signal_tx(
+    mut tx: sql.Tx,
+    monitor: arbo.server.checks.Monitor,
+    result: arbo.server.checks.probe.CheckResult,
+    now: i64,
+) -> arbo.core.incidents.Signal needs { sql.Db } fails { sql.Error } {
+    let verdict: arbo.core.verdict.Verdict = if monitor.located == 0 {
+        if result.ok {
+            .Passed
+        } else {
+            .Failed { cause: result.error.clone() ?? "Check failed" }
+        }
+    } else {
+        let located = of_monitor_tx(mut tx, monitor.id)?
+        let places: Vec<arbo.core.verdict.PlaceResult> = Vec.with_capacity(located.len() + 1)
+        let local_sample = newest_sample_tx(mut tx, monitor.id, .None)?
+        places.push(arbo.core.verdict.PlaceResult {
+            name: arbo.core.verdict.THIS_SERVER,
+            newest: local_sample,
+        })
+        for i in 0..located.len() {
+            let loc = located[i]
+            let sample = newest_sample_tx(mut tx, monitor.id, .Some(loc.id))?
+            places.push(arbo.core.verdict.PlaceResult {
+                name: loc.name.clone(),
+                newest: sample,
+            })
+        }
+        arbo.core.verdict.judge(places.view_of(), monitor.interval_s, monitor.quorum, now)
+    }
+    match verdict {
+        .Passed => .CheckOk,
+        .Failed { cause } => .CheckFailed { cause },
+    }
+}
+
+/// Returns `(location_ids, places)` for a monitor detail response (empty when local-only).
+pub fn places(monitor_id: i64) -> (Vec<i64>, Vec<PlaceView>) needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> (Vec<i64>, Vec<PlaceView>) {
+        let located = of_monitor_tx(mut tx, monitor_id)?
+        if located.is_empty() {
+            return ([], [])
+        }
+        let ids: Vec<i64> = Vec.with_capacity(located.len())
+        let out: Vec<PlaceView> = Vec.with_capacity(located.len() + 1)
+        let local_last: Option<PlaceLastView> = match newest_sample_tx(mut tx, monitor_id, .None)? {
+            .Some(s) => .Some(PlaceLastView { checked_at: s.checked_at, ok: s.ok, error: s.error }),
+            .None => .None,
+        }
+        out.push(PlaceView {
+            location_id: .None,
+            name: arbo.core.verdict.THIS_SERVER,
+            last: local_last,
+        })
+        for i in 0..located.len() {
+            let loc = located[i]
+            ids.push(loc.id)
+            let last: Option<PlaceLastView> = match newest_sample_tx(mut tx, monitor_id, .Some(loc.id))? {
+                .Some(s) => .Some(PlaceLastView { checked_at: s.checked_at, ok: s.ok, error: s.error }),
+                .None => .None,
+            }
+            out.push(PlaceView {
+                location_id: .Some(loc.id),
+                name: loc.name.clone(),
+                last,
+            })
+        }
+        (ids, out)
+    })?
+}

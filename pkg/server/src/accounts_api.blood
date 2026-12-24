@@ -1,0 +1,1002 @@
+namespace arbo.server.accounts.api
+
+priv const R_LOGIN: u32 = 100
+priv const R_LOGIN_CODE: u32 = 101
+priv const R_LOGOUT: u32 = 102
+priv const R_ME: u32 = 103
+priv const R_INVITE_GET: u32 = 104
+priv const R_INVITE_POST: u32 = 105
+priv const R_ME_PASSWORD: u32 = 106
+priv const R_ME_AVATAR: u32 = 107
+priv const R_USER_AVATAR: u32 = 108
+priv const R_TF_STATUS: u32 = 109
+priv const R_TF_START: u32 = 110
+priv const R_TF_CONFIRM: u32 = 111
+priv const R_TF_OFF: u32 = 112
+priv const R_ADMIN_USERS_GET: u32 = 113
+priv const R_ADMIN_USERS_POST: u32 = 114
+priv const R_ADMIN_USER_INVITE: u32 = 115
+priv const R_ADMIN_USER_DISABLE: u32 = 116
+priv const R_ADMIN_USER_ENABLE: u32 = 117
+priv const R_ADMIN_USER_ROLE: u32 = 118
+priv const R_ADMIN_USER_TF_OFF: u32 = 119
+
+@derive(std.Json)
+priv struct MeView {
+    email: str
+    role: str
+    is_admin: bool
+    sees_all: bool
+    read_only: bool
+    base_url: str
+    utc_offset_min: i64
+    two_factor: bool
+    avatar_at: Option<i64>
+    id: i64
+}
+
+@derive(std.Json)
+priv struct ChallengeView {
+    two_factor: bool
+    challenge: str
+}
+
+@derive(Copy, std.Json)
+priv struct UsableView {
+    usable: bool
+}
+
+@derive(Copy, std.Json)
+priv struct TwoFactorStatusView {
+    on: bool
+    codes_left: i64
+}
+
+@derive(std.Json)
+priv struct TwoFactorSetupView {
+    secret: str
+    link: str
+    qr: str
+}
+
+@derive(std.Json)
+priv struct RecoveryCodesView {
+    recovery_codes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct UserView {
+    id: i64
+    email: str
+    role: str
+    status: str
+    created_at: i64
+    two_factor: bool
+    avatar_at: Option<i64>
+}
+
+@derive(std.Json)
+priv struct InvitedView {
+    email: str
+    link: str
+}
+
+priv fn to_user_view(move u: arbo.server.accounts.UserRow) -> UserView {
+    let status = match (u.disabled_at, u.password_hash) {
+        (.Some(_), _) => "disabled",
+        (.None, .None) => "invited",
+        (.None, .Some(_)) => "active",
+    }
+    UserView {
+        id: u.id,
+        email: u.email,
+        role: u.role,
+        status,
+        created_at: u.created_at,
+        two_factor: u.two_factor,
+        avatar_at: u.avatar_at,
+    }
+}
+
+priv fn signed_in_response(state: arbo.server.state.AppState, raw: str) -> http.Response {
+    let secure = arbo.server.accounts.is_secure_base_url(state.config.base_url)
+    http.Response.no_content().with_header("Set-Cookie", arbo.server.accounts.session_cookie(raw, secure))
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "account operation failed" })
+}
+
+priv fn map_tf_error(e: arbo.server.accounts.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .WrongCode => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("code", msg)),
+        .ChallengeGone => arbo.server.ui.Error.into_response(.Gone { message: msg }),
+        .TooMany { .. } => arbo.server.ui.Error.into_response(.TooMany { message: msg }),
+        .Internal { .. } => internal_err(),
+        _ => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+    }
+}
+
+priv fn map_settings_error(e: arbo.server.accounts.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .NoCurrent | .WrongPassword => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("current", msg)),
+        .PasswordTooShort => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("new", msg)),
+        .BadPicture { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("avatar", msg)),
+        .TooMany { .. } => arbo.server.ui.Error.into_response(.TooMany { message: msg }),
+        .Internal { .. } => internal_err(),
+        _ => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+    }
+}
+
+priv fn map_admin_error(e: arbo.server.accounts.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .Yourself => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        .OwnsProjects => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("role", msg)),
+        .NotSuperAdmin => arbo.server.ui.Error.into_response(.Forbidden),
+        .Internal { .. } => internal_err(),
+        _ => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("email", msg)),
+    }
+}
+
+priv fn parse_role(raw: str) -> Result<arbo.server.accounts.Role, http.Response> {
+    match arbo.server.accounts.Role.parse(raw) {
+        .Some(r) => .Ok(r),
+        .None => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("role", "Pick tech lead, supervisor or super admin."))),
+    }
+}
+
+priv fn handle_login(req: http.Request, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let email = match arbo.server.ui.json_str_req(c, "email") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let password = match arbo.server.ui.json_str_req(c, "password") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let res: Result<arbo.server.accounts.SignIn, http.Response> = try {
+        .Ok(arbo.server.accounts.login(state.limiter, email, password, now)?)
+    } catch {
+        arbo.server.accounts.Error.TooMany { retry_after_s } => {
+            .Err(arbo.server.ui.Error.into_response(.TooMany { message: arbo.server.accounts.Error.message(.TooMany { retry_after_s }) }))
+        }
+        arbo.server.accounts.Error.Internal { .. } => .Err(internal_err()),
+        arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. } => {
+            .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(arbo.server.accounts.Error.message(.BadCredentials))))
+        }
+        err => fail err,
+    }
+    match res {
+        .Ok(.Session { token }) => signed_in_response(state, token),
+        .Ok(.Code { challenge }) => arbo.server.ui.data_json(200, std.json.encode(ChallengeView { two_factor: true, challenge })),
+        .Err(resp) => resp,
+    }
+}
+
+priv fn handle_login_code(req: http.Request, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let challenge = match arbo.server.ui.json_str_or(c, "challenge", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let code = match arbo.server.ui.json_str_or(c, "code", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let res: Result<str, http.Response> = try {
+        .Ok(arbo.server.accounts.login_code(state.limiter, challenge, code, now)?)
+    } catch {
+        arbo.server.accounts.Error.WrongCode => .Err(map_tf_error(.WrongCode)),
+        arbo.server.accounts.Error.ChallengeGone => .Err(map_tf_error(.ChallengeGone)),
+        arbo.server.accounts.Error.TooMany { retry_after_s } => .Err(map_tf_error(.TooMany { retry_after_s })),
+        arbo.server.accounts.Error.AlreadyOn => .Err(map_tf_error(.AlreadyOn)),
+        arbo.server.accounts.Error.NotOn => .Err(map_tf_error(.NotOn)),
+        arbo.server.accounts.Error.NotPending => .Err(map_tf_error(.NotPending)),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+    match res {
+        .Ok(token) => signed_in_response(state, token),
+        .Err(resp) => resp,
+    }
+}
+
+priv fn handle_logout(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if arbo.server.accounts.session_token(req.header("cookie")) is .Some(raw) {
+        arbo.server.accounts.logout(raw)?
+    }
+    http.Response.no_content().with_header("Set-Cookie", arbo.server.accounts.clear_cookie())
+}
+
+priv fn handle_me(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let utc_offset_min = arbo.server.settings.utc_offset()?
+    let two_factor = arbo.server.accounts.tf_status(user.id)?.on
+    let avatar_at = arbo.server.accounts.avatar_at(user.id)?
+    arbo.server.ui.data_json(200, std.json.encode(MeView {
+        email: user.email.clone(),
+        role: arbo.server.accounts.Role.as_str(user.role),
+        is_admin: user.is_admin(),
+        sees_all: user.sees_all(),
+        read_only: user.is_read_only(),
+        base_url: state.config.base_url.clone(),
+        utc_offset_min,
+        two_factor,
+        avatar_at,
+        id: user.id,
+    }))
+}
+
+priv fn handle_invite_get(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(tok) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.Gone { message: arbo.server.accounts.Error.message(.InviteInvalid) })
+    }
+    if arbo.server.accounts.invite_is_usable(tok, now)? {
+        arbo.server.ui.data_json(200, std.json.encode(UsableView { usable: true }))
+    } else {
+        arbo.server.ui.Error.into_response(.Gone { message: arbo.server.accounts.Error.message(.InviteInvalid) })
+    }
+}
+
+priv fn handle_invite_post(req: http.Request, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(tok) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.Gone { message: arbo.server.accounts.Error.message(.InviteInvalid) })
+    }
+    if !arbo.server.accounts.invite_is_usable(tok, now)? {
+        return arbo.server.ui.Error.into_response(.Gone { message: arbo.server.accounts.Error.message(.InviteInvalid) })
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let password = match arbo.server.ui.json_str_req(c, "password") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let confirm = match arbo.server.ui.json_str_req(c, "password_confirm") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    if password != confirm {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("password_confirm", "The two passwords do not match."))
+    }
+    let res: Result<str, http.Response> = try {
+        .Ok(arbo.server.accounts.accept_invite(tok, password, now)?)
+    } catch {
+        arbo.server.accounts.Error.InviteInvalid => {
+            .Err(arbo.server.ui.Error.into_response(.Gone { message: arbo.server.accounts.Error.message(.InviteInvalid) }))
+        }
+        arbo.server.accounts.Error.PasswordTooShort => {
+            .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("password", arbo.server.accounts.Error.message(.PasswordTooShort))))
+        }
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+    match res {
+        .Ok(raw) => signed_in_response(state, raw),
+        .Err(resp) => resp,
+    }
+}
+
+priv fn handle_me_password(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let current = match arbo.server.ui.json_str_or(c, "current", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let next_pw = match arbo.server.ui.json_str_or(c, "new", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let raw_session = arbo.server.accounts.session_token(req.header("cookie")) ?? ""
+    try {
+        arbo.server.accounts.change_password(state.limiter, user.id, raw_session, current, next_pw, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.NoCurrent => map_settings_error(.NoCurrent),
+        arbo.server.accounts.Error.WrongPassword => map_settings_error(.WrongPassword),
+        arbo.server.accounts.Error.PasswordTooShort => map_settings_error(.PasswordTooShort),
+        arbo.server.accounts.Error.TooMany { retry_after_s } => map_settings_error(.TooMany { retry_after_s }),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_me_avatar(req: http.Request, path: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let field = match arbo.server.ui.json_str_or(c, "avatar", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.accounts.set_avatar(user.id, field, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.BadPicture { message } => map_settings_error(.BadPicture { message }),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_user_avatar(req: http.Request, path: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return http.Response.status(404)
+    }
+    let .Some(img) = arbo.server.accounts.avatar(id)? else {
+        return http.Response.status(404)
+    }
+    http.Response.bytes(200, move img.data)
+        .with_header("Content-Type", img.mime)
+        .with_header("Cache-Control", "private, max-age=31536000, immutable")
+}
+
+priv fn handle_tf_status(req: http.Request, path: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let st = arbo.server.accounts.tf_status(user.id)?
+    arbo.server.ui.data_json(200, std.json.encode(TwoFactorStatusView { on: st.on, codes_left: st.codes_left }))
+}
+
+priv fn handle_tf_start(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let current = match arbo.server.ui.json_str_or(c, "current", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let pw_err: Option<http.Response> = try {
+        let _ = arbo.server.accounts.check_current_password(state.limiter, user.id, current, now)?
+        .None
+    } catch {
+        arbo.server.accounts.Error.NoCurrent => .Some(map_settings_error(.NoCurrent)),
+        arbo.server.accounts.Error.WrongPassword => .Some(map_settings_error(.WrongPassword)),
+        arbo.server.accounts.Error.TooMany { retry_after_s } => .Some(map_settings_error(.TooMany { retry_after_s })),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => .Some(internal_err()),
+        err => fail err,
+    }
+    if pw_err is .Some(resp) {
+        return resp
+    }
+    try {
+        let setup = arbo.server.accounts.tf_start(user.id, user.email, now)?
+        arbo.server.ui.data_json(200, std.json.encode(TwoFactorSetupView {
+            secret: setup.secret,
+            link: setup.link,
+            qr: setup.qr,
+        }))
+    } catch {
+        arbo.server.accounts.Error.AlreadyOn => map_tf_error(.AlreadyOn),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_tf_confirm(req: http.Request, path: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let code = match arbo.server.ui.json_str_or(c, "code", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        let codes = arbo.server.accounts.tf_confirm(user.id, code, now)?
+        arbo.server.ui.data_json(200, std.json.encode(RecoveryCodesView { recovery_codes: codes }))
+    } catch {
+        arbo.server.accounts.Error.AlreadyOn => map_tf_error(.AlreadyOn),
+        arbo.server.accounts.Error.NotPending => map_tf_error(.NotPending),
+        arbo.server.accounts.Error.WrongCode => map_tf_error(.WrongCode),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_tf_off(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let code = match arbo.server.ui.json_str_or(c, "code", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.accounts.tf_turn_off(state.limiter, user.id, code, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.WrongCode => map_tf_error(.WrongCode),
+        arbo.server.accounts.Error.NotOn => map_tf_error(.NotOn),
+        arbo.server.accounts.Error.TooMany { retry_after_s } => map_tf_error(.TooMany { retry_after_s }),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let rows = arbo.server.accounts.list_users()?
+    let views: Vec<UserView> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        views.push(to_user_view(rows[i].clone()))
+    }
+    arbo.server.ui.data_json(200, std.json.encode(views))
+}
+
+priv fn handle_admin_invite(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let email_raw = match arbo.server.ui.json_str_or(c, "email", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let role_raw = match arbo.server.ui.json_str_or(c, "role", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let role = if role_raw.is_empty() {
+        arbo.server.accounts.Role.Tl
+    } else {
+        match parse_role(role_raw) {
+            .Ok(r) => r,
+            .Err(res) => return res,
+        }
+    }
+    try {
+        let link = arbo.server.accounts.invite(state.config.base_url, email_raw, role, now)?
+        arbo.server.ui.created_json(std.json.encode(InvitedView {
+            email: std.text.lower(std.text.trim(email_raw)),
+            link,
+        }))
+    } catch {
+        arbo.server.accounts.Error.EmailTaken => map_admin_error(.EmailTaken),
+        arbo.server.accounts.Error.InvalidEmail => map_admin_error(.InvalidEmail),
+        arbo.server.accounts.Error.Full => map_admin_error(.Full),
+        arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_reinvite(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let actor = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        let out = arbo.server.accounts.reset_sign_in(state.config.base_url, actor.id, id, now)?
+        arbo.server.ui.data_json(200, std.json.encode(InvitedView { email: out.email, link: out.link }))
+    } catch {
+        arbo.server.accounts.Error.Yourself => map_admin_error(.Yourself),
+        arbo.server.accounts.Error.NotFound => map_admin_error(.NotFound),
+        arbo.server.accounts.Error.NotSuperAdmin => map_admin_error(.NotSuperAdmin),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_disable(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.accounts.disable(actor.id, id, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.Yourself => map_admin_error(.Yourself),
+        arbo.server.accounts.Error.NotFound => map_admin_error(.NotFound),
+        arbo.server.accounts.Error.NotSuperAdmin => map_admin_error(.NotSuperAdmin),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_enable(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.accounts.enable(id, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.NotFound => map_admin_error(.NotFound),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_role(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let role_raw = match arbo.server.ui.json_str_or(c, "role", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let role = match parse_role(role_raw) {
+        .Ok(r) => r,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.accounts.set_role(actor.id, id, role, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.Yourself => map_admin_error(.Yourself),
+        arbo.server.accounts.Error.NotFound => map_admin_error(.NotFound),
+        arbo.server.accounts.Error.OwnsProjects => map_admin_error(.OwnsProjects),
+        arbo.server.accounts.Error.NotSuperAdmin => map_admin_error(.NotSuperAdmin),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_admin_tf_off(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.accounts.turn_off_two_factor(actor.id, id)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.accounts.Error.Yourself => map_admin_error(.Yourself),
+        arbo.server.accounts.Error.NotFound => map_admin_error(.NotFound),
+        arbo.server.accounts.Error.NotSuperAdmin => map_admin_error(.NotSuperAdmin),
+        arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+/// Registers all account, two-factor, user settings, and admin user routes.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/api/ui/login", R_LOGIN)?
+    b.add(.Post, "/api/ui/login/code", R_LOGIN_CODE)?
+    b.add(.Post, "/api/ui/logout", R_LOGOUT)?
+    b.add(.Get, "/api/ui/me", R_ME)?
+    b.add(.Get, "/api/ui/invites/{token}", R_INVITE_GET)?
+    b.add(.Post, "/api/ui/invites/{token}", R_INVITE_POST)?
+    b.add(.Post, "/api/ui/me/password", R_ME_PASSWORD)?
+    b.add(.Put, "/api/ui/me/avatar", R_ME_AVATAR)?
+    b.add(.Get, "/users/{id}/avatar", R_USER_AVATAR)?
+    b.add(.Get, "/api/ui/me/two-factor", R_TF_STATUS)?
+    b.add(.Post, "/api/ui/me/two-factor", R_TF_START)?
+    b.add(.Post, "/api/ui/me/two-factor/confirm", R_TF_CONFIRM)?
+    b.add(.Post, "/api/ui/me/two-factor/off", R_TF_OFF)?
+    b.add(.Get, "/api/ui/admin/users", R_ADMIN_USERS_GET)?
+    b.add(.Post, "/api/ui/admin/users", R_ADMIN_USERS_POST)?
+    b.add(.Post, "/api/ui/admin/users/{id}/invite", R_ADMIN_USER_INVITE)?
+    b.add(.Post, "/api/ui/admin/users/{id}/disable", R_ADMIN_USER_DISABLE)?
+    b.add(.Post, "/api/ui/admin/users/{id}/enable", R_ADMIN_USER_ENABLE)?
+    b.add(.Put, "/api/ui/admin/users/{id}/role", R_ADMIN_USER_ROLE)?
+    b.add(.Post, "/api/ui/admin/users/{id}/two-factor/off", R_ADMIN_USER_TF_OFF)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if rid == R_LOGIN {
+        .Some(handle_login(req, state, now)?)
+    } else if rid == R_LOGIN_CODE {
+        .Some(handle_login_code(req, state, now)?)
+    } else if rid == R_LOGOUT {
+        .Some(handle_logout(req)?)
+    } else if rid == R_ME {
+        .Some(handle_me(req, path, state, now)?)
+    } else if rid == R_INVITE_GET {
+        .Some(handle_invite_get(req, now)?)
+    } else if rid == R_INVITE_POST {
+        .Some(handle_invite_post(req, state, now)?)
+    } else if rid == R_ME_PASSWORD {
+        .Some(handle_me_password(req, path, state, now)?)
+    } else if rid == R_ME_AVATAR {
+        .Some(handle_me_avatar(req, path, now)?)
+    } else if rid == R_USER_AVATAR {
+        .Some(handle_user_avatar(req, path, now)?)
+    } else if rid == R_TF_STATUS {
+        .Some(handle_tf_status(req, path, now)?)
+    } else if rid == R_TF_START {
+        .Some(handle_tf_start(req, path, state, now)?)
+    } else if rid == R_TF_CONFIRM {
+        .Some(handle_tf_confirm(req, path, now)?)
+    } else if rid == R_TF_OFF {
+        .Some(handle_tf_off(req, path, state, now)?)
+    } else if rid == R_ADMIN_USERS_GET {
+        .Some(handle_admin_list(req, path, state, now)?)
+    } else if rid == R_ADMIN_USERS_POST {
+        .Some(handle_admin_invite(req, path, state, now)?)
+    } else if rid == R_ADMIN_USER_INVITE {
+        .Some(handle_admin_reinvite(req, path, state, now)?)
+    } else if rid == R_ADMIN_USER_DISABLE {
+        .Some(handle_admin_disable(req, path, state, now)?)
+    } else if rid == R_ADMIN_USER_ENABLE {
+        .Some(handle_admin_enable(req, path, state, now)?)
+    } else if rid == R_ADMIN_USER_ROLE {
+        .Some(handle_admin_role(req, path, state, now)?)
+    } else if rid == R_ADMIN_USER_TF_OFF {
+        .Some(handle_admin_tf_off(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched account route ids, returning `None` for non-account routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

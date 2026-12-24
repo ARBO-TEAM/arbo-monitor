@@ -1,0 +1,48 @@
+namespace arbo.server.health
+
+/// JSON payload returned by `GET /healthz`.
+@derive(std.Json, Eq, Show)
+pub struct Body {
+    pub status: str
+    pub db: str
+    pub scheduler_lag_s: i64
+    pub outbox_pending: Option<i64>
+    pub version: str
+}
+
+/// Counts outbox items not yet sent or failed (retries included).
+pub fn pending_outbox_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND failed_at IS NULL".scalar<i64>()?
+}
+
+/// Builds the `/healthz` response: 200 when DB responds and scheduler lag <= 30s, else 503.
+pub fn handle(last_tick: i64, now: i64) -> http.Response needs { sql.Db } {
+    let (db_ok, outbox_pending): (bool, Option<i64>) = try {
+        (true, .Some(pending_outbox_count()?))
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => (false, .None)
+    }
+    let lag = now - last_tick
+    let ok = db_ok && lag <= arbo.server.state.MAX_SCHEDULER_LAG_S
+    let body = Body {
+        status: if ok { "ok" } else { "fail" },
+        db: if db_ok { "ok" } else { "fail" },
+        scheduler_lag_s: lag,
+        outbox_pending,
+        version: arbo.server.state.VERSION,
+    }
+    let status: u16 = if ok { 200 } else { 503 }
+    http.Response.json(status, body)
+}

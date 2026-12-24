@@ -1,0 +1,352 @@
+namespace arbo.server.auth
+
+/// Prefix under which project API keys replace session cookies completely.
+pub const KEY_API: str = "/api/v1/projects/"
+
+/// Authenticated API key project and scope for ref-ID issuance routes.
+@derive(Eq, Show)
+pub struct ApiProject {
+    pub project: arbo.server.projects.Project
+    pub scope: arbo.server.projects.KeyScope
+}
+
+priv struct LiveKey {
+    id: i64
+    project: arbo.server.projects.Project
+    last_used_at: Option<i64>
+    scope: str
+    name: str
+}
+
+priv fn from_live_key_row(move r: arbo.server.projects.store.RawLiveKeyRow) -> LiveKey {
+    let project = arbo.server.projects.Project {
+        id: r.id,
+        owner_id: r.owner_id,
+        owner_email: r.owner_email,
+        owner_active: r.owner_active != 0,
+        owner_avatar_at: r.owner_avatar_at,
+        name: r.name,
+        slug: r.slug,
+        ip_allowlist: r.ip_allowlist,
+        created_at: r.created_at,
+        description: r.description,
+        icon_at: r.icon_at,
+        pages: arbo.server.projects.PublicPages {
+            incidents: r.show_incidents != 0,
+            known_issues: r.show_known_issues != 0,
+            report: r.show_report != 0,
+            changelog: r.show_changelog != 0,
+        },
+        indonesian: r.offer_indonesian != 0,
+        homepage_url: r.homepage_url,
+    }
+    LiveKey {
+        id: r.key_id,
+        project,
+        last_used_at: r.key_last_used_at,
+        scope: r.key_scope,
+        name: r.key_name,
+    }
+}
+
+priv fn scope_of(raw: str) -> arbo.server.projects.KeyScope {
+    arbo.server.projects.KeyScope.parse(raw) ?? .RefIds
+}
+
+priv fn unauthorized_key() -> http.Response {
+    arbo.server.ui.api_error(401, "unauthorized", "Missing or invalid API key.")
+}
+
+priv fn internal_error() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "authentication lookup failed" })
+}
+
+priv fn to_login(api: bool) -> http.Response {
+    if api {
+        arbo.server.ui.Error.into_response(.Unauthorized)
+    } else {
+        http.Response.empty(303).with_header("Location", "/login")
+    }
+}
+
+priv fn forbidden(api: bool) -> http.Response {
+    if api {
+        arbo.server.ui.Error.into_response(.Forbidden)
+    } else {
+        http.Response.text(403, "Your account cannot do this.")
+    }
+}
+
+priv fn bearer_key(req: http.Request) -> Option<str> {
+    let .Some(header) = req.header("authorization") else {
+        return .None
+    }
+    let pair = std.text.split_once(header, " ") catch {
+        NotFound { .. } => return .None
+    }
+    // RFC 7235: authorization scheme names are case-insensitive.
+    if !std.text.eq_ignore_ascii_case(pair.before, "bearer") {
+        return .None
+    }
+    let key = std.text.trim(pair.after)
+    if key.is_empty() {
+        .None
+    } else {
+        .Some(key)
+    }
+}
+
+priv fn xff_headers(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = req.rx.view_of()
+    let pos = req.head.headers.off.to_u64()
+    let end = pos + req.head.headers.len.to_u64()
+    if end > raw.len() {
+        return out
+    }
+    while pos < end {
+        let eol = http.line_end_of(raw, pos, end)
+        if eol == end {
+            break
+        }
+        let colon = for k in pos..eol {
+            if raw[k] == ':' {
+                break k
+            }
+        } else {
+            eol
+        }
+        if colon > pos && colon < eol && std.bytes.eq_ignore_ascii_case(raw, pos, colon, "x-forwarded-for") {
+            let val_opt: Option<str> = try {
+                .Some(http.text(raw, colon + 1, eol)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if val_opt is .Some(val) {
+                let trimmed = std.text.trim(val)
+                if !trimmed.is_empty() {
+                    out.push(trimmed)
+                }
+            }
+        }
+        pos = eol + 2
+    }
+    out
+}
+
+priv fn caller_ip(req: http.Request, trust_proxy: bool) -> Option<std.sys.IpAddr> {
+    let .Some(ip_text) = caller_ip_text(req, trust_proxy) else {
+        return .None
+    }
+    let ip = std.sys.IpAddr.parse(ip_text) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ip)
+}
+
+/// Extracts the caller IP string from `X-Forwarded-For` when `trust_proxy` is enabled.
+pub fn caller_ip_text(req: http.Request, trust_proxy: bool) -> Option<str> {
+    let xffs = xff_headers(req)
+    arbo.core.security.client_ip_from_headers(xffs.view_of(), .None, trust_proxy)
+}
+
+priv fn limiter_hit(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    limit: u32,
+    window_s: i64,
+    now: i64,
+) -> arbo.core.rate_limit.Verdict {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, arbo.core.rate_limit.Verdict>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| -> arbo.core.rate_limit.Verdict {
+            l.hit(key, limit, window_s, now)
+        },
+    )
+}
+
+priv fn try_touch_key(key_id: i64, now: i64) -> Result<(), sql.Error> needs { sql.Db } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.projects.store.touch_key_tx(mut tx, key_id, now)?
+        })?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn authenticate_key(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<LiveKey, http.Response> needs { sql.Db } {
+    let .Some(raw_key) = bearer_key(req) else {
+        return .Err(unauthorized_key())
+    }
+    let ip = caller_ip(req, state.config.trust_proxy)
+    let found = arbo.server.projects.store.find_live_key(arbo.core.token.hash(raw_key)) catch {
+        _ => return .Err(internal_error())
+    }
+    let .Some(raw_row) = found else {
+        return .Err(unauthorized_key())
+    }
+    let key = from_live_key_row(raw_row)
+    if key.project.ip_allowlist is .Some(list) {
+        let allowed = match ip {
+            .Some(addr) => arbo.server.projects.allowlist.contains(list, addr),
+            .None => false,
+        }
+        if !allowed {
+            return .Err(arbo.server.ui.api_error(403, "forbidden", "This IP may not use this key."))
+        }
+    }
+    // SEC-12: per-key limit read from settings on each call.
+    let raw_limit = arbo.server.settings.get_or("rl_key_per_min", 120)
+    let clamped = if raw_limit < 1 {
+        1u32
+    } else if raw_limit > std.u32.MAX.to_i64() {
+        std.u32.MAX
+    } else {
+        raw_limit.to_u32()
+    }
+    if limiter_hit(state.limiter, "key:${key.id}", clamped, 60, now) is .Deny { retry_after_s } {
+        return .Err(arbo.server.ui.too_many(path, retry_after_s))
+    }
+    let should_touch = match key.last_used_at {
+        .Some(at) => now - at >= 60,
+        .None => true,
+    }
+    if should_touch {
+        // ArboApp has no Stdio service; keep authenticating even if best-effort last_used_at update errors.
+        if try_touch_key(key.id, now) is .Err(touch_err) {
+            let _ = touch_err
+        }
+    }
+    .Ok(key)
+}
+
+/// Extracts the project and scope authenticated by `Authorization: Bearer ak_...`.
+pub fn api_project(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<ApiProject, http.Response> needs { sql.Db } {
+    let key = match authenticate_key(req, path, state, now) {
+        .Ok(k) => k,
+        .Err(res) => return .Err(res),
+    }
+    .Ok(ApiProject {
+        project: key.project,
+        scope: scope_of(key.scope),
+    })
+}
+
+/// Authenticates a project API key under `/api/v1/projects/{slug}/`, refusing `ref_ids` keys
+/// and returning 404 before handlers run when the slug belongs to another project.
+pub fn key_user(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<arbo.server.accounts.User, http.Response> needs { sql.Db } {
+    let key = match authenticate_key(req, path, state, now) {
+        .Ok(k) => k,
+        .Err(res) => return .Err(res),
+    }
+    let scope = scope_of(key.scope)
+    if scope is .RefIds {
+        return .Err(arbo.server.ui.api_error(403, "forbidden", "This key may only issue ref IDs."))
+    }
+    let rest = if path.starts_with(KEY_API) {
+        path[KEY_API.len()..path.len()]
+    } else {
+        ""
+    }
+    let slug = (std.text.split_once(rest, "/") catch {
+        NotFound { .. } => std.text.Pair { before: rest.clone(), after: "" }
+    }).before
+    if slug != key.project.slug {
+        return .Err(arbo.server.ui.api_error(404, "not_found", "This does not exist, or the key cannot open it."))
+    }
+    .Ok(arbo.server.accounts.User.for_key(arbo.server.accounts.KeyGrant {
+        project_id: key.project.id,
+        scope: arbo.server.projects.KeyScope.as_str(scope),
+        key_name: key.name,
+    }))
+}
+
+priv fn signed_in(
+    req: http.Request,
+    path: str,
+    now: i64,
+) -> Result<arbo.server.accounts.User, http.Response> needs { sql.Db } {
+    let api = path.starts_with("/api/")
+    let .Some(raw) = arbo.server.accounts.session_token(req.header("cookie")) else {
+        return .Err(to_login(api))
+    }
+    let resolved = arbo.server.accounts.resolve_session_user(raw, now) catch {
+        _ => return .Err(internal_error())
+    }
+    match resolved {
+        .Some(user) => .Ok(user),
+        .None => .Err(to_login(api)),
+    }
+}
+
+/// Signed-in user (or scoped API key under `/api/v1/projects/`); refuses supervisors and read keys on non-GET/HEAD.
+pub fn current_user(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<arbo.server.accounts.User, http.Response> needs { sql.Db } {
+    let user = if path.starts_with(KEY_API) {
+        match key_user(req, path, state, now) {
+            .Ok(u) => u,
+            .Err(res) => return .Err(res),
+        }
+    } else {
+        match signed_in(req, path, now) {
+            .Ok(u) => u,
+            .Err(res) => return .Err(res),
+        }
+    }
+    let safe = req.method() is .Get | .Head
+    if user.is_read_only() && !safe {
+        if user.key is .Some(_) {
+            return .Err(arbo.server.ui.api_error(403, "forbidden", "This key may only read."))
+        }
+        return .Err(forbidden(path.starts_with("/api/")))
+    }
+    .Ok(user)
+}
+
+/// Signed-in session user acting on their own account settings (allows supervisors to write).
+pub fn account_user(
+    req: http.Request,
+    path: str,
+    now: i64,
+) -> Result<arbo.server.accounts.User, http.Response> needs { sql.Db } {
+    signed_in(req, path, now)
+}
+
+/// Signed-in super admin, or supervisor on GET/HEAD; all others receive 403.
+pub fn admin_user(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<arbo.server.accounts.User, http.Response> needs { sql.Db } {
+    let user = match current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return .Err(res),
+    }
+    if user.sees_all() {
+        .Ok(user)
+    } else {
+        .Err(forbidden(path.starts_with("/api/")))
+    }
+}

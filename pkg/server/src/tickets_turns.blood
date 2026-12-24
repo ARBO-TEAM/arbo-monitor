@@ -1,0 +1,52 @@
+namespace arbo.server.tickets.turns
+
+/// Tracks ref IDs currently uploading images so one ref ID cannot consume every upload slot.
+pub linear struct Turns {
+    priv sending: std.sync.Shared<std.sync.Mutex<std.Map<i64, bool>>>
+}
+
+/// Allocates an empty upload turn tracker.
+pub fn Turns.new() -> Turns {
+    Turns {
+        sending: std.sync.Shared.new_mutex<std.Map<i64, bool>>(std.Map.new()),
+    }
+}
+
+/// Increments the refcount of the shared turn table.
+pub fn Turns.share(t: Turns) -> Turns {
+    Turns {
+        sending: std.sync.Shared.share(t.sending),
+    }
+}
+
+/// Releases the shared turn table handle.
+pub fn Turns.release(move t: Turns) {
+    let Turns { sending } = move t
+    std.sync.Shared.release_mutex<std.Map<i64, bool>>(move sending)
+}
+
+/// Claims the active upload turn for `ref_id`; returns `false` if one is already running.
+pub fn Turns.start(t: Turns, ref_id: i64) -> bool {
+    std.sync.Shared.with_mutex<std.Map<i64, bool>, bool>(t.sending, |mut m: std.Map<i64, bool>| -> bool {
+        if m.contains(ref_id) {
+            false
+        } else {
+            m.insert(ref_id, true)
+            true
+        }
+    })
+}
+
+/// Releases the active upload turn for `ref_id`.
+pub fn Turns.finish(t: Turns, ref_id: i64) {
+    std.sync.Shared.with_mutex<std.Map<i64, bool>, ()>(t.sending, |mut m: std.Map<i64, bool>| {
+        let _ = m.remove(ref_id)
+    })
+}
+
+/// Clears all active turns (used by test state resets).
+pub fn Turns.clear(t: Turns) {
+    std.sync.Shared.with_mutex<std.Map<i64, bool>, ()>(t.sending, |mut m: std.Map<i64, bool>| {
+        m.clear()
+    })
+}

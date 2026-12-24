@@ -1,0 +1,745 @@
+namespace arbo.server.cli.admin
+
+priv const DEFAULT_BIND: str = "127.0.0.1:7466"
+priv const DEFAULT_TRUST_PROXY: str = "true"
+priv const DEFAULT_DB_PATH: str = "/var/lib/arbo/arbo.db"
+priv const DEFAULT_BACKUP_DIR: str = "/var/backups/arbo"
+
+/// Errors raised while parsing `setup` or `admin` CLI arguments or reading stdin.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidArgs { message: str }
+    Io { message: str }
+    Env { message: str }
+    Config { message: str }
+    Account { message: str }
+}
+
+/// Human-readable description of a CLI admin error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidArgs { message } => message.clone(),
+        .Io { message } => message.clone(),
+        .Env { message } => message.clone(),
+        .Config { message } => message.clone(),
+        .Account { message } => message.clone(),
+    }
+}
+
+/// Parsed subcommand under `arbo admin`.
+@derive(Eq, Show)
+pub enum Cmd {
+    Create { email: str }
+    ResetPassword { email: str }
+    ResetSignIn { email: str }
+}
+
+priv fn env_non_empty(lookup: |str| -> Option<str>, primary: str, fallback: str) -> Option<str> {
+    if lookup(primary) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if lookup(fallback) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn default_mail_from(base_url: str) -> str {
+    let parsed = std.url.parse(base_url) catch {
+        std.Malformed { .. } => return "arbo@localhost",
+    }
+    if parsed.host.is_empty() {
+        "arbo@localhost"
+    } else {
+        "ARBO <arbo@${parsed.host}>"
+    }
+}
+
+priv fn default_for_key(key: str, base_url: str) -> str {
+    if key == "ARBO_BIND" {
+        DEFAULT_BIND
+    } else if key == "ARBO_TRUST_PROXY" {
+        DEFAULT_TRUST_PROXY
+    } else if key == "ARBO_DB_PATH" {
+        DEFAULT_DB_PATH
+    } else if key == "ARBO_BACKUP_DIR" {
+        DEFAULT_BACKUP_DIR
+    } else if key == "ARBO_MAIL_FROM" {
+        default_mail_from(base_url)
+    } else {
+        ""
+    }
+}
+
+priv fn file_value_last(entries: [arbo.server.cli.env.Entry], key: str) -> Option<str> {
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Computes the updated env file text and validated `Config` for `arbo setup --yes`.
+pub fn build_setup_env(
+    existing_text: str,
+    lookup: |str| -> Option<str>,
+) -> (str, arbo.core.config.Config) fails { Error } {
+    let existing = arbo.server.cli.env.parse(existing_text)
+    let keys: [(str, str)] = [
+        ("ARBO_BASE_URL", "MONITA_BASE_URL"),
+        ("ARBO_BIND", "MONITA_BIND"),
+        ("ARBO_TRUST_PROXY", "MONITA_TRUST_PROXY"),
+        ("ARBO_DB_PATH", "MONITA_DB_PATH"),
+        ("ARBO_BACKUP_DIR", "MONITA_BACKUP_DIR"),
+        ("ARBO_SMTP_URL", "MONITA_SMTP_URL"),
+        ("ARBO_MAIL_FROM", "MONITA_MAIL_FROM"),
+    ]
+    let updates: Vec<(str, str)> = [("ARBO_ENV", "prod")]
+    let base_url = ""
+    for i in 0..keys.len() {
+        let primary = keys[i].0.clone()
+        let fallback = keys[i].1.clone()
+        let from_file: Option<str> = match file_value_last(existing.view_of(), primary) {
+            .Some(v) => .Some(v),
+            .None => file_value_last(existing.view_of(), fallback),
+        }
+        let current = from_file ?? default_for_key(primary, base_url)
+        let chosen = env_non_empty(lookup, primary, fallback) ?? current
+        if primary == "ARBO_BASE_URL" {
+            base_url = chosen.clone()
+        }
+        updates.push((primary, chosen))
+    }
+    let next_text = arbo.server.cli.env.update(existing_text, updates.view_of()) catch {
+        err => fail .Env { message: err.message() },
+    }
+    let next_entries = arbo.server.cli.env.parse(next_text)
+    let cfg = arbo.core.config.Config.from_lookup(|k: str| -> Option<str> {
+        file_value_last(next_entries.view_of(), k)
+    }) catch {
+        err => fail .Config { message: err.message },
+    }
+    (next_text, cfg)
+}
+
+/// Parses `arbo admin <subcommand> --email <addr>` arguments.
+pub fn parse_admin_args(args: [str]) -> Cmd fails { Error } {
+    if args.is_empty() {
+        fail .InvalidArgs {
+            message: "usage: arbo admin <create|reset-password|reset-sign-in> --email <address>",
+        }
+    }
+    let sub = args[0]
+    let email_opt: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--email" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "missing value for --email" }
+            }
+            email_opt = .Some(args[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--email=") {
+            if std.text.get_view(a, 8, a.len()) is .Some(v) {
+                let out = std.text.with_capacity(v.len())
+                out.push(v)
+                email_opt = .Some(out)
+            }
+            i = i + 1
+        } else {
+            fail .InvalidArgs { message: "unknown flag for arbo admin $sub: $a" }
+        }
+    }
+    let .Some(raw_email) = email_opt else {
+        fail .InvalidArgs { message: "--email is required" }
+    }
+    let email = raw_email.trim()
+    if email.is_empty() {
+        fail .InvalidArgs { message: "--email cannot be empty" }
+    }
+    if sub == "create" {
+        .Create { email }
+    } else if sub == "reset-password" {
+        .ResetPassword { email }
+    } else if sub == "reset-sign-in" {
+        .ResetSignIn { email }
+    } else {
+        fail .InvalidArgs { message: "unknown admin command: $sub" }
+    }
+}
+
+/// Creates a super admin account in the active database.
+pub fn create_super_admin(
+    email: str,
+    password: str,
+    now: i64,
+) -> arbo.server.accounts.User needs { sql.Db, std.sys.Random } fails { sql.Error, arbo.server.accounts.Error } {
+    arbo.server.accounts.create_super_admin(email, password, now)?
+}
+
+/// Replaces a super admin's password, clearing active sessions and two-factor state.
+pub fn reset_password(
+    email: str,
+    password: str,
+    now: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error, arbo.server.accounts.Error } {
+    arbo.server.accounts.reset_super_admin_password(email, password, now)?
+}
+
+/// Turns off two-factor and issues a one-time 72-hour sign-in reset invite link for any active user.
+pub fn reset_sign_in(
+    base_url: str,
+    email: str,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, arbo.server.accounts.Error } {
+    arbo.server.accounts.reset_sign_in_by_email(base_url, email, now)?
+}
+
+priv fn read_line_stdin() -> str needs { std.sys.Stdio } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let byte_buf = std.bytes.Bytes.with_capacity(1)
+    loop {
+        byte_buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut byte_buf, 1) catch {
+            err => fail .Io { message: "failed reading stdin (${err.kind})" },
+        }
+        if n == 0 {
+            break
+        }
+        let b = byte_buf.view_of()[0]
+        if b == '\n' {
+            break
+        }
+        if b != '\r' {
+            out.push_byte(b)
+        }
+        if out.len() > 4096 {
+            fail .InvalidArgs { message: "input line exceeds 4096 bytes" }
+        }
+    }
+    if out.len() == 0 {
+        fail .Io { message: "stdin closed before receiving input" }
+    }
+    std.bytes.to_str(out.view_of()) catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "input is not valid UTF-8" },
+    }
+}
+
+priv fn read_line_or_empty() -> str needs { std.sys.Stdio } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let byte_buf = std.bytes.Bytes.with_capacity(1)
+    let saw_any = false
+    loop {
+        byte_buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut byte_buf, 1) catch {
+            err => fail .Io { message: "failed reading stdin (${err.kind})" },
+        }
+        if n == 0 {
+            break
+        }
+        saw_any = true
+        let b = byte_buf.view_of()[0]
+        if b == '\n' {
+            break
+        }
+        if b != '\r' {
+            out.push_byte(b)
+        }
+        if out.len() > 4096 {
+            fail .InvalidArgs { message: "input line exceeds 4096 bytes" }
+        }
+    }
+    if !saw_any {
+        fail .Io { message: "stdin closed before receiving input" }
+    }
+    std.bytes.to_str(out.view_of()) catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "input is not valid UTF-8" },
+    }
+}
+
+priv fn read_password(prompt: str) -> str needs { std.sys.Stdio, std.sys.Env } fails { Error } {
+    let from_env = env_non_empty(
+        |k: str| -> Option<str> { std.sys.Env.var(k) },
+        "ARBO_ADMIN_PASSWORD",
+        "MONITA_ADMIN_PASSWORD",
+    )
+    if from_env is .Some(pw) {
+        return pw
+    }
+    std.sys.Stdio.eprintln(prompt)
+    read_line_stdin()?
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(s)?
+        .Ok(())
+    } catch {
+        _ => .Err(std.sys.io(std.sys.IoKind.BrokenPipe, "<stdout>")),
+    }
+    res is .Ok(())
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn build_interactive_setup_env(
+    existing_text: str,
+) -> (str, arbo.core.config.Config) needs { std.sys.Stdio } fails { Error } {
+    let existing = arbo.server.cli.env.parse(existing_text)
+    let keys: [(str, str, str)] = [
+        ("ARBO_BASE_URL", "MONITA_BASE_URL", "Public URL (https://...)"),
+        ("ARBO_BIND", "MONITA_BIND", "Listen address"),
+        ("ARBO_TRUST_PROXY", "MONITA_TRUST_PROXY", "Trust X-Forwarded-For (true or false)"),
+        ("ARBO_DB_PATH", "MONITA_DB_PATH", "Database file"),
+        ("ARBO_BACKUP_DIR", "MONITA_BACKUP_DIR", "Backup folder"),
+        ("ARBO_SMTP_URL", "MONITA_SMTP_URL", "SMTP URL (optional)"),
+        ("ARBO_MAIL_FROM", "MONITA_MAIL_FROM", "Sender of alert emails"),
+    ]
+    let updates: Vec<(str, str)> = [("ARBO_ENV", "prod")]
+    let base_url = ""
+    for i in 0..keys.len() {
+        let primary = keys[i].0.clone()
+        let fallback = keys[i].1.clone()
+        let prompt = keys[i].2.clone()
+        let from_file: Option<str> = match file_value_last(existing.view_of(), primary) {
+            .Some(v) => .Some(v),
+            .None => file_value_last(existing.view_of(), fallback),
+        }
+        let current = from_file ?? default_for_key(primary, base_url)
+        std.sys.Stdio.eprintln("$prompt [$current]:")
+        let answer = read_line_or_empty()?.trim()
+        let chosen = if answer.is_empty() {
+            current
+        } else if answer == "-" {
+            ""
+        } else {
+            answer
+        }
+        if primary == "ARBO_BASE_URL" {
+            base_url = chosen.clone()
+        }
+        updates.push((primary, chosen))
+    }
+    let next_text = arbo.server.cli.env.update(existing_text, updates.view_of()) catch {
+        err => fail .Env { message: err.message() },
+    }
+    let next_entries = arbo.server.cli.env.parse(next_text)
+    let cfg = arbo.core.config.Config.from_lookup(|k: str| -> Option<str> {
+        file_value_last(next_entries.view_of(), k)
+    }) catch {
+        err => fail .Config { message: err.message },
+    }
+    (next_text, cfg)
+}
+
+/// Runs `arbo setup [--yes]`, writing `env_path` atomically and optionally creating the first
+/// super admin account.
+pub fn run_setup(env_path: str, yes: bool) -> u8 needs { std.sys.Host } {
+    let old_res: Result<str, arbo.server.cli.env.Error> = try {
+        let exists = std.sys.Fs.exists(env_path) catch {
+            err => fail arbo.server.cli.env.Error.Io { path: env_path.clone(), message: "${err.kind}" },
+        }
+        if !exists {
+            .Ok("")
+        } else {
+            .Ok(std.sys.Fs.read_text(env_path) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .Denied {
+                        fail arbo.server.cli.env.Error.PermissionDenied { path: env_path.clone() }
+                    }
+                    fail arbo.server.cli.env.Error.Io { path: env_path.clone(), message: "$kind" }
+                },
+                std.Malformed { .. } => fail arbo.server.cli.env.Error.InvalidUtf8 { path: env_path.clone() },
+            })
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let old = match old_res {
+        .Ok(text) => text,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("arbo setup: ${err.message()}")
+            return 1
+        }
+    }
+    let admin_email_env = env_non_empty(
+        |k: str| -> Option<str> { std.sys.Env.var(k) },
+        "ARBO_ADMIN_EMAIL",
+        "MONITA_ADMIN_EMAIL",
+    )
+    let admin_pw_env = env_non_empty(
+        |k: str| -> Option<str> { std.sys.Env.var(k) },
+        "ARBO_ADMIN_PASSWORD",
+        "MONITA_ADMIN_PASSWORD",
+    )
+    // Fail before writing the env file if scripted setup cannot create its requested admin.
+    if yes && admin_email_env is .Some(_) && admin_pw_env is .None {
+        std.sys.Stdio.eprintln("arbo setup: ARBO_ADMIN_PASSWORD is required with ARBO_ADMIN_EMAIL; nothing was written")
+        return 1
+    }
+    let built: Result<(str, arbo.core.config.Config), Error> = try {
+        if yes {
+            .Ok(build_setup_env(old, |k: str| -> Option<str> { std.sys.Env.var(k) })?)
+        } else {
+            std.sys.Stdio.eprintln("ARBO setup writes $env_path. Enter keeps the bracketed value; - leaves it empty.")
+            .Ok(build_interactive_setup_env(old)?)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let (next_text, cfg) = match built {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("arbo setup: ${err.message()}")
+            return 1
+        }
+    }
+    if next_text == old {
+        let _ = write_stdout("nothing changed in $env_path\n")
+    } else {
+        let write_res: Result<(), arbo.server.cli.env.Error> = try {
+            arbo.server.cli.env.write_atomic(env_path, next_text)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if write_res is .Err(err) {
+            std.sys.Stdio.eprintln("arbo setup: ${err.message()}")
+            return 1
+        }
+        let _ = write_stdout("wrote $env_path\n")
+    }
+    let email_opt: Option<str> = if yes {
+        admin_email_env
+    } else {
+        std.sys.Stdio.eprintln("First super admin email (blank to skip):")
+        let line: Result<str, Error> = try { .Ok(read_line_or_empty()?) } catch { err => .Err(err) }
+        match line {
+            .Ok(v) => {
+                let t = v.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("arbo setup: ${err.message()}")
+                return 1
+            }
+        }
+    }
+    if email_opt is .Some(email) {
+        let pw_res: Result<str, Error> = try {
+            if yes {
+                let .Some(pw) = admin_pw_env else {
+                    fail Error.InvalidArgs { message: "ARBO_ADMIN_PASSWORD is required with ARBO_ADMIN_EMAIL" }
+                }
+                .Ok(pw)
+            } else {
+                .Ok(read_password("Password for $email:")?)
+            }
+        } catch {
+            err => .Err(err),
+        }
+        let password = match pw_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("arbo setup: ${err.message()}")
+                return 1
+            }
+        }
+        let db_res: Result<u8, str> = try {
+            provide { sql.sqlite.Open(cfg.db_path, .{}) } {
+                let init_res: Result<(), sql.Error> = try {
+                    let _ = arbo.server.app.init_database()?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if init_res is .Err(err) {
+                    Result<u8, str>.Err("database error: $err")
+                } else {
+                    let u_res: Result<arbo.server.accounts.User, arbo.server.accounts.Error> = try {
+                        .Ok(create_super_admin(email, password, now_unix_s())?)
+                    } catch {
+                        arbo.server.accounts.Error.EmailTaken => .Err(.EmailTaken),
+                        arbo.server.accounts.Error.InvalidEmail => .Err(.InvalidEmail),
+                        arbo.server.accounts.Error.PasswordTooShort => .Err(.PasswordTooShort),
+                        arbo.server.accounts.Error.Full => .Err(.Full),
+                        arbo.server.accounts.Error.Internal { message } => .Err(.Internal { message }),
+                        sql.Error.Connection
+                            | sql.Error.Busy
+                            | sql.Error.Timeout
+                            | sql.Error.UniqueViolation
+                            | sql.Error.ForeignKeyViolation
+                            | sql.Error.Constraint
+                            | sql.Error.Syntax { .. }
+                            | sql.Error.NotFound
+                            | sql.Error.Decode
+                            | sql.Error.Transaction
+                            | sql.Error.MigrationMismatch { .. }
+                            | sql.Error.Usage
+                            | sql.Error.Internal => .Err(.Internal { message: "database error" }),
+                        err => fail err,
+                    }
+                    match u_res {
+                        .Ok(user) => {
+                            let _ = write_stdout("created super admin ${user.email}\n")
+                            Result<u8, str>.Ok(0u8)
+                        }
+                        .Err(.EmailTaken) => {
+                            let _ = write_stdout("an account with $email already exists; kept\n")
+                            Result<u8, str>.Ok(0u8)
+                        }
+                        .Err(ae) => Result<u8, str>.Err(ae.message()),
+                    }
+                }
+            }
+        } catch {
+            sql.Error.Connection
+                | sql.Error.Busy
+                | sql.Error.Timeout
+                | sql.Error.UniqueViolation
+                | sql.Error.ForeignKeyViolation
+                | sql.Error.Constraint
+                | sql.Error.Syntax { .. }
+                | sql.Error.NotFound
+                | sql.Error.Decode
+                | sql.Error.Transaction
+                | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage
+                | sql.Error.Internal => Result<u8, str>.Err("database error"),
+            arbo.server.accounts.Error.BadCredentials
+                | arbo.server.accounts.Error.TooMany { .. }
+                | arbo.server.accounts.Error.InviteInvalid
+                | arbo.server.accounts.Error.NoSuchAdmin
+                | arbo.server.accounts.Error.NoSuchUser
+                | arbo.server.accounts.Error.EmailTaken
+                | arbo.server.accounts.Error.InvalidEmail
+                | arbo.server.accounts.Error.PasswordTooShort
+                | arbo.server.accounts.Error.Full
+                | arbo.server.accounts.Error.Yourself
+                | arbo.server.accounts.Error.NotFound
+                | arbo.server.accounts.Error.OwnsProjects
+                | arbo.server.accounts.Error.NotSuperAdmin
+                | arbo.server.accounts.Error.WrongCode
+                | arbo.server.accounts.Error.AlreadyOn
+                | arbo.server.accounts.Error.NotOn
+                | arbo.server.accounts.Error.NotPending
+                | arbo.server.accounts.Error.ChallengeGone
+                | arbo.server.accounts.Error.NoCurrent
+                | arbo.server.accounts.Error.WrongPassword
+                | arbo.server.accounts.Error.BadPicture { .. }
+                | arbo.server.accounts.Error.Internal { .. } => Result<u8, str>.Err("account error"),
+        }
+        if db_res is .Err(msg) {
+            std.sys.Stdio.eprintln("arbo setup: $msg")
+            return 1
+        }
+    }
+    let _ = write_stdout("next: sudo arbo service install\n")
+    0
+}
+
+/// Runs `arbo admin <create|reset-password|reset-sign-in> --email <addr>` against `config.db_path`.
+pub fn run_admin(args: [str], config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
+    let cmd = parse_admin_args(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo admin: ${err.message()}")
+            return 2
+        }
+    }
+    let password_opt: Option<str> = match cmd {
+        .Create { email } => {
+            let res: Result<str, Error> = try {
+                .Ok(read_password("Password for $email:")?)
+            } catch {
+                err => .Err(err),
+            }
+            match res {
+                .Ok(pw) => .Some(pw),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("arbo admin: ${err.message()}")
+                    return 1
+                }
+            }
+        }
+        .ResetPassword { email } => {
+            let res: Result<str, Error> = try {
+                .Ok(read_password("New password for $email:")?)
+            } catch {
+                err => .Err(err),
+            }
+            match res {
+                .Ok(pw) => .Some(pw),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("arbo admin: ${err.message()}")
+                    return 1
+                }
+            }
+        }
+        .ResetSignIn { .. } => .None,
+    }
+    let res: Result<u8, str> = try {
+        provide { sql.sqlite.Open(config.db_path, .{}) } {
+            let init_res: Result<(), sql.Error> = try {
+                let _ = arbo.server.app.init_database()?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if init_res is .Err(err) {
+                Result<u8, str>.Err("database error: $err")
+            } else {
+                let now = now_unix_s()
+                match cmd {
+                    .Create { email } => {
+                        let pw = password_opt ?? ""
+                        let acc_res: Result<arbo.server.accounts.User, arbo.server.accounts.Error> = try {
+                            .Ok(create_super_admin(email, pw, now)?)
+                        } catch {
+                            arbo.server.accounts.Error.EmailTaken => .Err(.EmailTaken),
+                            arbo.server.accounts.Error.InvalidEmail => .Err(.InvalidEmail),
+                            arbo.server.accounts.Error.PasswordTooShort => .Err(.PasswordTooShort),
+                            arbo.server.accounts.Error.Full => .Err(.Full),
+                            arbo.server.accounts.Error.Internal { message } => .Err(.Internal { message }),
+                            sql.Error.Connection
+                                | sql.Error.Busy
+                                | sql.Error.Timeout
+                                | sql.Error.UniqueViolation
+                                | sql.Error.ForeignKeyViolation
+                                | sql.Error.Constraint
+                                | sql.Error.Syntax { .. }
+                                | sql.Error.NotFound
+                                | sql.Error.Decode
+                                | sql.Error.Transaction
+                                | sql.Error.MigrationMismatch { .. }
+                                | sql.Error.Usage
+                                | sql.Error.Internal => .Err(.Internal { message: "database error" }),
+                            err => fail err,
+                        }
+                        match acc_res {
+                            .Ok(user) => {
+                                let _ = write_stdout("created super admin ${user.email}\n")
+                                Result<u8, str>.Ok(0u8)
+                            }
+                            .Err(ae) => Result<u8, str>.Err(ae.message()),
+                        }
+                    }
+                    .ResetPassword { email } => {
+                        let reset_res: Result<(), arbo.server.accounts.Error> = try {
+                            reset_password(email, password_opt ?? "", now)?
+                            .Ok(())
+                        } catch {
+                            arbo.server.accounts.Error.NoSuchAdmin => .Err(.NoSuchAdmin),
+                            arbo.server.accounts.Error.PasswordTooShort => .Err(.PasswordTooShort),
+                            arbo.server.accounts.Error.Internal { message } => .Err(.Internal { message }),
+                            sql.Error.Connection
+                                | sql.Error.Busy
+                                | sql.Error.Timeout
+                                | sql.Error.UniqueViolation
+                                | sql.Error.ForeignKeyViolation
+                                | sql.Error.Constraint
+                                | sql.Error.Syntax { .. }
+                                | sql.Error.NotFound
+                                | sql.Error.Decode
+                                | sql.Error.Transaction
+                                | sql.Error.MigrationMismatch { .. }
+                                | sql.Error.Usage
+                                | sql.Error.Internal => .Err(.Internal { message: "database error" }),
+                            err => fail err,
+                        }
+                        match reset_res {
+                            .Ok(()) => {
+                                let _ = write_stdout("new password set for $email; their sessions are signed out\n")
+                                Result<u8, str>.Ok(0u8)
+                            }
+                            .Err(ae) => Result<u8, str>.Err(ae.message()),
+                        }
+                    }
+                    .ResetSignIn { email } => {
+                        let link_res: Result<str, arbo.server.accounts.Error> = try {
+                            .Ok(reset_sign_in(config.base_url, email, now)?)
+                        } catch {
+                            arbo.server.accounts.Error.NoSuchUser => .Err(.NoSuchUser),
+                            arbo.server.accounts.Error.Internal { message } => .Err(.Internal { message }),
+                            sql.Error.Connection
+                                | sql.Error.Busy
+                                | sql.Error.Timeout
+                                | sql.Error.UniqueViolation
+                                | sql.Error.ForeignKeyViolation
+                                | sql.Error.Constraint
+                                | sql.Error.Syntax { .. }
+                                | sql.Error.NotFound
+                                | sql.Error.Decode
+                                | sql.Error.Transaction
+                                | sql.Error.MigrationMismatch { .. }
+                                | sql.Error.Usage
+                                | sql.Error.Internal => .Err(.Internal { message: "database error" }),
+                            err => fail err,
+                        }
+                        match link_res {
+                            .Ok(link) => {
+                                let _ = write_stdout("Two-factor is off for $email and the old password no longer works.\n$link\n")
+                                Result<u8, str>.Ok(0u8)
+                            }
+                            .Err(ae) => Result<u8, str>.Err(ae.message()),
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        sql.Error.Connection => Result<u8, str>.Err("could not open database at ${config.db_path}: connection error"),
+        sql.Error.Busy => Result<u8, str>.Err("could not open database at ${config.db_path}: busy"),
+        sql.Error.Timeout => Result<u8, str>.Err("could not open database at ${config.db_path}: timeout"),
+        sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => Result<u8, str>.Err("could not open database at ${config.db_path}: database error"),
+        arbo.server.accounts.Error.BadCredentials
+            | arbo.server.accounts.Error.TooMany { .. }
+            | arbo.server.accounts.Error.InviteInvalid
+            | arbo.server.accounts.Error.NoSuchAdmin
+            | arbo.server.accounts.Error.NoSuchUser
+            | arbo.server.accounts.Error.EmailTaken
+            | arbo.server.accounts.Error.InvalidEmail
+            | arbo.server.accounts.Error.PasswordTooShort
+            | arbo.server.accounts.Error.Full
+            | arbo.server.accounts.Error.Yourself
+            | arbo.server.accounts.Error.NotFound
+            | arbo.server.accounts.Error.OwnsProjects
+            | arbo.server.accounts.Error.NotSuperAdmin
+            | arbo.server.accounts.Error.WrongCode
+            | arbo.server.accounts.Error.AlreadyOn
+            | arbo.server.accounts.Error.NotOn
+            | arbo.server.accounts.Error.NotPending
+            | arbo.server.accounts.Error.ChallengeGone
+            | arbo.server.accounts.Error.NoCurrent
+            | arbo.server.accounts.Error.WrongPassword
+            | arbo.server.accounts.Error.BadPicture { .. }
+            | arbo.server.accounts.Error.Internal { .. } => Result<u8, str>.Err("account error"),
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arbo admin: $msg")
+            1
+        }
+    }
+}

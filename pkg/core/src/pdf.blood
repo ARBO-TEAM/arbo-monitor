@@ -1,0 +1,444 @@
+namespace arbo.core.pdf
+
+/// A4 page width in points (1/72 inch).
+pub const PAGE_W: f32 = 595.0
+/// A4 page height in points (1/72 inch).
+pub const PAGE_H: f32 = 842.0
+
+/// Built-in Core 14 Helvetica font weight.
+@derive(Copy, Eq, Show)
+pub enum Font {
+    Regular
+    Bold
+}
+
+/// RGB colour with channels from `0.0` to `1.0`.
+@derive(Copy)
+pub struct Rgb {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+// Advance widths in 1/1000 em for ASCII 32..=126 from Adobe Core 14 AFM files
+// (Helvetica.afm and Helvetica-Bold.afm, WinAnsi glyphs for codes 39 and 96).
+priv const REGULAR: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+
+priv const BOLD: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+]
+
+/// Maps curly quotes, dashes, ellipsis, and non-breaking spaces to printable ASCII.
+/// Every other code point outside `0x20..=0x7E` becomes `?`.
+pub fn plain(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c: u32 in s.chars() {
+        if c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x2032 {
+            out.push_byte('\'')
+        } else if c == 0x201C || c == 0x201D || c == 0x201E || c == 0x2033 {
+            out.push_byte('"')
+        } else if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 {
+            out.push_byte('-')
+        } else if c == 0x2026 {
+            out.push("...")
+        } else if c == 0x00A0 || c == 0x2009 || c == 0x202F {
+            out.push_byte(' ')
+        } else if c >= 0x20 && c <= 0x7E {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out
+}
+
+/// Width of `s` in points at `size`, measured from the Core 14 AFM table.
+pub fn width(s: str, font: Font, size: f32) -> f32 {
+    let normalized = plain(s)
+    let raw = std.bytes.of_str(normalized)
+    let units: u32 = 0
+    for i in 0..raw.len() {
+        let idx = (raw[i] - ' ').to_u64()
+        let w = match font {
+            .Regular => REGULAR[idx]
+            .Bold => BOLD[idx]
+        }
+        units = units + w.to_u32()
+    }
+    units.to_f32() * size / 1000.0
+}
+
+/// Truncates `s` to fit within `max` points, appending `...` when cut.
+pub fn fit(s: str, font: Font, size: f32, max: f32) -> str {
+    if width(s, font, size) <= max {
+        return s.clone()
+    }
+    let out = ""
+    for c: u32 in s.chars() {
+        let probe = out.clone()
+        std.text.push_scalar(mut probe, c)
+        probe.push("...")
+        if width(probe, font, size) > max {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    let trimmed = std.text.trim_end(out)
+    "${trimmed}..."
+}
+
+priv fn is_ws(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C
+        || c == 0x00A0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let raw = std.bytes.of_str(s)
+    let len = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if raw[i] == '\n' {
+            let end = if i > start && raw[i - 1] == '\r' { i - 1 } else { i }
+            let line = ""
+            if end > start {
+                if std.text.get_view(s, start, end) is .Some(v) {
+                    line.push(v)
+                }
+            }
+            lines.push(line)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < len {
+        let end = if len > start && raw[len - 1] == '\r' { len - 1 } else { len }
+        let line = ""
+        if end > start {
+            if std.text.get_view(s, start, end) is .Some(v) {
+                line.push(v)
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn split_words(para: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = ""
+    for c: u32 in para.chars() {
+        if is_ws(c) {
+            if cur.len() > 0 {
+                words.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, c)
+        }
+    }
+    if cur.len() > 0 {
+        words.push(cur)
+    }
+    words
+}
+
+/// Wraps `s` into lines of at most `max` points at spaces and line breaks.
+/// Words longer than `max` split across lines so no character is lost.
+pub fn wrap(s: str, font: Font, size: f32, max: f32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paras = split_lines(s)
+    for pi in 0..paras.len() {
+        let line = ""
+        let words = split_words(paras[pi])
+        for wi in 0..words.len() {
+            let word = words[wi]
+            let next = if line.len() == 0 {
+                word.clone()
+            } else {
+                "${line} ${word}"
+            }
+            if width(next, font, size) <= max {
+                line = next
+                continue
+            }
+            if line.len() > 0 {
+                lines.push(line)
+                line = ""
+            }
+            for c: u32 in word.chars() {
+                let ch = ""
+                std.text.push_scalar(mut ch, c)
+                let longer = "${line}${ch}"
+                if line.len() > 0 && width(longer, font, size) > max {
+                    lines.push(line)
+                    line = ch
+                } else {
+                    line = longer
+                }
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// Escapes `(`, `)`, and `\` in a PDF string literal after normalizing via [[plain]].
+pub fn literal(s: str) -> str {
+    let norm = plain(s)
+    let out = std.text.with_capacity(norm.len() + 2)
+    out.push_byte('(')
+    let raw = std.bytes.of_str(norm)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '(' || b == ')' || b == '\\' {
+            out.push_byte('\\')
+        }
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.push_byte(')')
+    out
+}
+
+priv fn push_fixed(mut out: str, val: f32, decimals: u32) {
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale = scale * 10
+    }
+    let scale_f = scale.to_f32()
+    let neg = val < 0.0
+    let mag = if neg { 0.0 - val } else { val }
+    let scaled = (mag * scale_f + 0.5).to_u64()
+    if scaled == 0 {
+        neg = false
+    }
+    if neg {
+        out.push_byte('-')
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    std.text.push_u64(mut out, whole)
+    if decimals > 0 {
+        out.push_byte('.')
+        let div = scale / 10
+        for _ in 0..decimals {
+            let digit = (frac / div) % 10
+            out.push_byte('0' + digit.to_u8())
+            div = div / 10
+        }
+    }
+}
+
+priv fn push_bytes(mut dst: Vec<u8>, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        dst.push(bytes[i])
+    }
+}
+
+priv fn push_str_bytes(mut dst: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    push_bytes(mut dst, raw.view_of())
+}
+
+priv fn push_zero_padded_10(mut out: str, n: u64) {
+    let digits = std.text.decimal_len(n)
+    if digits < 10 {
+        for _ in 0..(10 - digits) {
+            out.push_byte('0')
+        }
+    }
+    std.text.push_u64(mut out, n)
+}
+
+/// Multi-page A4 PDF 1.4 writer drawing from the top left in points.
+pub struct Pdf {
+    priv title: str
+    priv pages: Vec<str>
+    priv current: u64
+}
+
+/// Starts a document with one blank page and viewer `title`.
+pub fn Pdf.new(title: str) -> Pdf {
+    Pdf {
+        title: title.clone(),
+        pages: [""],
+        current: 0,
+    }
+}
+
+/// Appends a new blank page and directs subsequent drawing calls to it.
+pub fn Pdf.new_page(mut p: Pdf) {
+    p.pages.push("")
+    p.current = p.pages.len() - 1
+}
+
+/// Switches drawing back to 0-based page `i`, clamped to the last page.
+pub fn Pdf.select(mut p: Pdf, i: u64) {
+    let last = p.pages.len() - 1
+    p.current = if i < last { i } else { last }
+}
+
+/// Number of pages in the document.
+pub fn Pdf.page_count(p: Pdf) -> u64 {
+    p.pages.len()
+}
+
+/// Draws text whose baseline sits `y` points below the top edge of the current page.
+pub fn Pdf.text(mut p: Pdf, x: f32, y: f32, size: f32, font: Font, color: Rgb, s: str) {
+    let tag = match font {
+        .Regular => "F1"
+        .Bold => "F2"
+    }
+    let line = "BT /${tag} "
+    push_fixed(mut line, size, 1)
+    line.push(" Tf ")
+    push_fixed(mut line, color.r, 3)
+    line.push(" ")
+    push_fixed(mut line, color.g, 3)
+    line.push(" ")
+    push_fixed(mut line, color.b, 3)
+    line.push(" rg ")
+    push_fixed(mut line, x, 2)
+    line.push(" ")
+    push_fixed(mut line, PAGE_H - y, 2)
+    line.push(" Td ")
+    line.push(literal(s))
+    line.push(" Tj ET\n")
+    p.pages[p.current].push(line)
+}
+
+/// Draws a filled rectangle whose top-left corner sits at `(x, y)` from the top edge.
+pub fn Pdf.rect(mut p: Pdf, x: f32, y: f32, w: f32, h: f32, color: Rgb) {
+    let line = ""
+    push_fixed(mut line, color.r, 3)
+    line.push(" ")
+    push_fixed(mut line, color.g, 3)
+    line.push(" ")
+    push_fixed(mut line, color.b, 3)
+    line.push(" rg ")
+    push_fixed(mut line, x, 2)
+    line.push(" ")
+    push_fixed(mut line, PAGE_H - y - h, 2)
+    line.push(" ")
+    push_fixed(mut line, w, 2)
+    line.push(" ")
+    push_fixed(mut line, h, 2)
+    line.push(" re f\n")
+    p.pages[p.current].push(line)
+}
+
+/// Draws a horizontal line of length `w` and stroke `thickness` at `y` points from the top edge.
+pub fn Pdf.hline(mut p: Pdf, x: f32, y: f32, w: f32, thickness: f32, color: Rgb) {
+    let pdf_y = PAGE_H - y
+    let line = ""
+    push_fixed(mut line, color.r, 3)
+    line.push(" ")
+    push_fixed(mut line, color.g, 3)
+    line.push(" ")
+    push_fixed(mut line, color.b, 3)
+    line.push(" RG ")
+    push_fixed(mut line, thickness, 2)
+    line.push(" w ")
+    push_fixed(mut line, x, 2)
+    line.push(" ")
+    push_fixed(mut line, pdf_y, 2)
+    line.push(" m ")
+    push_fixed(mut line, x + w, 2)
+    line.push(" ")
+    push_fixed(mut line, pdf_y, 2)
+    line.push(" l S\n")
+    p.pages[p.current].push(line)
+}
+
+/// Serializes the document as PDF 1.4 with `/FlateDecode` zlib content streams and exact xref offsets.
+pub fn Pdf.finish(move p: Pdf) -> Vec<u8> {
+    let n = p.pages.len()
+    let objects: Vec<Vec<u8>> = Vec.with_capacity(5 + 2 * n)
+
+    let catalog: Vec<u8> = []
+    push_str_bytes(mut catalog, "<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push(catalog)
+
+    let kids = ""
+    for i in 0..n {
+        if i > 0 {
+            kids.push(" ")
+        }
+        std.text.push_u64(mut kids, 6 + 2 * i)
+        kids.push(" 0 R")
+    }
+    let pages_obj: Vec<u8> = []
+    push_str_bytes(mut pages_obj, "<< /Type /Pages /Kids [${kids}] /Count ${n} >>")
+    objects.push(pages_obj)
+
+    let f1: Vec<u8> = []
+    push_str_bytes(mut f1, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.push(f1)
+
+    let f2: Vec<u8> = []
+    push_str_bytes(mut f2, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    objects.push(f2)
+
+    let info: Vec<u8> = []
+    push_str_bytes(mut info, "<< /Title ${literal(p.title)} /Producer (ARBO) >>")
+    objects.push(info)
+
+    for i in 0..n {
+        let content_id = 7 + 2 * i
+        let page_obj: Vec<u8> = []
+        push_str_bytes(
+            mut page_obj,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${content_id} 0 R >>",
+        )
+        objects.push(page_obj)
+
+        let raw_ops = std.bytes.of_str(p.pages[i])
+        let compressed = std.compress.deflate.deflate_zlib(raw_ops.view_of())
+        let stream: Vec<u8> = Vec.with_capacity(compressed.len() + 64)
+        push_str_bytes(mut stream, "<< /Length ${compressed.len()} /Filter /FlateDecode >>\nstream\n")
+        push_bytes(mut stream, compressed.view_of())
+        push_str_bytes(mut stream, "\nendstream")
+        objects.push(stream)
+    }
+
+    let out: Vec<u8> = []
+    let header: [u8; 15] = [
+        '%', 'P', 'D', 'F', '-', '1', '.', '4', '\n', '%', 0xE2, 0xE3, 0xCF, 0xD3, '\n',
+    ]
+    push_bytes(mut out, header)
+
+    let offsets: Vec<u64> = Vec.with_capacity(objects.len())
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        push_str_bytes(mut out, "${i + 1} 0 obj\n")
+        push_bytes(mut out, objects[i].view_of())
+        push_str_bytes(mut out, "\nendobj\n")
+    }
+
+    let xref = out.len()
+    let size = objects.len() + 1
+    let table = "xref\n0 ${size}\n0000000000 65535 f \n"
+    for i in 0..offsets.len() {
+        push_zero_padded_10(mut table, offsets[i])
+        table.push(" 00000 n \n")
+    }
+    table.push("trailer\n<< /Size ${size} /Root 1 0 R /Info 5 0 R >>\nstartxref\n${xref}\n%%EOF\n")
+    push_str_bytes(mut out, table)
+    out
+}

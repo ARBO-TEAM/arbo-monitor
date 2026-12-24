@@ -1,0 +1,484 @@
+namespace arbo.server.accounts.store
+
+priv const INVITE_USED_RETENTION_S: i64 = 7 * 86_400
+
+/// Raw `users` projection where SQLite's `totp_secret IS NOT NULL` boolean is `0` or `1`.
+@derive(sql.Row)
+pub struct RawUserRow {
+    pub id: i64
+    pub email: str
+    pub role: str
+    pub password_hash: Option<str>
+    pub disabled_at: Option<i64>
+    pub created_at: i64
+    pub two_factor: i64
+    pub avatar_at: Option<i64>
+}
+
+/// Invite row joined against an active user.
+@derive(Copy, sql.Row)
+pub struct InviteRow {
+    pub id: i64
+    pub user_id: i64
+    pub expires_at: i64
+    pub used_at: Option<i64>
+}
+
+/// Active two-factor sign-in challenge projection.
+@derive(Copy, sql.Row)
+pub struct ChallengeRow {
+    pub user_id: i64
+    pub attempts: i64
+}
+
+/// Raw two-factor secret columns for a user.
+@derive(sql.Row)
+pub struct SecretRow {
+    pub totp_secret: Option<str>
+    pub totp_pending: Option<str>
+    pub totp_step: Option<i64>
+}
+
+/// Stored avatar MIME type and raw image bytes.
+@derive(sql.Row)
+pub struct AvatarRow {
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// Outcome of inserting a new user row under the email uniqueness and `caps.USERS` limits.
+@derive(Copy)
+pub enum InsertUserResult {
+    Inserted { id: i64 }
+    EmailTaken
+    Full
+}
+
+pub fn user_count_tx(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM users")?
+}
+
+pub fn find_user_by_email_tx(mut tx: sql.Tx, email: str) -> Option<RawUserRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawUserRow>(sql"""
+        SELECT id, email, role, password_hash, disabled_at, created_at,
+               (totp_secret IS NOT NULL) AS two_factor, avatar_at
+        FROM users
+        WHERE email = $email
+    """)?
+}
+
+pub fn find_user_by_email(email: str) -> Option<RawUserRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, email, role, password_hash, disabled_at, created_at,
+               (totp_secret IS NOT NULL) AS two_factor, avatar_at
+        FROM users
+        WHERE email = $email
+    """.query_opt<RawUserRow>()?
+}
+
+pub fn insert_user_tx(
+    mut tx: sql.Tx,
+    email: str,
+    role: str,
+    password_hash: Option<str>,
+    now: i64,
+) -> InsertUserResult needs { sql.Db } fails { sql.Error } {
+    if find_user_by_email_tx(mut tx, email)? is .Some(_) {
+        return .EmailTaken
+    }
+    if user_count_tx(mut tx)? >= arbo.core.caps.USERS {
+        return .Full
+    }
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO users (email, role, password_hash, created_at, updated_at)
+        VALUES ($email, $role, $password_hash, $now, $now)
+        RETURNING id
+    """)?
+    .Inserted { id }
+}
+
+pub fn list_users() -> Vec<RawUserRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.USERS
+    sql"""
+        SELECT id, email, role, password_hash, disabled_at, created_at,
+               (totp_secret IS NOT NULL) AS two_factor, avatar_at
+        FROM users
+        ORDER BY role DESC, email
+        LIMIT $cap
+    """.query_as<RawUserRow>()?
+}
+
+pub fn active_tl_email(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT email FROM users
+        WHERE id = $user_id AND role = ${"tl"} AND disabled_at IS NULL
+    """.scalar_opt<str>()?
+}
+
+pub fn email_is_active_user(email: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT 1 FROM users
+        WHERE email = $email AND disabled_at IS NULL
+        LIMIT 1
+    """.scalar_opt<i64>()? is .Some(_)
+}
+
+pub fn active_email(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT email FROM users
+        WHERE id = $user_id AND disabled_at IS NULL
+    """.scalar_opt<str>()?
+}
+
+pub fn active_email_tx(mut tx: sql.Tx, user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"""
+        SELECT email FROM users
+        WHERE id = $user_id AND disabled_at IS NULL
+    """)?
+}
+
+pub fn is_active_super_admin(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) FROM users
+        WHERE id = $user_id AND role = ${"super_admin"} AND disabled_at IS NULL
+    """.scalar<i64>()? == 1
+}
+
+pub fn is_active_super_admin_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM users
+        WHERE id = $user_id AND role = ${"super_admin"} AND disabled_at IS NULL
+    """)? == 1
+}
+
+pub fn user_owns_projects_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"""
+        SELECT 1 FROM projects WHERE owner_id = $user_id LIMIT 1
+    """)? is .Some(_)
+}
+
+pub fn set_role_tx(mut tx: sql.Tx, user_id: i64, role: str, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE users SET role = $role, updated_at = $at
+        WHERE id = $user_id AND disabled_at IS NULL
+    """)?
+    n > 0
+}
+
+pub fn enable_user_tx(mut tx: sql.Tx, user_id: i64, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE users SET disabled_at = NULL, updated_at = $at
+        WHERE id = $user_id AND disabled_at IS NOT NULL
+    """)?
+    n > 0
+}
+
+pub fn disable_user_tx(mut tx: sql.Tx, user_id: i64, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE users SET disabled_at = $at, updated_at = $at
+        WHERE id = $user_id AND disabled_at IS NULL
+    """)?
+    if n == 0 {
+        return false
+    }
+    let _ = tx.exec(sql"DELETE FROM sessions WHERE user_id = $user_id")?
+    let _ = tx.exec(sql"DELETE FROM invites WHERE user_id = $user_id")?
+    true
+}
+
+pub fn replace_invite_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    token_hash: str,
+    expires_at: i64,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM invites WHERE user_id = $user_id")?
+    let _ = tx.exec(sql"DELETE FROM sessions WHERE user_id = $user_id")?
+    // Drop the old password immediately so a reset link stops any leaked credential right away.
+    let _ = tx.exec(sql"UPDATE users SET password_hash = NULL, updated_at = $now WHERE id = $user_id")?
+    let _ = tx.exec(sql"""
+        INSERT INTO invites (user_id, token_hash, expires_at, created_at)
+        VALUES ($user_id, $token_hash, $expires_at, $now)
+    """)?
+}
+
+pub fn find_invite(token_hash: str) -> Option<InviteRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT i.id, i.user_id, i.expires_at, i.used_at
+        FROM invites i
+        JOIN users u ON u.id = i.user_id
+        WHERE i.token_hash = $token_hash AND u.disabled_at IS NULL
+    """.query_opt<InviteRow>()?
+}
+
+pub fn find_invite_tx(mut tx: sql.Tx, token_hash: str) -> Option<InviteRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<InviteRow>(sql"""
+        SELECT i.id, i.user_id, i.expires_at, i.used_at
+        FROM invites i
+        JOIN users u ON u.id = i.user_id
+        WHERE i.token_hash = $token_hash AND u.disabled_at IS NULL
+    """)?
+}
+
+pub fn set_password_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    password_hash: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE users SET password_hash = $password_hash, updated_at = $at
+        WHERE id = $user_id
+    """)?
+    let _ = tx.exec(sql"DELETE FROM sessions WHERE user_id = $user_id")?
+}
+
+pub fn use_invite_tx(
+    mut tx: sql.Tx,
+    invite_id: i64,
+    user_id: i64,
+    password_hash: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE invites SET used_at = $at WHERE id = $invite_id")?
+    set_password_tx(mut tx, user_id, password_hash, at)?
+}
+
+pub fn insert_session(
+    user_id: i64,
+    token_hash: str,
+    expires_at: i64,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO sessions (user_id, token_hash, expires_at, created_at)
+        VALUES ($user_id, $token_hash, $expires_at, $now)
+    """.exec()?
+}
+
+pub fn delete_session(token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $token_hash".exec()?
+}
+
+pub fn find_session_user(token_hash: str, at: i64) -> Option<RawUserRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT u.id, u.email, u.role, u.password_hash, u.disabled_at, u.created_at,
+               (u.totp_secret IS NOT NULL) AS two_factor, u.avatar_at
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = $token_hash AND s.expires_at > $at AND u.disabled_at IS NULL
+    """.query_opt<RawUserRow>()?
+}
+
+pub fn tf_secrets(user_id: i64) -> Option<SecretRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT totp_secret, totp_pending, totp_step FROM users WHERE id = $user_id
+    """.query_opt<SecretRow>()?
+}
+
+pub fn tf_secrets_tx(mut tx: sql.Tx, user_id: i64) -> Option<SecretRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<SecretRow>(sql"""
+        SELECT totp_secret, totp_pending, totp_step FROM users WHERE id = $user_id
+    """)?
+}
+
+pub fn tf_set_pending_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    secret: str,
+    expires_at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE users SET totp_pending = $secret, totp_pending_expires_at = $expires_at
+        WHERE id = $user_id
+    """)?
+}
+
+pub fn tf_pending_tx(mut tx: sql.Tx, user_id: i64, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"""
+        SELECT totp_pending FROM users
+        WHERE id = $user_id AND totp_pending_expires_at > $now
+    """)?
+}
+
+pub fn tf_enable_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    step: i64,
+    code_hashes: [str],
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE users
+        SET totp_secret = totp_pending,
+            totp_pending = NULL,
+            totp_pending_expires_at = NULL,
+            totp_step = $step
+        WHERE id = $user_id
+    """)?
+    let _ = tx.exec(sql"DELETE FROM recovery_codes WHERE user_id = $user_id")?
+    for i in 0..code_hashes.len() {
+        let h = code_hashes[i]
+        let _ = tx.exec(sql"""
+            INSERT INTO recovery_codes (user_id, code_hash) VALUES ($user_id, $h)
+        """)?
+    }
+}
+
+pub fn tf_set_step_tx(mut tx: sql.Tx, user_id: i64, step: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE users SET totp_step = $step WHERE id = $user_id")?
+}
+
+pub fn tf_use_recovery_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    code_hash: str,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE recovery_codes SET used_at = $at
+        WHERE user_id = $user_id AND code_hash = $code_hash AND used_at IS NULL
+    """)?
+    n == 1
+}
+
+pub fn tf_codes_left(user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) FROM recovery_codes
+        WHERE user_id = $user_id AND used_at IS NULL
+    """.scalar<i64>()?
+}
+
+pub fn tf_clear_tx(mut tx: sql.Tx, user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE users
+        SET totp_secret = NULL,
+            totp_pending = NULL,
+            totp_pending_expires_at = NULL,
+            totp_step = NULL
+        WHERE id = $user_id
+    """)?
+    let _ = tx.exec(sql"DELETE FROM recovery_codes WHERE user_id = $user_id")?
+    let _ = tx.exec(sql"DELETE FROM sign_in_challenges WHERE user_id = $user_id")?
+}
+
+pub fn tf_insert_challenge(
+    token_hash: str,
+    user_id: i64,
+    expires_at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO sign_in_challenges (token_hash, user_id, expires_at)
+        VALUES ($token_hash, $user_id, $expires_at)
+    """.exec()?
+}
+
+pub fn tf_find_challenge_tx(
+    mut tx: sql.Tx,
+    token_hash: str,
+    at: i64,
+) -> Option<ChallengeRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ChallengeRow>(sql"""
+        SELECT ch.user_id, ch.attempts
+        FROM sign_in_challenges ch
+        JOIN users u ON u.id = ch.user_id
+        WHERE ch.token_hash = $token_hash AND ch.expires_at > $at AND u.disabled_at IS NULL
+    """)?
+}
+
+pub fn tf_count_attempt_tx(mut tx: sql.Tx, token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE sign_in_challenges SET attempts = attempts + 1
+        WHERE token_hash = $token_hash
+    """)?
+}
+
+pub fn tf_delete_challenge_tx(mut tx: sql.Tx, token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM sign_in_challenges WHERE token_hash = $token_hash")?
+}
+
+pub fn password_hash(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT password_hash FROM users
+        WHERE id = $user_id AND disabled_at IS NULL
+    """.scalar_opt<str>()?
+}
+
+pub fn replace_password_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    old_hash: str,
+    new_hash: str,
+    keep_session: str,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE users SET password_hash = $new_hash, updated_at = $at
+        WHERE id = $user_id AND password_hash = $old_hash
+    """)?
+    if n == 0 {
+        return false
+    }
+    let _ = tx.exec(sql"""
+        DELETE FROM sessions WHERE user_id = $user_id AND token_hash <> $keep_session
+    """)?
+    true
+}
+
+pub fn set_avatar_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    mime: str,
+    data: Vec<u8>,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO user_avatars (user_id, mime, data) VALUES ($user_id, $mime, $data)
+        ON CONFLICT (user_id) DO UPDATE SET mime = excluded.mime, data = excluded.data
+    """)?
+    let _ = tx.exec(sql"""
+        UPDATE users SET avatar_at = $at, updated_at = $at WHERE id = $user_id
+    """)?
+}
+
+pub fn remove_avatar_tx(mut tx: sql.Tx, user_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM user_avatars WHERE user_id = $user_id")?
+    let _ = tx.exec(sql"""
+        UPDATE users SET avatar_at = NULL, updated_at = $at WHERE id = $user_id
+    """)?
+}
+
+pub fn avatar(user_id: i64) -> Option<AvatarRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT mime, data FROM user_avatars WHERE user_id = $user_id".query_opt<AvatarRow>()?
+}
+
+pub fn avatar_at(user_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT avatar_at FROM users WHERE id = $user_id".scalar_opt<i64>()?
+}
+
+pub fn purge_expired_tx(mut tx: sql.Tx, now: i64, limit: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let used_cutoff = now - INVITE_USED_RETENTION_S
+    let sessions = tx.exec(sql"""
+        DELETE FROM sessions
+        WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at < $now LIMIT $limit)
+    """)?
+    let invites = tx.exec(sql"""
+        DELETE FROM invites
+        WHERE rowid IN (
+            SELECT rowid FROM invites
+            WHERE expires_at < $now OR (used_at IS NOT NULL AND used_at < $used_cutoff)
+            LIMIT $limit
+        )
+    """)?
+    let challenges = tx.exec(sql"""
+        DELETE FROM sign_in_challenges
+        WHERE rowid IN (SELECT rowid FROM sign_in_challenges WHERE expires_at < $now LIMIT $limit)
+    """)?
+    let pending = tx.exec(sql"""
+        UPDATE users SET totp_pending = NULL, totp_pending_expires_at = NULL
+        WHERE id IN (
+            SELECT id FROM users WHERE totp_pending_expires_at <= $now LIMIT $limit
+        )
+    """)?
+    sessions + invites + challenges + pending
+}

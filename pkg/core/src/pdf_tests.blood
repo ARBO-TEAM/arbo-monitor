@@ -1,0 +1,186 @@
+namespace arbo.core.pdf
+
+priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 {
+        return .Some(from)
+    }
+    if from + needle.len() > haystack.len() {
+        return .None
+    }
+    let last = haystack.len() - needle.len()
+    for i in from..=last {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rfind_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return .None
+    }
+    let i = haystack.len() - needle.len()
+    loop {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        if i == 0 {
+            return .None
+        }
+        i = i - 1
+    }
+}
+
+priv fn starts_with_bytes(haystack: [u8], offset: u64, prefix: [u8]) -> bool {
+    if offset + prefix.len() > haystack.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if haystack[offset + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_decimal_slice(bytes: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > bytes.len() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..len {
+        let b = bytes[start + i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn strip_spaces(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c != 0x20 {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+test "text from users cannot end its string and other scripts print as question marks" {
+    assert literal("a (b) \\ c") == "(a \\(b\\) \\\\ c)"
+    assert literal("Reykjavík ✓") == "(Reykjav?k ?)"
+    assert literal("It\u{2019}s \u{201C}up\u{201D} \u{2014} mostly\u{2026}") == "(It's \"up\" - mostly...)"
+    assert literal(")\nET") == "(\\)?ET)"
+}
+
+test "widths come from the font metrics" {
+    assert abs_f32(width("Hi", .Regular, 10.0) - 9.44) < 0.0001
+    assert abs_f32(width("Hi", .Bold, 10.0) - 10.0) < 0.0001
+    assert abs_f32(width("é", .Regular, 10.0) - width("?", .Regular, 10.0)) < 0.00001
+}
+
+test "long text is cut or wrapped to the width" {
+    let cut = fit("Payments gateway in Jakarta", .Regular, 10.0, 60.0)
+    assert cut.ends_with("...") && width(cut, .Regular, 10.0) <= 60.0
+    assert fit("API", .Regular, 10.0, 60.0) == "API"
+
+    let lines = wrap("one two three four five six\nseven", .Regular, 10.0, 50.0)
+    assert lines.len() >= 3
+    assert lines[lines.len() - 1] == "seven"
+    for i in 0..lines.len() {
+        assert width(lines[i], .Regular, 10.0) <= 50.0
+    }
+
+    let token = "https://api.invalid/v1/very/long/path/without/any/space/at/all"
+    let wrapped = wrap("see ${token} now", .Regular, 10.0, 60.0)
+    let joined = ""
+    for i in 0..wrapped.len() {
+        assert width(wrapped[i], .Regular, 10.0) <= 60.0
+        joined.push(wrapped[i])
+    }
+    assert strip_spaces(joined) == "see${token}now"
+}
+
+test "the cross reference table points at every object and streams inflate" {
+    let doc = Pdf.new("Report")
+    doc.text(40.0, 60.0, 12.0, .Bold, Rgb { r: 0.0, g: 0.0, b: 0.0 }, "Hello")
+    doc.new_page()
+    doc.rect(40.0, 40.0, 100.0, 10.0, Rgb { r: 0.2, g: 0.6, b: 0.3 })
+    doc.hline(40.0, 80.0, 200.0, 0.5, Rgb { r: 0.1, g: 0.1, b: 0.1 })
+    assert doc.page_count() == 2
+    doc.select(0)
+    doc.text(40.0, 800.0, 8.0, .Regular, Rgb { r: 0.5, g: 0.5, b: 0.5 }, "Page 1 of 2")
+
+    let out = doc.finish()
+    let view = out.view_of()
+    assert starts_with_bytes(view, 0, std.bytes.of_str("%PDF-1.4").view_of())
+    assert starts_with_bytes(view, view.len() - 6, std.bytes.of_str("%%EOF\n").view_of())
+    assert find_bytes(view, std.bytes.of_str("/Producer (ARBO)").view_of(), 0) is .Some(_)
+    assert find_bytes(view, std.bytes.of_str("/Count 2").view_of(), 0) is .Some(_)
+
+    let .Some(sx_at) = rfind_bytes(view, std.bytes.of_str("startxref\n").view_of()) else {
+        assert false
+        return
+    }
+    let num_start = sx_at + 10
+    let .Some(num_end) = find_bytes(view, std.bytes.of_str("\n").view_of(), num_start) else {
+        assert false
+        return
+    }
+    let .Some(xref_off) = parse_decimal_slice(view, num_start, num_end - num_start) else {
+        assert false
+        return
+    }
+    let xref_head = std.bytes.of_str("xref\n0 10\n0000000000 65535 f \n")
+    assert starts_with_bytes(view, xref_off, xref_head.view_of())
+
+    let row_pos = xref_off + xref_head.len()
+    for i in 0u64..9u64 {
+        let .Some(obj_off) = parse_decimal_slice(view, row_pos + i * 20, 10) else {
+            assert false
+            return
+        }
+        let marker = std.bytes.of_str("${i + 1} 0 obj")
+        assert starts_with_bytes(view, obj_off, marker.view_of())
+    }
+
+    let .Some(s_at) = find_bytes(view, std.bytes.of_str("stream\n").view_of(), 0) else {
+        assert false
+        return
+    }
+    let data_start = s_at + 7
+    let .Some(e_at) = find_bytes(view, std.bytes.of_str("\nendstream").view_of(), data_start) else {
+        assert false
+        return
+    }
+    let inflated = std.compress.deflate.inflate_zlib(view[data_start..e_at], std.compress.deflate.Options.default()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let ops = inflated.view_of()
+    assert find_bytes(ops, std.bytes.of_str("BT /F2 12.0 Tf 0.000 0.000 0.000 rg 40.00 782.00 Td (Hello) Tj ET").view_of(), 0) is .Some(_)
+    assert find_bytes(ops, std.bytes.of_str("(Page 1 of 2) Tj ET").view_of(), 0) is .Some(_)
+}

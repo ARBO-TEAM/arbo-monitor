@@ -1,0 +1,402 @@
+namespace arbo.server.incidents.api
+
+priv const R_LIST: u32 = 412
+priv const R_CREATE: u32 = 413
+priv const R_ITEMS: u32 = 414
+priv const R_DETAIL: u32 = 415
+priv const R_UPDATE: u32 = 416
+priv const R_CLASS: u32 = 417
+priv const R_V1_LIST: u32 = 418
+priv const R_V1_CREATE: u32 = 419
+priv const R_V1_ITEMS: u32 = 420
+priv const R_V1_DETAIL: u32 = 421
+priv const R_V1_UPDATE: u32 = 422
+priv const R_V1_CLASS: u32 = 423
+
+@derive(Copy, std.Json)
+priv struct IdView {
+    id: i64
+}
+
+@derive(std.Json)
+priv struct ListView {
+    incidents: Vec<arbo.server.incidents.IncidentRow>
+}
+
+@derive(std.Json)
+priv struct ItemView {
+    value: str
+    kind: str
+    name: str
+    state: Option<str>
+}
+
+@derive(std.Json)
+priv struct DetailView {
+    incident: arbo.server.incidents.IncidentRow
+    items: Vec<str>
+    updates: Vec<arbo.server.incidents.StatusUpdateRow>
+    labels: Vec<str>
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "incidents operation failed" })
+}
+
+priv fn map_update_error(e: arbo.server.incidents.UpdateError) -> http.Response {
+    let msg = e.message()
+    match e {
+        .EmptyTitle | .TitleTooLong => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("title", msg)),
+        .NoItems => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("items", msg)),
+        .BadSeverity => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("severity", msg)),
+        .EmptyMessage | .MessageTooLong => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("message", msg)),
+        .BadLabel | .Closed => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("label", msg)),
+        .TooManyUpdates | .TooManyOpen => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+    }
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn json_str_array(c: std.json.Cursor, key: str) -> Result<Vec<str>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(arr) = field_opt else {
+        return .Ok([])
+    }
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    if !(kind is .Array) {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+    }
+    let out: Vec<str> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let s = elem.as_str() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn author_of(user: arbo.server.accounts.User) -> arbo.server.incidents.Author {
+    match user.key {
+        .Some(k) => .Key { name: k.key_name.clone() },
+        .None => .User { id: user.id },
+    }
+}
+
+priv fn handle_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let st_raw = arbo.server.ui.query_param(req, "state") ?? ""
+    let open: Option<bool> = if st_raw == "resolved" {
+        .Some(false)
+    } else if st_raw == "all" {
+        .None
+    } else {
+        .Some(true)
+    }
+    let from_raw = arbo.server.ui.query_param(req, "from") ?? ""
+    let to_raw = arbo.server.ui.query_param(req, "to") ?? ""
+    let off = arbo.server.settings.utc_offset()?
+    let (from, to) = arbo.core.time.day_range(from_raw, to_raw, off)
+    let incidents = arbo.server.incidents.list(p.id, open, from, to)?
+    arbo.server.ui.data_json(200, std.json.encode(ListView { incidents }))
+}
+
+priv fn handle_items(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let states = arbo.server.incidents.team_states_for(p.id, now)?
+    let names = arbo.server.incidents.item_names(p.id)?
+    let out: Vec<ItemView> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let r = names[i].0
+        let name = names[i].1.clone()
+        let st: Option<str> = match states.get_cloned(r) {
+            .Some(.Down) => .Some("down"),
+            .Some(.Issue) => .Some("issue"),
+            .Some(.Maintenance) => .Some("maintenance"),
+            .Some(.Up) | .None => .None,
+        }
+        out.push(ItemView {
+            value: r.key(),
+            kind: arbo.server.incidents.source_kind_str(r.kind),
+            name,
+            state: st,
+        })
+    }
+    arbo.server.ui.data_json(200, std.json.encode(out))
+}
+
+priv fn handle_detail(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(found) = arbo.server.incidents.find(p.id, id)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let (incident, refs, updates) = found
+    let all = arbo.server.incidents.item_names(p.id)?
+    let items: Vec<str> = Vec.with_capacity(refs.len())
+    for i in 0..refs.len() {
+        let it = refs[i]
+        let label = for j in 0..all.len() {
+            if all[j].0 == it {
+                break all[j].1.clone()
+            }
+        } else {
+            "Deleted ${arbo.server.incidents.source_kind_str(it.kind)}"
+        }
+        items.push(label)
+    }
+    let labels = arbo.server.incidents.allowed_labels(incident.resolved_at is .Some(_))
+    arbo.server.ui.data_json(200, std.json.encode(DetailView {
+        incident,
+        items,
+        updates,
+        labels,
+    }))
+}
+
+priv fn handle_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let title = match arbo.server.ui.json_str_or(c, "title", "") { .Ok(v) => v, .Err(r) => return r }
+    let items = match json_str_array(c, "items") { .Ok(v) => v, .Err(r) => return r }
+    let severity = match arbo.server.ui.json_str_or(c, "severity", "") { .Ok(v) => v, .Err(r) => return r }
+    let message = match arbo.server.ui.json_str_or(c, "message", "") { .Ok(v) => v, .Err(r) => return r }
+    let input = arbo.server.incidents.NewIncident {
+        project_id: p.id,
+        title,
+        items,
+        severity,
+        message,
+        author: author_of(user),
+    }
+    try {
+        let id = arbo.server.incidents.open_manual(input, now)?
+        arbo.server.ui.created_json(std.json.encode(IdView { id }))
+    } catch {
+        arbo.server.incidents.UpdateError.EmptyMessage => map_update_error(.EmptyMessage),
+        arbo.server.incidents.UpdateError.BadLabel => map_update_error(.BadLabel),
+        arbo.server.incidents.UpdateError.EmptyTitle => map_update_error(.EmptyTitle),
+        arbo.server.incidents.UpdateError.NoItems => map_update_error(.NoItems),
+        arbo.server.incidents.UpdateError.TitleTooLong => map_update_error(.TitleTooLong),
+        arbo.server.incidents.UpdateError.MessageTooLong => map_update_error(.MessageTooLong),
+        arbo.server.incidents.UpdateError.BadSeverity => map_update_error(.BadSeverity),
+        arbo.server.incidents.UpdateError.Closed => map_update_error(.Closed),
+        arbo.server.incidents.UpdateError.TooManyUpdates => map_update_error(.TooManyUpdates),
+        arbo.server.incidents.UpdateError.TooManyOpen => map_update_error(.TooManyOpen),
+        err => fail err,
+    }
+}
+
+priv fn handle_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let label = match arbo.server.ui.json_str_or(c, "label", "") { .Ok(v) => v, .Err(r) => return r }
+    let message = match arbo.server.ui.json_str_or(c, "message", "") { .Ok(v) => v, .Err(r) => return r }
+    try {
+        if arbo.server.incidents.post_update(p.id, id, label, message, author_of(user), now, state.config.base_url)? {
+            if label == "resolved" {
+                arbo.server.notify.bump_outbox_due(state, now)
+            }
+            http.Response.no_content()
+        } else {
+            arbo.server.ui.Error.into_response(.NotFound)
+        }
+    } catch {
+        arbo.server.incidents.UpdateError.EmptyMessage => map_update_error(.EmptyMessage),
+        arbo.server.incidents.UpdateError.BadLabel => map_update_error(.BadLabel),
+        arbo.server.incidents.UpdateError.EmptyTitle => map_update_error(.EmptyTitle),
+        arbo.server.incidents.UpdateError.NoItems => map_update_error(.NoItems),
+        arbo.server.incidents.UpdateError.TitleTooLong => map_update_error(.TitleTooLong),
+        arbo.server.incidents.UpdateError.MessageTooLong => map_update_error(.MessageTooLong),
+        arbo.server.incidents.UpdateError.BadSeverity => map_update_error(.BadSeverity),
+        arbo.server.incidents.UpdateError.Closed => map_update_error(.Closed),
+        arbo.server.incidents.UpdateError.TooManyUpdates => map_update_error(.TooManyUpdates),
+        arbo.server.incidents.UpdateError.TooManyOpen => map_update_error(.TooManyOpen),
+        err => fail err,
+    }
+}
+
+priv fn handle_class(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let raw_class = match arbo.server.ui.json_str_or(c, "class", "") { .Ok(v) => v, .Err(r) => return r }
+    let .Some(class) = arbo.server.incidents.Class.parse(std.text.trim(raw_class)) else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field(
+            "class",
+            "Pick planned work, a false alarm, or count it again.",
+        ))
+    }
+    let by = match user.key {
+        .Some(k) => "API key ${k.key_name}",
+        .None => user.email.clone(),
+    }
+    if arbo.server.incidents.reclassify(p.id, id, class, by, author_of(user), now, state.config.base_url)? {
+        if !(class is .Counted) {
+            arbo.server.notify.bump_outbox_due(state, now)
+        }
+        http.Response.no_content()
+    } else {
+        arbo.server.ui.Error.into_response(.NotFound)
+    }
+}
+
+/// Registers incident routes under both `/api/ui/projects/{slug}` and `/api/v1/projects/{slug}`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects/{slug}/incidents", R_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/incidents", R_CREATE)?
+    b.add(.Get, "/api/ui/projects/{slug}/incident-items", R_ITEMS)?
+    b.add(.Get, "/api/ui/projects/{slug}/incidents/{id}", R_DETAIL)?
+    b.add(.Post, "/api/ui/projects/{slug}/incidents/{id}/updates", R_UPDATE)?
+    b.add(.Put, "/api/ui/projects/{slug}/incidents/{id}/class", R_CLASS)?
+
+    b.add(.Get, "/api/v1/projects/{slug}/incidents", R_V1_LIST)?
+    b.add(.Post, "/api/v1/projects/{slug}/incidents", R_V1_CREATE)?
+    b.add(.Get, "/api/v1/projects/{slug}/incident-items", R_V1_ITEMS)?
+    b.add(.Get, "/api/v1/projects/{slug}/incidents/{id}", R_V1_DETAIL)?
+    b.add(.Post, "/api/v1/projects/{slug}/incidents/{id}/updates", R_V1_UPDATE)?
+    b.add(.Put, "/api/v1/projects/{slug}/incidents/{id}/class", R_V1_CLASS)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_LIST || rid == R_V1_LIST {
+        .Some(handle_list(req, path, state, now)?)
+    } else if rid == R_CREATE || rid == R_V1_CREATE {
+        .Some(handle_create(req, path, state, now)?)
+    } else if rid == R_ITEMS || rid == R_V1_ITEMS {
+        .Some(handle_items(req, path, state, now)?)
+    } else if rid == R_DETAIL || rid == R_V1_DETAIL {
+        .Some(handle_detail(req, path, state, now)?)
+    } else if rid == R_UPDATE || rid == R_V1_UPDATE {
+        .Some(handle_update(req, path, state, now)?)
+    } else if rid == R_CLASS || rid == R_V1_CLASS {
+        .Some(handle_class(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched incident route ids, returning `None` for non-incident routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

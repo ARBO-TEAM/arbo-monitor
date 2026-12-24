@@ -1,0 +1,855 @@
+namespace arbo.server.app
+
+priv const P7_BASE: str = "http://localhost:7477"
+priv const P7_BOUNDARY: str = "----ArboPhase7Boundary42"
+priv const P7_NOW: i64 = 1_760_000_000
+
+priv fn p7_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P7SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(7700)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p7_next_seed(state), n)
+    }
+}
+
+priv layer P7FixedClock: std.sys.Clock {
+    fn now() -> u64 {
+        P7_NOW.to_u64() * 1_000_000_000
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: P7_NOW * 1_000_000_000 }
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0
+    }
+
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+    }
+}
+
+priv fn p7_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7477,
+        base_url: P7_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@example.test>",
+        ping_url: .None,
+        telegram_api: "http://tg.test",
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p7_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [7, 1, 7, 2, 7, 3, 7, 4, 7, 5, 7, 6, 7, 7, 7, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p7_cookie(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn p7_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn p7_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P7_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        .Options => http.ClientRequest.new(.Options, url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", P7_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p7_multipart_req(path: str, move body: Vec<u8>) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.post("$P7_BASE$path")
+        .with_header("Origin", P7_BASE)?
+        .with_header("Content-Type", "multipart/form-data; boundary=$P7_BOUNDARY")?
+        .with_bytes_body(move body)
+}
+
+priv fn p7_build_multipart(fields: [(str, str)], images: [(str, [u8])]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..fields.len() {
+        let pair = fields[i]
+        let part = "--$P7_BOUNDARY\r\nContent-Disposition: form-data; name=\"${pair.0}\"\r\n\r\n${pair.1}\r\n"
+        let b = std.bytes.of_str(part)
+        out.push_bytes(b.view_of())
+    }
+    for i in 0..images.len() {
+        let img = images[i]
+        let head = "--$P7_BOUNDARY\r\nContent-Disposition: form-data; name=\"images\"; filename=\"${img.0}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        let hb = std.bytes.of_str(head)
+        out.push_bytes(hb.view_of())
+        out.push_bytes(img.1)
+        out.push('\r')
+        out.push('\n')
+    }
+    let end = "--$P7_BOUNDARY--\r\n"
+    let eb = std.bytes.of_str(end)
+    out.push_bytes(eb.view_of())
+    out
+}
+
+priv fn p7_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn p7_push_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn p7_png_chunk(kind: str, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    p7_push_be32(mut out, payload.len().to_u32())
+    let kb = std.bytes.of_str(kind)
+    out.push_bytes(kb.view_of())
+    out.push_bytes(payload)
+    let crc_buf: Vec<u8> = []
+    crc_buf.push_bytes(kb.view_of())
+    crc_buf.push_bytes(payload)
+    p7_push_be32(mut out, std.hash.crc32(crc_buf.view_of()))
+    out
+}
+
+priv fn p7_sample_rgba() -> image.Image {
+    let pixels: Vec<u8> = [
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 0, 255,
+    ]
+    image.Image { w: 2, h: 2, pixels }
+}
+
+priv fn p7_sample_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(p7_sample_rgba())?
+}
+
+priv fn p7_sample_jpeg() -> Vec<u8> fails { image.Error } {
+    image.jpeg_encode(p7_sample_rgba(), 90u32)?
+}
+
+priv fn p7_sample_webp() -> Vec<u8> fails { image.Error } {
+    image.webp_encode(p7_sample_rgba())?
+}
+
+priv fn p7_has_subbytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= lim {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn p7_inject_png_chunk_before_iend(png: [u8], chunk: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if png.len() < 12 {
+        return out
+    }
+    let iend_at = png.len() - 12
+    out.push_bytes(png[0..iend_at])
+    out.push_bytes(chunk)
+    out.push_bytes(png[iend_at..png.len()])
+    out
+}
+
+priv fn p7_png_bomb(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    let ihdr: Vec<u8> = []
+    p7_push_be32(mut ihdr, w)
+    p7_push_be32(mut ihdr, h)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    let c = p7_png_chunk("IHDR", ihdr.view_of())
+    out.push_bytes(c.view_of())
+    let iend = p7_png_chunk("IEND", [])
+    out.push_bytes(iend.view_of())
+    out
+}
+
+priv fn p7_animated_webp() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head = std.bytes.of_str("RIFF")
+    out.push_bytes(head.view_of())
+    p7_push_le32(mut out, 36)
+    let webp = std.bytes.of_str("WEBP")
+    out.push_bytes(webp.view_of())
+    let vp8x = std.bytes.of_str("VP8X")
+    out.push_bytes(vp8x.view_of())
+    p7_push_le32(mut out, 10)
+    out.push(0x02)
+    out.push(0); out.push(0); out.push(0)
+    out.push(1); out.push(0); out.push(0)
+    out.push(1); out.push(0); out.push(0)
+    let anim = std.bytes.of_str("ANIM")
+    out.push_bytes(anim.view_of())
+    p7_push_le32(mut out, 6)
+    for _ in 0..6 {
+        out.push(0)
+    }
+    out
+}
+
+priv fn p7_inject_jpeg_exif_and_tail(jpeg: [u8], secret: str, tail: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let exif_payload = std.bytes.of_str("Exif\0\0$secret")
+    let seg_len = (exif_payload.len() + 2).to_u32()
+    out.push_bytes(jpeg[0..2])
+    out.push(0xFF)
+    out.push(0xE1)
+    out.push(((seg_len >> 8) & 0xFF).to_u8())
+    out.push((seg_len & 0xFF).to_u8())
+    out.push_bytes(exif_payload.view_of())
+    out.push_bytes(jpeg[2..jpeg.len()])
+    let tb = std.bytes.of_str(tail)
+    out.push_bytes(tb.view_of())
+    out
+}
+
+priv fn p7_inject_webp_exif_and_tail(webp: [u8], secret: str, tail: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let exif_bytes = std.bytes.of_str(secret)
+    let pad: u64 = exif_bytes.len() % 2
+    let extra = 8 + exif_bytes.len() + pad
+    let orig_riff = std.bytes.load_u32_le(webp, 4).to_u64()
+    out.push_bytes(webp[0..4])
+    p7_push_le32(mut out, (orig_riff + extra).to_u32())
+    out.push_bytes(webp[8..webp.len()])
+    let tag = std.bytes.of_str("EXIF")
+    out.push_bytes(tag.view_of())
+    p7_push_le32(mut out, exif_bytes.len().to_u32())
+    out.push_bytes(exif_bytes.view_of())
+    if pad == 1 {
+        out.push(0)
+    }
+    let tb = std.bytes.of_str(tail)
+    out.push_bytes(tb.view_of())
+    out
+}
+
+priv fn p7_login(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let res = http.Call.execute(p7_req(.Post, "/api/ui/login", "", "{\"email\":\"$email\",\"password\":\"$password\"}")?)?
+    assert res.status == 204
+    p7_cookie(res)
+}
+
+priv fn p7_invite_token(link: str) -> str {
+    let pair = std.text.rsplit_once(link, "/") catch {
+        NotFound { .. } => std.text.Pair { before: "", after: "" }
+    }
+    pair.after
+}
+
+priv fn p7_data_str(body: str, key: str) -> str fails { std.json.Bad } {
+    let b = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(b.view_of())
+    c.field("data")?.field(key)?.as_str()?
+}
+
+priv fn p7_data_i64(body: str, key: str) -> i64 fails { std.json.Bad } {
+    let b = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(b.view_of())
+    c.field("data")?.field(key)?.as_i64()?
+}
+
+priv fn p7_create_tl_and_login(admin_cookie: str, email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let inv = http.Call.execute(p7_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"$email\",\"role\":\"tl\"}")?)?
+    assert inv.status == 201
+    let tok = p7_invite_token(p7_data_str(p7_body(inv)?, "link")?)
+    let acc = http.Call.execute(p7_req(.Post, "/api/ui/invites/$tok", "", "{\"password\":\"$password\",\"password_confirm\":\"$password\"}")?)?
+    assert acc.status == 204
+    p7_login(email, password)?
+}
+
+priv fn p7_create_supervisor_and_login(admin_cookie: str, email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let inv = http.Call.execute(p7_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"$email\",\"role\":\"supervisor\"}")?)?
+    assert inv.status == 201
+    let tok = p7_invite_token(p7_data_str(p7_body(inv)?, "link")?)
+    let acc = http.Call.execute(p7_req(.Post, "/api/ui/invites/$tok", "", "{\"password\":\"$password\",\"password_confirm\":\"$password\"}")?)?
+    assert acc.status == 204
+    p7_login(email, password)?
+}
+
+priv fn p7_create_project(cookie: str, name: str, owner_email: str) -> (i64, str) needs { http.Call, sql.Db } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad, sql.Error } {
+    let res = http.Call.execute(p7_req(
+        .Post,
+        "/api/ui/projects",
+        cookie,
+        "{\"name\":\"$name\",\"owner_email\":\"$owner_email\",\"homepage_url\":\"https://example.test\"}",
+    )?)?
+    assert res.status == 201
+    let slug = p7_data_str(p7_body(res)?, "slug")?
+    let id = sql"SELECT id FROM projects WHERE slug = $slug".scalar<i64>()?
+    (id, slug)
+}
+
+test "lossless SEC-35 rejects SVG/GIF/APNG/animated WebP/PNG bombs and strips metadata/trailing bytes" {
+    let svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")
+    let svg_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(svg.view_of())?)
+    } catch { e => .Err(e) }
+    assert svg_res is .Err(.Type)
+
+    let gif = std.bytes.of_str("GIF89a\x01\x00\x01\x00\x00\x00\x00;")
+    let gif_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(gif.view_of())?)
+    } catch { e => .Err(e) }
+    assert gif_res is .Err(.Type)
+
+    let bomb = p7_png_bomb(5001, 5000)
+    let bomb_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(bomb.view_of())?)
+    } catch { e => .Err(e) }
+    assert bomb_res is .Err(.TooManyPixels { megapixels: 25 })
+
+    let base_png = p7_sample_png()?
+    let actl = p7_png_chunk("acTL", [0, 0, 0, 2, 0, 0, 0, 0])
+    let apng = p7_inject_png_chunk_before_iend(base_png.view_of(), actl.view_of())
+    let apng_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(apng.view_of())?)
+    } catch { e => .Err(e) }
+    assert apng_res is .Err(.Animated)
+
+    let anim_webp = p7_animated_webp()
+    let aw_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(anim_webp.view_of())?)
+    } catch { e => .Err(e) }
+    assert aw_res is .Err(.Animated)
+
+    let text_chunk = p7_png_chunk("tEXt", std.bytes.of_str("Author\0TOP_SECRET_META").view_of())
+    let dirty_png = p7_inject_png_chunk_before_iend(base_png.view_of(), text_chunk.view_of())
+    dirty_png.push_bytes(std.bytes.of_str("TRAILING_BYTES_PNG").view_of())
+    let clean_png_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(dirty_png.view_of())?)
+    } catch { e => .Err(e) }
+    let clean_png = match clean_png_res {
+        .Ok(p) => p,
+        .Err(e) => fail arbo.server.storage.Error.Io { message: "dirty_png: $e" },
+    }
+    assert clean_png.mime == "image/png" && clean_png.width == 2 && clean_png.height == 2
+    assert !p7_has_subbytes(clean_png.data.view_of(), std.bytes.of_str("TOP_SECRET_META").view_of())
+    assert !p7_has_subbytes(clean_png.data.view_of(), std.bytes.of_str("TRAILING_BYTES_PNG").view_of())
+    assert !std.text.show(clean_png).contains("PNG") || std.text.show(clean_png).contains("2x2")
+    let decoded_png = image.decode(clean_png.data.view_of(), image.Caps.default())?
+    assert decoded_png.w == 2 && decoded_png.h == 2
+
+    let base_jpeg = p7_sample_jpeg()?
+    let dirty_jpeg = p7_inject_jpeg_exif_and_tail(base_jpeg.view_of(), "GPS_COORDS_SECRET", "TRAILING_BYTES_JPG")
+    let clean_jpeg_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(dirty_jpeg.view_of())?)
+    } catch { e => .Err(e) }
+    let clean_jpeg = match clean_jpeg_res {
+        .Ok(p) => p,
+        .Err(e) => fail arbo.server.storage.Error.Io { message: "dirty_jpeg: $e" },
+    }
+    assert clean_jpeg.mime == "image/jpeg" && clean_jpeg.width == 2 && clean_jpeg.height == 2
+    assert !p7_has_subbytes(clean_jpeg.data.view_of(), std.bytes.of_str("GPS_COORDS_SECRET").view_of())
+    assert !p7_has_subbytes(clean_jpeg.data.view_of(), std.bytes.of_str("TRAILING_BYTES_JPG").view_of())
+    let decoded_jpg = image.decode(clean_jpeg.data.view_of(), image.Caps.default())?
+    assert decoded_jpg.w == 2 && decoded_jpg.h == 2
+
+    let base_webp = p7_sample_webp()?
+    let dirty_webp = p7_inject_webp_exif_and_tail(base_webp.view_of(), "XMP_SECRET_DATA", "TRAILING_BYTES_WEBP")
+    let clean_webp_res: Result<arbo.server.lossless.Picture, arbo.server.lossless.PictureError> = try {
+        .Ok(arbo.server.lossless.compress(dirty_webp.view_of())?)
+    } catch { e => .Err(e) }
+    let clean_webp = match clean_webp_res {
+        .Ok(p) => p,
+        .Err(e) => fail arbo.server.storage.Error.Io { message: "dirty_webp: $e" },
+    }
+    assert clean_webp.mime == "image/webp" && clean_webp.width == 2 && clean_webp.height == 2
+    assert !p7_has_subbytes(clean_webp.data.view_of(), std.bytes.of_str("XMP_SECRET_DATA").view_of())
+    assert !p7_has_subbytes(clean_webp.data.view_of(), std.bytes.of_str("TRAILING_BYTES_WEBP").view_of())
+    let decoded_webp = image.decode(clean_webp.data.view_of(), image.Caps.default())?
+    assert decoded_webp.w == 2 && decoded_webp.h == 2
+
+    let shown = std.text.show(clean_png)
+    assert shown.contains("image/png 2x2") && shown.contains("bytes")
+}
+
+test "multipart SEC-19 gate, field limits, ordering, and middleware body limit" {
+    assert arbo.server.middleware.check_body_limit("/api/v1/tickets", arbo.server.multipart.MAX_FORM_BYTES) is .None
+    assert arbo.server.middleware.check_body_limit("/api/v1/tickets", arbo.server.multipart.MAX_FORM_BYTES + 1) is .Some(_)
+    assert arbo.server.middleware.check_body_limit("/api/ui/public/acme/report", 2 * 1024 * 1024) is .None
+    assert arbo.server.middleware.check_body_limit("/api/ui/projects/acme/tickets", 2 * 1024 * 1024) is .None
+    assert arbo.server.middleware.check_body_limit("/api/ui/login", arbo.server.state.MAX_BODY_BYTES + 1) is .Some(_)
+    assert arbo.server.middleware.check_body_limit("/api/v1/tickets/mine", arbo.server.state.MAX_BODY_BYTES + 1) is .Some(_)
+    assert arbo.server.middleware.check_body_limit("/api/ui/public/acme/tickets", arbo.server.state.MAX_BODY_BYTES + 1) is .Some(_)
+
+    let ct = "multipart/form-data; boundary=$P7_BOUNDARY"
+    let big_title = std.text.with_capacity(arbo.server.multipart.FIELD_LIMIT + 1)
+    for _ in 0..(arbo.server.multipart.FIELD_LIMIT + 1) {
+        big_title.push("a")
+    }
+    let big_body = p7_build_multipart([("ref_id", "rf_1"), ("title", big_title), ("description", "ok")], [("a.png", [1, 2, 3])])
+    let big_res = arbo.server.multipart.parse_gated(ct, big_body.view_of(), |_f| -> bool { true })
+    assert big_res is .Err(.FieldTooLarge)
+
+    let gate_calls: u64 = 0
+    let refused_body = p7_build_multipart([("ref_id", "bad"), ("title", "Valid"), ("description", "desc")], [("a.png", [9, 8, 7])])
+    let refused = arbo.server.multipart.parse_gated(ct, refused_body.view_of(), |f| -> bool {
+        gate_calls += 1
+        f.ref_id != "bad"
+    })
+    assert refused is .Err(.GateRefused) && gate_calls == 1
+
+    let five_body = p7_build_multipart(
+        [("ref_id", "rf_ok"), ("title", "Valid"), ("description", "desc")],
+        [("1.png", [1]), ("2.png", [2]), ("3.png", [3]), ("4.png", [4]), ("5.png", [5])],
+    )
+    let five_res = arbo.server.multipart.parse_gated(ct, five_body.view_of(), |_f| -> bool { true })
+    assert five_res is .Err(.Images { .. })
+
+    let late_field = std.bytes.of_str(
+        "--$P7_BOUNDARY\r\nContent-Disposition: form-data; name=\"images\"; filename=\"a.png\"\r\n\r\nPNGDATA\r\n--$P7_BOUNDARY\r\nContent-Disposition: form-data; name=\"ref_id\"\r\n\r\nrf_late\r\n--$P7_BOUNDARY--\r\n",
+    )
+    let late_res = arbo.server.multipart.parse_gated(ct, late_field.view_of(), |_f| -> bool { true })
+    assert late_res is .Err(.Images { .. })
+
+    let embedded_bytes: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', '-', '-', 'x', '\r', '\n', 42]
+    let valid_body = p7_build_multipart(
+        [("ref_id", "rf_good"), ("title", "Crash"), ("description", "boom")],
+        [("shot.png", embedded_bytes.view_of())],
+    )
+    let ok = arbo.server.multipart.parse_gated(ct, valid_body.view_of(), |_f| -> bool { true })
+    match ok {
+        .Ok(parsed) => {
+            assert parsed.fields.ref_id == "rf_good"
+            assert parsed.images.len() == 1
+            assert std.bytes.eq(parsed.images[0].view_of(), embedded_bytes.view_of())
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "BlobStore Memory, Local (MemFs), and S3 SigV4 round-trip and secret redaction" {
+    let secret = "SUPER_SECRET_S3_KEY_VALUE"
+    let bucket = arbo.server.storage.BucketSettings {
+        endpoint: "https://s3.example.test",
+        r#region: "ap-southeast-3",
+        bucket: "arbo-imgs",
+        access_key: "AKIA_TEST",
+        secret_key: secret.clone(),
+    }
+    assert !std.text.show(bucket).contains(secret)
+    let encoded_bucket = std.json.encode(bucket)
+    assert encoded_bucket.contains("\"region\":\"ap-southeast-3\"")
+    let decoded_bucket = std.json.decode<arbo.server.storage.BucketSettings>(encoded_bucket)?
+    assert decoded_bucket == bucket
+
+    provide { arbo.server.storage.BlobStore.Memory } {
+        let data: Vec<u8> = [1, 2, 3, 4]
+        arbo.server.storage.BlobStore.put(.Local, "images/abc.png", "image/png", data)?
+        assert arbo.server.storage.BlobStore.get(.Local, "images/abc.png")? == .Some(data)
+        arbo.server.storage.BlobStore.delete(.Local, "images/abc.png")?
+        assert arbo.server.storage.BlobStore.get(.Local, "images/abc.png")? is .None
+        let bad: Result<(), arbo.server.storage.Error> = try {
+            arbo.server.storage.BlobStore.put(.Local, "../escape.png", "image/png", [1])?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert bad is .Err(.InvalidKey)
+    }
+
+    provide { std.sys.MemFs, arbo.server.storage.BlobStore.Local("/data/images") } {
+        let data: Vec<u8> = [10, 20, 30]
+        arbo.server.storage.BlobStore.put(.Local, "images/local1.png", "image/png", data)?
+        assert arbo.server.storage.BlobStore.get(.Local, "images/local1.png")? == .Some(data)
+        arbo.server.storage.BlobStore.delete(.Local, "images/local1.png")?
+        assert arbo.server.storage.BlobStore.get(.Local, "images/local1.png")? is .None
+    }
+
+    let s3_url = "https://s3.example.test/arbo-imgs/images/s1.png"
+    let s3_stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Put, .Url { url: s3_url.clone() }, 200, ""))
+        .with_route(http.StubRoute.text(.Get, .Url { url: s3_url.clone() }, 200, "imgdata"))
+        .with_route(http.StubRoute.text(.Delete, .Url { url: s3_url.clone() }, 204, ""))
+    let s3_place = arbo.server.storage.Place.Bucket(arbo.server.storage.BucketSettings.address(bucket))
+    provide { P7FixedClock, http.Client.Stub(move s3_stub), arbo.server.storage.BlobStore.S3(bucket) } {
+        let payload = std.bytes.of_str("imgdata")
+        arbo.server.storage.BlobStore.put(s3_place, "images/s1.png", "image/png", payload)?
+        assert arbo.server.storage.BlobStore.get(s3_place, "images/s1.png")? == .Some(payload)
+        arbo.server.storage.BlobStore.delete(s3_place, "images/s1.png")?
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 3
+        let auth = recorded[0].headers.get("authorization") ?? ""
+        assert auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIA_TEST/")
+        assert recorded[0].headers.get("x-amz-content-sha256") is .Some(_)
+        assert recorded[0].headers.get("x-amz-date") is .Some(_)
+    }
+
+    assert arbo.server.storage.s3_stamp(1_369_353_600) == "20130524T000000Z"
+    assert arbo.server.storage.s3_xml_tag("<Error><Code>NoSuchBucket</Code><Message>Missing</Message></Error>", "Code") == .Some("NoSuchBucket")
+}
+
+test "tickets end-to-end: ref IDs, caps, SEC-14, multipart images, CSP, alerts, digest, sweep, home, projects" {
+    let png = p7_sample_png()?
+    let jpg = p7_sample_jpeg()?
+    let webp = p7_sample_webp()?
+
+    provide { P7FixedClock, P7SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@arbo.test", "StrongPassw0rd!", P7_NOW)?
+        let state = arbo.server.state.AppState.new(p7_config(), p7_sip_key())
+        let storage_stub = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(.Put, .Prefix { prefix: "/arbo-bucket/" }, 200, ""))
+            .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/arbo-bucket/" }, 200, "ARBO wrote this file to test the bucket."))
+            .with_route(http.StubRoute.text(.Delete, .Prefix { prefix: "/arbo-bucket/" }, 204, ""))
+        provide {
+            http.Client.Stub(move storage_stub),
+            arbo.server.notify.smtp.Mailer.Memory,
+            arbo.server.storage.BlobStore.Memory,
+            std.sys.Fs.Empty,
+            ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin_cookie = p7_login("admin@arbo.test", "StrongPassw0rd!")?
+            let tl_cookie = p7_create_tl_and_login(admin_cookie, "tl@arbo.test", "TlStrongPassw0rd!")?
+            let sup_cookie = p7_create_supervisor_and_login(admin_cookie, "sup@arbo.test", "SupStrongPassw0rd!")?
+            let (p1_id, p1_slug) = p7_create_project(tl_cookie, "Alpha", "tl@arbo.test")?
+            let (p2_id, p2_slug) = p7_create_project(admin_cookie, "Beta", "admin@arbo.test")?
+
+            let save_bucket = http.Call.execute(p7_req(
+                .Put,
+                "/api/ui/admin/image-storage",
+                admin_cookie,
+                "{\"place\":\"bucket\",\"endpoint\":\"https://s3.example.test\",\"region\":\"us-east-1\",\"bucket\":\"arbo-bucket\",\"access_key\":\"AKIA1\",\"secret_key\":\"topsecret99\"}",
+            )?)?
+            assert save_bucket.status == 204
+
+            let sup_put = http.Call.execute(p7_req(.Put, "/api/ui/admin/image-storage", sup_cookie, "{\"place\":\"local\"}")?)?
+            assert sup_put.status == 403
+            let sup_get = http.Call.execute(p7_req(.Get, "/api/ui/admin/image-storage", sup_cookie, "")?)?
+            assert sup_get.status == 200
+            let sup_get_body = p7_body(sup_get)?
+            assert !sup_get_body.contains("topsecret99") && !sup_get_body.contains("AKIA1")
+
+            let keep_secret = http.Call.execute(p7_req(
+                .Put,
+                "/api/ui/admin/image-storage",
+                admin_cookie,
+                "{\"place\":\"bucket\",\"endpoint\":\"https://s3.example.test\",\"region\":\"us-east-1\",\"bucket\":\"arbo-bucket\",\"access_key\":\"AKIA1\",\"secret_key\":\"\"}",
+            )?)?
+            assert keep_secret.status == 204
+            let stored_cfg = arbo.server.storage.saved()?
+            match stored_cfg.bucket("https://s3.example.test/arbo-bucket") {
+                .Some(b) => assert b.secret_key == "topsecret99",
+                .None => assert false,
+            }
+
+            let test_res = http.Call.execute(p7_req(
+                .Post,
+                "/api/ui/admin/image-storage/test",
+                admin_cookie,
+                "{\"place\":\"bucket\",\"endpoint\":\"https://s3.example.test\",\"region\":\"us-east-1\",\"bucket\":\"arbo-bucket\",\"access_key\":\"AKIA1\",\"secret_key\":\"\"}",
+            )?)?
+            assert test_res.status == 200
+            let test_body = p7_body(test_res)?
+            if !test_body.contains("\"ok\":true") {
+                fail arbo.server.storage.Error.S3 { message: "test_res=$test_body" }
+            }
+
+            let sys_res = http.Call.execute(p7_req(.Get, "/api/ui/admin/system", admin_cookie, "")?)?
+            assert sys_res.status == 200
+            let sys_body = p7_body(sys_res)?
+            assert sys_body.contains("\"storage\"") && !sys_body.contains("topsecret99")
+
+            let back_local = http.Call.execute(p7_req(.Put, "/api/ui/admin/image-storage", admin_cookie, "{\"place\":\"local\"}")?)?
+            assert back_local.status == 204
+
+            let key_ref = arbo.server.projects.create_key(p1_id, "RefKey", .RefIds)?
+            let key_read = arbo.server.projects.create_key(p1_id, "ReadKey", .Read)?
+            let key_write = arbo.server.projects.create_key(p1_id, "WriteKey", .Write)?
+
+            let r_ref = http.Call.execute(
+                http.ClientRequest.post("$P7_BASE/api/v1/ref-ids")
+                    .with_bearer(key_ref)?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"single_use\":false}"),
+            )?
+            assert r_ref.status == 201
+            let multi_ref = p7_data_str(p7_body(r_ref)?, "ref_id")?
+
+            let r_write = http.Call.execute(
+                http.ClientRequest.post("$P7_BASE/api/v1/ref-ids")
+                    .with_bearer(key_write)?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{}"),
+            )?
+            assert r_write.status == 201
+
+            let r_read = http.Call.execute(
+                http.ClientRequest.post("$P7_BASE/api/v1/ref-ids")
+                    .with_bearer(key_read)?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{}"),
+            )?
+            assert r_read.status == 403
+
+            let pre = http.Call.execute(p7_req(.Options, "/api/v1/tickets", "", "")?)?
+            assert pre.status == 204 && pre.header("access-control-allow-origin") == .Some("*")
+            let pre_mine = http.Call.execute(p7_req(.Options, "/api/v1/tickets/mine", "", "")?)?
+            assert pre_mine.status == 204 && pre_mine.header("access-control-allow-origin") == .Some("*")
+
+            let cards = arbo.server.notify.cards.list(p1_id)?
+            for i in 0..cards.len() {
+                let card = cards[i].clone()
+                if card.fixed && (card.new_tickets || card.ticket_moves || card.digest) {
+                    assert arbo.server.notify.cards.set_enabled(p1_id, card.id, true)? is .Ok(())
+                }
+            }
+
+            let bad_mp = p7_build_multipart(
+                [("ref_id", "rf_wrong"), ("title", "Bad ref"), ("description", "Should not save image")],
+                [("a.png", png.view_of())],
+            )
+            let bad_rep = http.Call.execute(p7_multipart_req("/api/ui/public/$p1_slug/report", move bad_mp)?)?
+            assert bad_rep.status == 422
+            assert (sql"SELECT count(*) FROM ticket_images".scalar<i64>()?) == 0
+
+            let good_mp = p7_build_multipart(
+                [("ref_id", multi_ref.clone()), ("title", "Checkout crash"), ("description", "Private detail")],
+                [("a.png", png.view_of()), ("b.jpg", jpg.view_of()), ("c.webp", webp.view_of())],
+            )
+            let rep = http.Call.execute(p7_multipart_req("/api/ui/public/$p1_slug/report", move good_mp)?)?
+            assert rep.status == 201
+            let t1_num = p7_data_i64(p7_body(rep)?, "number")?
+            assert t1_num == 1
+            assert (sql"SELECT count(*) FROM ticket_images WHERE ticket_id IS NOT NULL".scalar<i64>()?) == 3
+            assert (sql"SELECT count(*) FROM outbox WHERE subject LIKE '%#1 Checkout crash%'".scalar<i64>()?) == 1
+
+            let det = http.Call.execute(p7_req(.Get, "/api/ui/projects/$p1_slug/tickets/1", tl_cookie, "")?)?
+            assert det.status == 200
+            let det_body = p7_body(det)?
+            assert det_body.contains("\"image_count\":3")
+            let img_id = sql"SELECT id FROM ticket_images ORDER BY id LIMIT 1".scalar<i64>()?
+
+            let img_unauth = http.Call.execute(p7_req(.Get, "/api/ui/projects/$p1_slug/tickets/1/images/$img_id", "", "")?)?
+            assert img_unauth.status == 401
+            let img_ok = http.Call.execute(p7_req(.Get, "/api/ui/projects/$p1_slug/tickets/1/images/$img_id", tl_cookie, "")?)?
+            assert img_ok.status == 200
+            assert (img_ok.header("content-security-policy") ?? "").contains("sandbox")
+            assert img_ok.header("cross-origin-resource-policy") == .Some("same-origin")
+            assert img_ok.header("content-type") == .Some("image/png")
+
+            let pub_before = http.Call.execute(p7_req(.Get, "/api/ui/public/$p1_slug/tickets", "", "")?)?
+            assert pub_before.status == 200
+            let pub_before_body = p7_body(pub_before)?
+            assert !pub_before_body.contains("Checkout crash")
+            assert !pub_before_body.contains("Private detail")
+            assert !pub_before_body.contains("\"triage\"")
+
+            let bad_done = http.Call.execute(p7_req(.Put, "/api/ui/projects/$p1_slug/tickets/1/stage", tl_cookie, "{\"stage\":\"done\"}")?)?
+            assert bad_done.status == 422
+            let to_backlog = http.Call.execute(p7_req(.Put, "/api/ui/projects/$p1_slug/tickets/1/stage", tl_cookie, "{\"stage\":\"backlog\"}")?)?
+            assert to_backlog.status == 204
+            assert (sql"SELECT count(*) FROM outbox WHERE subject LIKE '%moved to Backlog%'".scalar<i64>()?) == 1
+            let set_pub = http.Call.execute(p7_req(.Put, "/api/ui/projects/$p1_slug/tickets/1/public-title", tl_cookie, "{\"public_title\":\"Checkout fix queued\"}")?)?
+            assert set_pub.status == 204
+
+            let pub_after = http.Call.execute(p7_req(.Get, "/api/ui/public/$p1_slug/tickets", "", "")?)?
+            assert pub_after.status == 200
+            let pub_after_body = p7_body(pub_after)?
+            assert pub_after_body.contains("Checkout fix queued")
+            assert !pub_after_body.contains("Private detail")
+
+            let to_done = http.Call.execute(p7_req(.Put, "/api/ui/projects/$p1_slug/tickets/1/stage", tl_cookie, "{\"stage\":\"done\",\"close_reason\":\"fixed\"}")?)?
+            assert to_done.status == 204
+            let back_open = http.Call.execute(p7_req(.Put, "/api/ui/projects/$p1_slug/tickets/1/stage", tl_cookie, "{\"stage\":\"in_progress\"}")?)?
+            assert back_open.status == 204
+            let cr_cleared = sql"SELECT close_reason FROM tickets WHERE project_id = $p1_id AND number = 1".scalar_opt<str>()?
+            assert cr_cleared is .None
+
+            let single_res = http.Call.execute(p7_req(.Post, "/api/ui/projects/$p1_slug/ref-ids", tl_cookie, "{\"single_use\":true}")?)?
+            assert single_res.status == 201
+            let single_ref = p7_data_str(p7_body(single_res)?, "ref_id")?
+            let s1 = http.Call.execute(
+                http.ClientRequest.post("$P7_BASE/api/v1/tickets")
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"ref_id\":\"$single_ref\",\"title\":\"One shot\",\"description\":\"once\"}"),
+            )?
+            assert s1.status == 201 && s1.header("access-control-allow-origin") == .Some("*")
+            let s2 = http.Call.execute(
+                http.ClientRequest.post("$P7_BASE/api/v1/tickets")
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"ref_id\":\"$single_ref\",\"title\":\"Second try\",\"description\":\"nope\"}"),
+            )?
+            assert s2.status == 422
+            let mine_v1 = http.Call.execute(
+                http.ClientRequest.get("$P7_BASE/api/v1/tickets/mine")
+                    .with_header("X-Ref-Id", single_ref)?,
+            )?
+            assert mine_v1.status == 200 && mine_v1.header("access-control-allow-origin") == .Some("*")
+            assert p7_body(mine_v1)?.contains("One shot") && !p7_body(mine_v1)?.contains("once")
+
+            for k in 0..4 {
+                let extra = http.Call.execute(p7_req(
+                    .Post,
+                    "/api/ui/public/$p1_slug/report",
+                    "",
+                    "{\"ref_id\":\"$multi_ref\",\"title\":\"Cap test $k\",\"description\":\"body\"}",
+                )?)?
+                assert extra.status == 201
+            }
+            let over_ref_cap = http.Call.execute(p7_req(
+                .Post,
+                "/api/ui/public/$p1_slug/report",
+                "",
+                "{\"ref_id\":\"$multi_ref\",\"title\":\"Too many\",\"description\":\"body\"}",
+            )?)?
+            assert over_ref_cap.status == 429
+
+            let rev_res = http.Call.execute(p7_req(.Post, "/api/ui/projects/$p1_slug/tickets/1/revoke-ref", tl_cookie, "")?)?
+            assert rev_res.status == 204
+            let after_rev = http.Call.execute(p7_req(
+                .Post,
+                "/api/ui/public/$p1_slug/report",
+                "",
+                "{\"ref_id\":\"$multi_ref\",\"title\":\"Revoked\",\"description\":\"body\"}",
+            )?)?
+            assert after_rev.status == 422
+
+            let p2_ref = arbo.server.tickets.issue_ref_id(p2_id, false, P7_NOW)?.0
+            let _ = arbo.server.tickets.submit(P7_BASE, .Some(p2_id), p2_ref, arbo.server.tickets.NewTicket {
+                title: "Beta triage item",
+                description: "beta desc",
+                page_url: .None,
+                images: [],
+            }, P7_NOW)?
+
+            let tl_home = http.Call.execute(p7_req(.Get, "/api/ui/tickets", tl_cookie, "")?)?
+            assert tl_home.status == 200
+            let tl_home_body = p7_body(tl_home)?
+            assert tl_home_body.contains("One shot") && !tl_home_body.contains("Beta triage item")
+
+            let admin_home = http.Call.execute(p7_req(.Get, "/api/ui/tickets", admin_cookie, "")?)?
+            assert admin_home.status == 200
+            let admin_home_body = p7_body(admin_home)?
+            assert admin_home_body.contains("One shot") && admin_home_body.contains("Beta triage item")
+
+            let counts = arbo.server.projects.tab_counts(p1_id, P7_NOW)?
+            assert counts.tickets == 6 && counts.triage == 5
+
+            let hide_pages = http.Call.execute(p7_req(
+                .Put,
+                "/api/ui/projects/$p1_slug/public-pages",
+                tl_cookie,
+                "{\"incidents\":true,\"known_issues\":false,\"report\":false,\"changelog\":false}",
+            )?)?
+            assert hide_pages.status == 204
+            assert http.Call.execute(p7_req(.Get, "/api/ui/public/$p1_slug/tickets", "", "")?)?.status == 404
+            assert http.Call.execute(p7_req(.Post, "/api/ui/public/$p1_slug/report", "", "{\"ref_id\":\"x\",\"title\":\"abc\",\"description\":\"d\"}")?)?.status == 404
+
+            let p1_digest_1 = arbo.server.tickets.digest.run_due(P7_BASE, P7_NOW)?
+            assert p1_digest_1 == 1
+            assert (sql"SELECT count(*) FROM outbox WHERE channel = 'email' AND subject LIKE '[ARBO] Alpha:%new ticket%'".scalar<i64>()?) == 1
+            let p1_digest_2 = arbo.server.tickets.digest.run_due(P7_BASE, P7_NOW + 60)?
+            assert p1_digest_2 == 0
+            let fresh_ref = arbo.server.tickets.issue_ref_id(p1_id, false, P7_NOW)?.0
+            let _ = arbo.server.tickets.submit(P7_BASE, .Some(p1_id), fresh_ref, arbo.server.tickets.NewTicket {
+                title: "After watermark",
+                description: "new",
+                page_url: .None,
+                images: [],
+            }, P7_NOW + 100)?
+            let p1_digest_3 = arbo.server.tickets.digest.run_due(P7_BASE, P7_NOW + 200)?
+            assert p1_digest_3 == 1
+
+            let cap_proj_id = sql"INSERT INTO projects (owner_id, name, slug, homepage_url) VALUES (1, 'CapProj', 'capproj-0001', 'https://example.test') RETURNING id".scalar<i64>()?
+            let cap_ref = arbo.server.tickets.issue_ref_id(cap_proj_id, false, P7_NOW)?.0
+            for idx in 1..101 {
+                let _ = sql"INSERT INTO tickets (project_id, number, stage, title, description, created_at, updated_at) VALUES ($cap_proj_id, $idx, 'triage', 'Seed', 'desc', $P7_NOW, $P7_NOW)".exec()?
+            }
+            let over_proj_cap = arbo.server.tickets.submit(P7_BASE, .Some(cap_proj_id), cap_ref, arbo.server.tickets.NewTicket {
+                title: "Over project cap",
+                description: "body",
+                page_url: .None,
+                images: [],
+            }, P7_NOW)?
+            assert over_proj_cap is .Err(.DailyCap)
+
+            let old_orphan = arbo.server.tickets.images.add(.None, png.view_of(), P7_NOW - 4000)?
+            let fresh_orphan = arbo.server.tickets.images.add(.None, png.view_of(), P7_NOW - 100)?
+            assert old_orphan is .Ok(_) && fresh_orphan is .Ok(_)
+            let swept = arbo.server.tickets.images.sweep(P7_NOW)?
+            assert swept == 1
+            assert (sql"SELECT count(*) FROM ticket_images WHERE ticket_id IS NULL".scalar<i64>()?) == 1
+
+            let day_slot = std.sync.Shared.new_atomic<i64>(-1)
+            defer std.sync.Shared.release_atomic<i64>(move day_slot)
+            provide { std.sys.Fs.Empty } {
+                assert arbo.server.checks.scheduler.run_daily_if_due(P7_BASE, ":memory:", .None, 7, P7_NOW, day_slot)?
+                assert !arbo.server.checks.scheduler.run_daily_if_due(P7_BASE, ":memory:", .None, 7, P7_NOW + 60, day_slot)?
+            }
+            let _ = p2_slug
+        }
+    }
+}

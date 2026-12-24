@@ -1,0 +1,418 @@
+namespace arbo.server.reports.api
+
+priv const R_SUMMARY_PDF: u32 = 810
+priv const R_INCIDENT_PDF: u32 = 811
+priv const R_SCHED_LIST: u32 = 812
+priv const R_SCHED_SAVE: u32 = 813
+priv const R_PM_READ: u32 = 814
+priv const R_PM_WRITE: u32 = 815
+priv const R_PM_DISCARD: u32 = 816
+priv const R_PM_EDIT: u32 = 817
+priv const R_PM_RECIP_GET: u32 = 818
+priv const R_PM_RECIP_PUT: u32 = 819
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "reports operation failed" })
+}
+
+priv fn pdf_response(name: str, move body: Vec<u8>) -> http.Response {
+    http.Response {
+        status: 200,
+        content_type: "application/pdf",
+        headers: "",
+        body: .Bytes(move body),
+    }.with_header("Content-Disposition", "attachment; filename=\"$name\"")
+}
+
+priv fn viewer_offset(req: http.Request) -> i64 needs { sql.Db } fails { sql.Error } {
+    if req.header("x-utc-offset") is .Some(raw) {
+        let parsed = std.num.parse_i64(std.text.trim(raw)) catch {
+            std.Malformed { .. } | std.Overflow { .. } => std.i64.MAX,
+        }
+        if arbo.core.time.valid_offset(parsed) {
+            return parsed
+        }
+    }
+    arbo.server.settings.utc_offset()?
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn pm_error_response(e: arbo.server.reports.postmortem.Error) -> http.Response {
+    match e {
+        .Invalid { fields } => {
+            let msg = if fields.is_empty() { "Check the marked sections." } else { fields[0].1.clone() }
+            let copy: Vec<(str, str)> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                copy.push((fields[i].0.clone(), fields[i].1.clone()))
+            }
+            arbo.server.ui.Error.into_response(.Invalid { message: msg, fields: copy })
+        }
+        .IncidentOpen => arbo.server.ui.Error.into_response(
+            arbo.server.ui.Error.invalid("Resolve the incident before you write its post-mortem."),
+        ),
+        .NotAllowed { message } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(message)),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        .Emails { error } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("emails", error.message())),
+    }
+}
+
+priv fn handle_summary_pdf(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let off = viewer_offset(req)?
+    let period = arbo.server.ui.query_param(req, "period") ?? ""
+    let from = arbo.server.ui.query_param(req, "from") ?? ""
+    let to = arbo.server.ui.query_param(req, "to") ?? ""
+    let range = match arbo.server.reports.range_of(period, from, to, now, off) {
+        .Ok(r) => r,
+        .Err(err) => return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("from", err.message())),
+    }
+    let body = arbo.server.reports.summary_pdf(p, range, now, off)?
+    pdf_response(arbo.server.reports.file_name(p.slug, range, off), move body)
+}
+
+priv fn handle_incident_pdf(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let off = viewer_offset(req)?
+    match arbo.server.reports.incident_pdf(p, id, now, off)? {
+        .Some(body) => pdf_response("${p.slug}-inc-$id.pdf", move body),
+        .None => arbo.server.ui.Error.into_response(.NotFound),
+    }
+}
+
+priv fn handle_sched_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let rows = arbo.server.reports.schedule.list(p.id)?
+    arbo.server.ui.data_json(200, std.json.encode(rows))
+}
+
+priv fn handle_sched_save(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(raw_cad) = req.param(1) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(cadence) = arbo.server.reports.schedule.Cadence.parse(raw_cad) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let enabled = match arbo.server.ui.json_bool_or(c, "enabled", false) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let emails = match arbo.server.ui.json_str_or(c, "emails", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    match arbo.server.reports.schedule.save(p.id, cadence, enabled, emails, now)? {
+        .Ok(()) => http.Response.no_content(),
+        .Err(err) => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("emails", err.message())),
+    }
+}
+
+priv fn handle_pm_read(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.incidents.find(p.id, id)? is .None {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let v = arbo.server.reports.postmortem.view(p.id, id)?
+    arbo.server.ui.data_json(200, std.json.encode(v))
+}
+
+priv fn parse_pm_text(c: std.json.Cursor) -> Result<arbo.server.reports.postmortem.Text, http.Response> {
+    let summary = match arbo.server.ui.json_str_or(c, "summary", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let impact = match arbo.server.ui.json_str_or(c, "impact", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let root_cause = match arbo.server.ui.json_str_or(c, "root_cause", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let trigger = match arbo.server.ui.json_str_or(c, "trigger", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let resolution = match arbo.server.ui.json_str_or(c, "resolution", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let detection = match arbo.server.ui.json_str_or(c, "detection", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let action_items = match arbo.server.ui.json_str_or(c, "action_items", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let lessons = match arbo.server.ui.json_str_or(c, "lessons", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(arbo.server.reports.postmortem.Text {
+        summary,
+        impact,
+        root_cause,
+        trigger,
+        resolution,
+        detection,
+        action_items,
+        lessons,
+    })
+}
+
+priv fn handle_pm_write(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let off = viewer_offset(req)?
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let action_str = match arbo.server.ui.json_str_or(c, "action", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let action: arbo.server.reports.postmortem.Action = if action_str == "save" {
+        .Save
+    } else if action_str == "publish" {
+        .Publish
+    } else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("action", "Pick save or publish."))
+    }
+    let text = match parse_pm_text(c) {
+        .Ok(t) => t,
+        .Err(res) => return res,
+    }
+    match arbo.server.reports.postmortem.apply(p, id, action, text, user.email, now, off)? {
+        .Ok(out) => {
+            if out.emailed > 0 {
+                arbo.server.notify.bump_outbox_due(state, now)
+            }
+            arbo.server.ui.data_json(200, std.json.encode(out))
+        }
+        .Err(err) => pm_error_response(err),
+    }
+}
+
+priv fn handle_pm_edit(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let off = viewer_offset(req)?
+    match arbo.server.reports.postmortem.apply(
+        p,
+        id,
+        .Edit,
+        arbo.server.reports.postmortem.Text.empty(),
+        user.email,
+        now,
+        off,
+    )? {
+        .Ok(out) => arbo.server.ui.data_json(200, std.json.encode(out)),
+        .Err(err) => pm_error_response(err),
+    }
+}
+
+priv fn handle_pm_discard(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let off = viewer_offset(req)?
+    match arbo.server.reports.postmortem.apply(
+        p,
+        id,
+        .Discard,
+        arbo.server.reports.postmortem.Text.empty(),
+        user.email,
+        now,
+        off,
+    )? {
+        .Ok(_) => http.Response.no_content(),
+        .Err(err) => pm_error_response(err),
+    }
+}
+
+priv fn handle_pm_recip_get(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let list = arbo.server.reports.postmortem.recipients(p.id)?
+    arbo.server.ui.data_json(200, std.json.encode(list))
+}
+
+priv fn handle_pm_recip_put(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let enabled = match arbo.server.ui.json_bool_or(c, "enabled", false) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let emails = match arbo.server.ui.json_str_or(c, "emails", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    match arbo.server.reports.postmortem.save_recipients(p.id, enabled, emails)? {
+        .Ok(()) => http.Response.no_content(),
+        .Err(err) => pm_error_response(err),
+    }
+}
+
+/// Registers summary PDF, incident PDF, report schedule, and post-mortem routes (route IDs 810..819).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects/{slug}/report", R_SUMMARY_PDF)?
+    b.add(.Get, "/api/ui/projects/{slug}/incidents/{id}/report", R_INCIDENT_PDF)?
+    b.add(.Get, "/api/ui/projects/{slug}/report-schedules", R_SCHED_LIST)?
+    b.add(.Put, "/api/ui/projects/{slug}/report-schedules/{cadence}", R_SCHED_SAVE)?
+    b.add(.Get, "/api/ui/projects/{slug}/incidents/{id}/postmortem", R_PM_READ)?
+    b.add(.Put, "/api/ui/projects/{slug}/incidents/{id}/postmortem", R_PM_WRITE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/incidents/{id}/postmortem", R_PM_DISCARD)?
+    b.add(.Post, "/api/ui/projects/{slug}/incidents/{id}/postmortem/edit", R_PM_EDIT)?
+    b.add(.Get, "/api/ui/projects/{slug}/postmortem-recipients", R_PM_RECIP_GET)?
+    b.add(.Put, "/api/ui/projects/{slug}/postmortem-recipients", R_PM_RECIP_PUT)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_SUMMARY_PDF {
+        .Some(handle_summary_pdf(req, path, state, now)?)
+    } else if rid == R_INCIDENT_PDF {
+        .Some(handle_incident_pdf(req, path, state, now)?)
+    } else if rid == R_SCHED_LIST {
+        .Some(handle_sched_list(req, path, state, now)?)
+    } else if rid == R_SCHED_SAVE {
+        .Some(handle_sched_save(req, path, state, now)?)
+    } else if rid == R_PM_READ {
+        .Some(handle_pm_read(req, path, state, now)?)
+    } else if rid == R_PM_WRITE {
+        .Some(handle_pm_write(req, path, state, now)?)
+    } else if rid == R_PM_DISCARD {
+        .Some(handle_pm_discard(req, path, state, now)?)
+    } else if rid == R_PM_EDIT {
+        .Some(handle_pm_edit(req, path, state, now)?)
+    } else if rid == R_PM_RECIP_GET {
+        .Some(handle_pm_recip_get(req, path, state, now)?)
+    } else if rid == R_PM_RECIP_PUT {
+        .Some(handle_pm_recip_put(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched report, schedule, and post-mortem routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

@@ -1,0 +1,401 @@
+namespace arbo.server.app
+
+priv const BASE: str = "http://localhost:7466"
+priv const PNG_1X1_DATA_URL: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+priv fn next_rand_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(900)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(next_rand_seed(state), n)
+    }
+}
+
+priv fn rbac_config(trust_proxy: bool) -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7466,
+        base_url: BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@localhost>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn rbac_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 10, 11, 12, 13, 14, 15, 16]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn cookie_pair(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn body_text(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn ui_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn login_cookie(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let body = "{\"email\":\"$email\",\"password\":\"$password\"}"
+    let res = http.Call.execute(ui_req(.Post, "/api/ui/login", "", body)?)?
+    assert res.status == 204
+    let pair = cookie_pair(res)
+    assert pair.starts_with("arbo_session=")
+    pair
+}
+
+priv fn data_str_field(json: str, field: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_str()?
+}
+
+priv fn data_i64_field(json: str, field: str) -> i64 fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_i64()?
+}
+
+priv fn data_recovery_code(json: str, idx: u64) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field("recovery_codes")?.index(idx)?.as_str()?
+}
+
+priv fn extract_invite_token(link: str) -> str {
+    let pair = std.text.split_once(link, "/invite/") catch {
+        NotFound { .. } => return ""
+    }
+    pair.after
+}
+
+test "RBAC matrix covers auth, invites, 2FA, supervisor, TL isolation, and secrets" {
+    provide { std.sys.Clock.Test, SeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let sup_link = arbo.server.accounts.invite(BASE, "sup@example.com", .Supervisor, t0)?
+        let tl1_link = arbo.server.accounts.invite(BASE, "tl1@example.com", .Tl, t0)?
+        let tl2_link = arbo.server.accounts.invite(BASE, "tl2@example.com", .Tl, t0)?
+        let _ = arbo.server.accounts.accept_invite(extract_invite_token(sup_link), "sup-pass-123", t0)?
+        let _ = arbo.server.accounts.accept_invite(extract_invite_token(tl1_link), "tl1-pass-123", t0)?
+        let _ = arbo.server.accounts.accept_invite(extract_invite_token(tl2_link), "tl2-pass-123", t0)?
+
+        let state = arbo.server.state.AppState.new(rbac_config(false), rbac_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            // Unauthenticated callers: 401 on API, 303 redirect on browser asset routes.
+            assert http.Call.execute(ui_req(.Get, "/api/ui/me", "", "")?)?.status == 401
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects", "", "")?)?.status == 401
+            assert http.Call.execute(ui_req(.Get, "/api/ui/admin/users", "", "")?)?.status == 401
+            let av_unauth = http.Call.execute(ui_req(.Get, "/users/1/avatar", "", "")?)?
+            assert av_unauth.status == 303
+            assert av_unauth.header("location") == .Some("/login")
+            let icon_unauth = http.Call.execute(ui_req(.Get, "/projects/missing/icon", "", "")?)?
+            assert icon_unauth.status == 303
+            assert icon_unauth.header("location") == .Some("/login")
+
+            // Cross-origin CSRF blocked on login.
+            let csrf = http.Call.execute(
+                http.ClientRequest.post("$BASE/api/ui/login")
+                    .with_header("Origin", "http://evil.example")?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"email\":\"admin@example.com\",\"password\":\"admin-pass-123\"}")
+            )?
+            assert csrf.status == 403
+
+            // Login, /me, logout.
+            let bad_login = http.Call.execute(ui_req(.Post, "/api/ui/login", "", "{\"email\":\"admin@example.com\",\"password\":\"wrong\"}")?)?
+            assert bad_login.status == 422
+            let admin_cookie = login_cookie("admin@example.com", "admin-pass-123")?
+            let me_res = http.Call.execute(ui_req(.Get, "/api/ui/me", admin_cookie, "")?)?
+            assert me_res.status == 200
+            let me_text = body_text(me_res)?
+            assert me_text.contains("\"role\":\"super_admin\"")
+            assert me_text.contains("\"is_admin\":true")
+
+            // Invite lifecycle through HTTP.
+            assert http.Call.execute(ui_req(.Get, "/api/ui/invites/not-real", "", "")?)?.status == 410
+            let inv_res = http.Call.execute(ui_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"new@example.com\",\"role\":\"tl\"}")?)?
+            assert inv_res.status == 201
+            let inv_tok = extract_invite_token(data_str_field(body_text(inv_res)?, "link")?)
+            assert http.Call.execute(ui_req(.Get, "/api/ui/invites/$inv_tok", "", "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Post, "/api/ui/invites/$inv_tok", "", "{\"password\":\"pass-1234\",\"password_confirm\":\"other\"}")?)?.status == 422
+            let acc_res = http.Call.execute(ui_req(.Post, "/api/ui/invites/$inv_tok", "", "{\"password\":\"pass-1234\",\"password_confirm\":\"pass-1234\"}")?)?
+            assert acc_res.status == 204
+            let new_cookie = cookie_pair(acc_res)
+            assert http.Call.execute(ui_req(.Get, "/api/ui/invites/$inv_tok", "", "")?)?.status == 410
+            assert http.Call.execute(ui_req(.Post, "/api/ui/invites/$inv_tok", "", "{\"password\":\"pass-1234\",\"password_confirm\":\"pass-1234\"}")?)?.status == 410
+            assert http.Call.execute(ui_req(.Post, "/api/ui/logout", new_cookie, "")?)?.status == 204
+            assert http.Call.execute(ui_req(.Get, "/api/ui/me", new_cookie, "")?)?.status == 401
+
+            // Super admin creates a project with PNG icon and checks public vs private icon caching.
+            let p_res = http.Call.execute(ui_req(.Post, "/api/ui/projects", admin_cookie, "{\"name\":\"Core API\",\"homepage_url\":\"https://core.example\",\"description\":\"Main API\",\"icon\":\"$PNG_1X1_DATA_URL\"}")?)?
+            assert p_res.status == 201
+            let admin_slug = data_str_field(body_text(p_res)?, "slug")?
+            let priv_icon = http.Call.execute(ui_req(.Get, "/projects/$admin_slug/icon", admin_cookie, "")?)?
+            assert priv_icon.status == 200
+            assert priv_icon.header("content-type") == .Some("image/png")
+            assert priv_icon.header("cache-control") == .Some("private, max-age=31536000, immutable")
+            let pub_icon = http.Call.execute(ui_req(.Get, "/api/ui/public/$admin_slug/icon", "", "")?)?
+            assert pub_icon.status == 200
+            assert pub_icon.header("content-type") == .Some("image/png")
+            assert pub_icon.header("cache-control") == .Some("public, max-age=31536000, immutable")
+
+            // Self-lockout refusals for super_admin.
+            assert http.Call.execute(ui_req(.Put, "/api/ui/admin/users/${admin.id}/role", admin_cookie, "{\"role\":\"supervisor\"}")?)?.status == 422
+            assert http.Call.execute(ui_req(.Post, "/api/ui/admin/users/${admin.id}/disable", admin_cookie, "")?)?.status == 422
+            assert http.Call.execute(ui_req(.Post, "/api/ui/admin/users/${admin.id}/two-factor/off", admin_cookie, "")?)?.status == 422
+
+            // Owner cannot become supervisor (and self-role already rejected).
+            assert http.Call.execute(ui_req(.Put, "/api/ui/admin/users/${admin.id}/role", admin_cookie, "{\"role\":\"tl\"}")?)?.status == 422
+
+            let tl1_cookie = login_cookie("tl1@example.com", "tl1-pass-123")?
+            let tl2_cookie = login_cookie("tl2@example.com", "tl2-pass-123")?
+            let sup_cookie = login_cookie("sup@example.com", "sup-pass-123")?
+
+            // TL1 creates and manages own project; TL2 gets 404; both get 403 on admin routes.
+            let tl1_proj = http.Call.execute(ui_req(.Post, "/api/ui/projects", tl1_cookie, "{\"name\":\"TL One\",\"homepage_url\":\"https://tl1.example\"}")?)?
+            assert tl1_proj.status == 201
+            let tl1_slug = data_str_field(body_text(tl1_proj)?, "slug")?
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug", tl1_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Put, "/api/ui/projects/$tl1_slug/profile", tl1_cookie, "{\"homepage_url\":\"https://tl1.example\",\"description\":\"Updated\"}")?)?.status == 204
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug", tl2_cookie, "")?)?.status == 404
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/overview", tl2_cookie, "")?)?.status == 404
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/keys", tl2_cookie, "")?)?.status == 404
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/secrets", tl2_cookie, "")?)?.status == 404
+            assert http.Call.execute(ui_req(.Get, "/api/ui/admin/users", tl1_cookie, "")?)?.status == 403
+            assert http.Call.execute(ui_req(.Post, "/api/ui/admin/users", tl1_cookie, "{\"email\":\"x@example.com\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Get, "/api/ui/admin/users", tl2_cookie, "")?)?.status == 403
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/owners", tl1_cookie, "")?)?.status == 403
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$tl1_slug", tl1_cookie, "{\"confirm\":\"TL One\"}")?)?.status == 403
+
+            // Admin cannot demote TL1 while TL1 owns a project.
+            let tl1_id = sql"SELECT id FROM users WHERE email = ${"tl1@example.com"}".scalar<i64>()?
+            let demote_owner = http.Call.execute(ui_req(.Put, "/api/ui/admin/users/$tl1_id/role", admin_cookie, "{\"role\":\"supervisor\"}")?)?
+            assert demote_owner.status == 422
+            assert body_text(demote_owner)?.contains("\"role\"")
+
+            // Supervisor reads admin/project/key/secret endpoints, gets 403 on mutations, writes AccountUser self settings.
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects-chart", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects-grid", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Get, "/api/ui/admin/users", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/keys", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/secrets", sup_cookie, "")?)?.status == 200
+            assert http.Call.execute(ui_req(.Post, "/api/ui/projects", sup_cookie, "{\"name\":\"Nope\",\"homepage_url\":\"https://n.example\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Put, "/api/ui/projects/$tl1_slug/profile", sup_cookie, "{\"homepage_url\":\"https://n.example\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Post, "/api/ui/projects/$tl1_slug/keys", sup_cookie, "{\"name\":\"k\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Post, "/api/ui/projects/$tl1_slug/secrets", sup_cookie, "{\"name\":\"S\",\"value\":\"v\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$tl1_slug", sup_cookie, "{\"confirm\":\"TL One\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Post, "/api/ui/admin/users", sup_cookie, "{\"email\":\"z@example.com\"}")?)?.status == 403
+            assert http.Call.execute(ui_req(.Put, "/api/ui/projects/$tl1_slug/pin", sup_cookie, "")?)?.status == 204
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$tl1_slug/pin", sup_cookie, "")?)?.status == 204
+            assert http.Call.execute(ui_req(.Put, "/api/ui/me/avatar", sup_cookie, "{\"avatar\":\"$PNG_1X1_DATA_URL\"}")?)?.status == 204
+            assert http.Call.execute(ui_req(.Post, "/api/ui/me/password", sup_cookie, "{\"current\":\"sup-pass-123\",\"new\":\"sup-pass-456\"}")?)?.status == 204
+
+            // Two-factor enroll -> confirm -> login with TOTP -> login with recovery code -> turn off.
+            assert http.Call.execute(ui_req(.Get, "/api/ui/me/two-factor", sup_cookie, "")?)?.status == 200
+            let tf_start_res = http.Call.execute(ui_req(.Post, "/api/ui/me/two-factor", sup_cookie, "{\"current\":\"sup-pass-456\"}")?)?
+            assert tf_start_res.status == 200
+            let tf_start_body = body_text(tf_start_res)?
+            let tf_secret = data_str_field(tf_start_body, "secret")?
+            assert data_str_field(tf_start_body, "link")?.contains("issuer=ARBO")
+            let c0 = arbo.core.totp.code_at(tf_secret, std.sys.Clock.wall().ns / 1_000_000_000) ?? ""
+            let tf_conf_res = http.Call.execute(ui_req(.Post, "/api/ui/me/two-factor/confirm", sup_cookie, "{\"code\":\"$c0\"}")?)?
+            assert tf_conf_res.status == 200
+            let rec_code = data_recovery_code(body_text(tf_conf_res)?, 0)?
+            assert !rec_code.is_empty()
+
+            // Advance 30s so a fresh TOTP step succeeds on login.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 30_000_000_000 })
+            let ch1_res = http.Call.execute(ui_req(.Post, "/api/ui/login", "", "{\"email\":\"sup@example.com\",\"password\":\"sup-pass-456\"}")?)?
+            assert ch1_res.status == 200
+            let ch1 = data_str_field(body_text(ch1_res)?, "challenge")?
+            let c1 = arbo.core.totp.code_at(tf_secret, std.sys.Clock.wall().ns / 1_000_000_000) ?? ""
+            let lc1 = http.Call.execute(ui_req(.Post, "/api/ui/login/code", "", "{\"challenge\":\"$ch1\",\"code\":\"$c1\"}")?)?
+            assert lc1.status == 204
+            let sup_totp_cookie = cookie_pair(lc1)
+
+            // Recovery code works on the next challenge and disables 2FA.
+            let ch2_res = http.Call.execute(ui_req(.Post, "/api/ui/login", "", "{\"email\":\"sup@example.com\",\"password\":\"sup-pass-456\"}")?)?
+            assert ch2_res.status == 200
+            let ch2 = data_str_field(body_text(ch2_res)?, "challenge")?
+            let lc2 = http.Call.execute(ui_req(.Post, "/api/ui/login/code", "", "{\"challenge\":\"$ch2\",\"code\":\"$rec_code\"}")?)?
+            assert lc2.status == 204
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 30_000_000_000 })
+            let c2 = arbo.core.totp.code_at(tf_secret, std.sys.Clock.wall().ns / 1_000_000_000) ?? ""
+            assert http.Call.execute(ui_req(.Post, "/api/ui/me/two-factor/off", sup_totp_cookie, "{\"code\":\"$c2\"}")?)?.status == 204
+
+            // Secrets never echo plaintext values in create/list/replace; cross-project delete is 404.
+            let secret_val = "s3cr3t-never-echo-987654"
+            let s_create = http.Call.execute(ui_req(.Post, "/api/ui/projects/$tl1_slug/secrets", tl1_cookie, "{\"name\":\"UPSTREAM_TOKEN\",\"value\":\"$secret_val\"}")?)?
+            assert s_create.status == 201
+            let s_create_text = body_text(s_create)?
+            assert !s_create_text.contains(secret_val)
+            let sid = data_i64_field(s_create_text, "id")?
+            let s_list = http.Call.execute(ui_req(.Get, "/api/ui/projects/$tl1_slug/secrets", tl1_cookie, "")?)?
+            assert s_list.status == 200
+            assert !body_text(s_list)?.contains(secret_val)
+            let s_rep = http.Call.execute(ui_req(.Put, "/api/ui/projects/$tl1_slug/secrets/$sid", tl1_cookie, "{\"value\":\"new-secret-value-555\"}")?)?
+            assert s_rep.status == 204
+            assert !body_text(s_rep)?.contains("new-secret-value-555")
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$admin_slug/secrets/$sid", admin_cookie, "")?)?.status == 404
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$tl1_slug/secrets/$sid", tl1_cookie, "")?)?.status == 204
+
+            // Delete project requires exact name match.
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$admin_slug", admin_cookie, "{\"confirm\":\"core api\"}")?)?.status == 422
+            assert http.Call.execute(ui_req(.Delete, "/api/ui/projects/$admin_slug", admin_cookie, "{\"confirm\":\"Core API\"}")?)?.status == 204
+        }
+    }
+}
+
+test "API keys enforce scope, slug isolation, revocation, cookie ignoring, and IP allowlist" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", 0)?
+        let state = arbo.server.state.AppState.new(rbac_config(true), rbac_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let admin_cookie = login_cookie("admin@example.com", "admin-pass-123")?
+            let p1_res = http.Call.execute(ui_req(.Post, "/api/ui/projects", admin_cookie, "{\"name\":\"One\",\"homepage_url\":\"https://one.example\"}")?)?
+            let p2_res = http.Call.execute(ui_req(.Post, "/api/ui/projects", admin_cookie, "{\"name\":\"Two\",\"homepage_url\":\"https://two.example\"}")?)?
+            let slug1 = data_str_field(body_text(p1_res)?, "slug")?
+            let slug2 = data_str_field(body_text(p2_res)?, "slug")?
+
+            let k_ref = data_str_field(body_text(http.Call.execute(ui_req(.Post, "/api/ui/projects/$slug1/keys", admin_cookie, "{\"name\":\"ref\",\"scope\":\"ref_ids\"}")?)?)?, "key")?
+            let k_read = data_str_field(body_text(http.Call.execute(ui_req(.Post, "/api/ui/projects/$slug1/keys", admin_cookie, "{\"name\":\"rd\",\"scope\":\"read\"}")?)?)?, "key")?
+            let k_write = data_str_field(body_text(http.Call.execute(ui_req(.Post, "/api/ui/projects/$slug1/keys", admin_cookie, "{\"name\":\"wr\",\"scope\":\"write\"}")?)?)?, "key")?
+            assert k_ref.starts_with("ak_")
+            assert k_read.starts_with("ak_")
+            assert k_write.starts_with("ak_")
+
+            // ref_ids key refused 403 on /api/v1/projects/{slug}.
+            let ref_res = http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_ref")?
+            )?
+            assert ref_res.status == 403
+
+            // read key reaches own slug (case-insensitive scheme), 404 on other slug, ignores admin session cookie.
+            let ok_read = http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "bEaReR $k_read")?
+            )?
+            assert ok_read.status == 200
+            let ok_ov = http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1/overview")
+                    .with_header("Authorization", "Bearer $k_read")?
+            )?
+            assert ok_ov.status == 200
+            assert body_text(ok_ov)?.contains("\"active_keys\":3")
+
+            let other_slug = http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug2")
+                    .with_header("Authorization", "Bearer $k_read")?
+                    .with_header("Cookie", admin_cookie)?
+            )?
+            assert other_slug.status == 404
+
+            // Session cookie alone counts for nothing under /api/v1/projects/.
+            let cookie_only = http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Cookie", admin_cookie)?
+            )?
+            assert cookie_only.status == 401
+
+            // write key reaches own slug.
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_write")?
+            )?.status == 200
+
+            // IP allowlist with trust_proxy=true checks right-most X-Forwarded-For entry.
+            assert http.Call.execute(ui_req(.Put, "/api/ui/projects/$slug1/allowlist", admin_cookie, "{\"cidrs\":\"10.10.0.0/16\"}")?)?.status == 204
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_read")?
+                    .with_header("X-Forwarded-For", "198.51.100.1, 10.10.5.4")?
+            )?.status == 200
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_read")?
+                    .with_header("X-Forwarded-For", "10.10.5.4, 203.0.113.9")?
+            )?.status == 403
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_read")?
+            )?.status == 403
+
+            // Revoked key returns 401.
+            let write_id = sql"SELECT id FROM api_keys WHERE name = ${"wr"}".scalar<i64>()?
+            assert http.Call.execute(ui_req(.Post, "/api/ui/projects/$slug1/keys/$write_id/revoke", admin_cookie, "")?)?.status == 204
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug1")
+                    .with_header("Authorization", "Bearer $k_write")?
+                    .with_header("X-Forwarded-For", "10.10.5.4")?
+            )?.status == 401
+        }
+
+        // trust_proxy=false must ignore spoofed X-Forwarded-For headers.
+        let untrusted_state = arbo.server.state.AppState.new(rbac_config(false), rbac_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move untrusted_state), http.Call.Loopback } {
+            let admin_cookie = login_cookie("admin@example.com", "admin-pass-123")?
+            let p_res = http.Call.execute(ui_req(.Post, "/api/ui/projects", admin_cookie, "{\"name\":\"Untrusted\",\"homepage_url\":\"https://u.example\"}")?)?
+            let slug = data_str_field(body_text(p_res)?, "slug")?
+            let k_read = data_str_field(body_text(http.Call.execute(ui_req(.Post, "/api/ui/projects/$slug/keys", admin_cookie, "{\"name\":\"rd\",\"scope\":\"read\"}")?)?)?, "key")?
+            assert http.Call.execute(ui_req(.Put, "/api/ui/projects/$slug/allowlist", admin_cookie, "{\"cidrs\":\"10.10.0.0/16\"}")?)?.status == 204
+            assert http.Call.execute(
+                http.ClientRequest.get("$BASE/api/v1/projects/$slug")
+                    .with_header("Authorization", "Bearer $k_read")?
+                    .with_header("X-Forwarded-For", "10.10.5.4")?
+            )?.status == 403
+        }
+    }
+}

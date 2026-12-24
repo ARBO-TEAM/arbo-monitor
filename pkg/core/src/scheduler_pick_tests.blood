@@ -1,0 +1,100 @@
+namespace arbo.core.scheduler_pick
+
+priv fn item(id: i64, project_id: i64) -> DueItem {
+    DueItem { id, project_id }
+}
+
+priv fn ids_of(found: [DueItem], indices: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for idx in indices {
+        out.push(found[idx].id)
+    }
+    out
+}
+
+test "a shrink while slots are held finishes once they are free" {
+    assert reshape_cap(5, 1, 2) == (4, 0, 1)
+    assert reshape_cap(4, 4, 2) == (2, 0, 2)
+    assert reshape_cap(2, 2, 3) == (3, 1, 0)
+    assert reshape_cap(3, 1, 3) == (3, 0, 0)
+}
+
+test "a project holds at most half the slots while another waits" {
+    let none: std.Map<i64, u64> = std.Map.new()
+    let a_holds_one: std.Map<i64, u64> = std.Map.new()
+    a_holds_one.insert(1, 1)
+
+    let f1 = [item(10, 1), item(20, 2)]
+    assert ids_of(f1, pick(f1, a_holds_one, 2, 1)) == [20]
+
+    let f2 = [item(10, 1), item(11, 1), item(20, 2)]
+    assert ids_of(f2, pick(f2, none, 2, 2)) == [10, 20]
+
+    let f3 = [item(10, 1), item(11, 1)]
+    assert ids_of(f3, pick(f3, none, 2, 2)) == [10, 11]
+
+    let f4 = [item(10, 1)]
+    assert ids_of(f4, pick(f4, a_holds_one, 1, 1)) == [10]
+
+    let a_holds_25: std.Map<i64, u64> = std.Map.new()
+    a_holds_25.insert(1, 25)
+    let f5 = [item(19, 1), item(20, 2)]
+    assert ids_of(f5, pick(f5, a_holds_25, 50, 3)) == [20, 19]
+}
+
+test "zero free slots or empty queue picks nothing" {
+    let empty: [DueItem] = []
+    let none: std.Map<i64, u64> = std.Map.new()
+    assert pick(empty, none, 10, 5) == []
+    let f = [item(1, 1)]
+    assert pick(f, none, 10, 0) == []
+}
+
+test "no project exceeds share while another waiting project still has a due item" {
+    let held: std.Map<i64, u64> = std.Map.new()
+    held.insert(1, 2)
+    let found = [
+        item(1, 1),
+        item(2, 1),
+        item(3, 1),
+        item(4, 2),
+        item(5, 2),
+        item(6, 3),
+        item(7, 3),
+        item(8, 1),
+    ]
+    let cap: u64 = 6
+    let share: u64 = 3
+    let free: u64 = 4
+    let picked = pick(found, held, cap, free)
+    assert picked.len() == free
+
+    let counts: std.Map<i64, u64> = std.Map.new()
+    counts.insert(1, 2)
+    let chosen: std.Map<u64, bool> = std.Map.new()
+    for idx in picked {
+        chosen.insert(idx, true)
+        let p = found[idx].project_id
+        let next = (counts.get_cloned(p) ?? 0) + 1
+        counts.insert(p, next)
+    }
+
+    let unpicked_under_share = false
+    for i in 0..found.len() {
+        if !(chosen.contains(i)) {
+            let p = found[i].project_id
+            if (counts.get_cloned(p) ?? 0) < share {
+                unpicked_under_share = true
+            }
+        }
+    }
+    if unpicked_under_share {
+        for idx in picked {
+            let p = found[idx].project_id
+            assert (counts.get_cloned(p) ?? 0) <= share
+        }
+    }
+    assert (counts.get_cloned(1) ?? 0) == 3
+    assert (counts.get_cloned(2) ?? 0) == 2
+    assert (counts.get_cloned(3) ?? 0) == 1
+}

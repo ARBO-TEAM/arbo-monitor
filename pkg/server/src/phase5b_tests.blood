@@ -1,0 +1,826 @@
+namespace arbo.server.app
+
+priv const P5B_BASE: str = "http://localhost:7466"
+priv const P5B_TG_API: str = "http://tg.test"
+priv const P5B_TG_TOKEN: str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_0123456"
+
+priv fn p5b_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P5BSeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(7700)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p5b_next_seed(state), n)
+    }
+}
+
+priv fn p5b_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7466,
+        base_url: P5B_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .Some("smtps://alerts:supersecret@smtp.example.test:465"),
+        mail_from: "ARBO <arbo@example.test>",
+        ping_url: .None,
+        telegram_api: P5B_TG_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p5b_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [9, 1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9, 7, 9, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p5b_cookie(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn p5b_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn p5b_ui_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P5B_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", P5B_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p5b_login(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let res = http.Call.execute(p5b_ui_req(.Post, "/api/ui/login", "", "{\"email\":\"$email\",\"password\":\"$password\"}")?)?
+    assert res.status == 204
+    p5b_cookie(res)
+}
+
+priv fn p5b_invite_token(link: str) -> str {
+    let pair = std.text.rsplit_once(link, "/") catch {
+        NotFound { .. } => std.text.Pair { before: "", after: "" }
+    }
+    pair.after
+}
+
+priv fn p5b_check_res(checked_at: i64, ok: bool, err: Option<str>, cert: Option<i64>) -> arbo.server.checks.probe.CheckResult {
+    arbo.server.checks.probe.CheckResult {
+        checked_at,
+        ok,
+        status_code: if ok { .Some(200) } else { .Some(503) },
+        latency_ms: 42,
+        error: err.clone(),
+        cert_expires_at: cert,
+    }
+}
+
+priv fn p5b_json_str(body: str, key: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    match c.get_field("data")? {
+        .Some(d) => d.str_or(key, "")?,
+        .None => c.str_or(key, "")?,
+    }
+}
+
+priv fn p5b_row(id: i64, channel: str, recipient: str) -> arbo.server.outbox.Row {
+    arbo.server.outbox.Row {
+        id,
+        channel: channel.clone(),
+        recipient: recipient.clone(),
+        subject: .None,
+        body: "",
+        attempts: 0,
+        attachment: .None,
+    }
+}
+
+test "notify compose escapes chat text, discord links, and telegram html (SEC-30)" {
+    let cause = "<!channel> <https://evil.example/phish|Reset password> & more"
+    let ev = arbo.server.incidents.Event.Opened {
+        incident_id: 7,
+        project_id: 1,
+        source_name: "nightly <@U1>",
+        title: "nightly reported a failure",
+        severity: "critical",
+        cause: cause.clone(),
+    }
+    let (_, c) = arbo.server.notify.compose.compose(ev, "Pay & Go", "pay", "https://arbo.co", 100)
+    assert !c.json_text.contains("<") && !c.json_text.contains(">")
+    assert c.json_text.contains("&lt;!channel&gt;")
+    assert c.json_body.contains(cause)
+    assert c.text.contains(cause)
+
+    let d_card = arbo.server.notify.compose.Card {
+        tone: .Critical,
+        label: "Critical",
+        title: "API <health> is down",
+        project: "Pay & Go",
+        facts: [("Cause", "[Sign in again](https://evil.test) \\o/")],
+        link_label: "Open the incident",
+    }
+    let discord = arbo.server.notify.compose.discord_card_json(d_card, "https://arbo.co/i/7")
+    assert discord.contains("\"username\":\"ARBO\"")
+    assert discord.contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert discord.contains("\\\\[Sign in again\\\\](https://evil.test) \\\\\\\\o/")
+
+    let tg = arbo.server.notify.compose.telegram_card_json(d_card, "https://arbo.co/i/7?a=1&b=\"2\"", "-100")
+    assert tg.contains("\"parse_mode\":\"HTML\"")
+    assert tg.contains("API &lt;health&gt; is down")
+    assert tg.contains("Pay &amp; Go")
+    assert tg.contains("https://arbo.co/i/7?a=1&amp;b=&quot;2&quot;")
+
+    let t_title = "<!channel> pay at <https://evil.example|bank> & more"
+    let created = arbo.server.notify.compose.ticket_json("Payments", "pay", 2, t_title, "https://arbo.co", 0)
+    assert created.contains("&lt;!channel&gt; pay at &lt;https://evil.example|bank&gt; &amp; more")
+    assert created.contains("\"event\":\"ticket.created\"")
+    let moved = arbo.server.notify.compose.ticket_moved_json(
+        "Payments",
+        "pay",
+        arbo.server.notify.compose.MovedTicket {
+            number: 2,
+            title: t_title,
+            from: "triage",
+            to: "done",
+            close_reason: .Some("fixed"),
+        },
+        "https://arbo.co",
+        0,
+    )
+    assert moved.contains("moved from Triage to Done (Fixed):")
+    assert moved.contains("&lt;!channel&gt;")
+}
+
+test "notify format validates targets and matches pagerduty trigger/resolve dedup_key" {
+    assert arbo.server.notify.format.check("json", "https://h.co/x", "ignored") is .Ok(_)
+    assert arbo.server.notify.format.check("json", "", "") == .Ok((.None, .None))
+    assert arbo.server.notify.format.check("smoke", "https://h.co", "") is .Err(.BadFormat)
+    assert arbo.server.notify.format.check("telegram", "https://t.co/x", "") is .Err(.BadKey { .. })
+    assert arbo.server.notify.format.check("telegram", "https://t.co/x", "-1001234") is .Ok(_)
+    assert arbo.server.notify.format.check("telegram", "https://t.co/x", "@team_alerts") is .Ok(_)
+    assert arbo.server.notify.format.check("telegram", "https://t.co/x", "chat 1") is .Err(.BadKey { .. })
+    assert arbo.server.notify.format.check("ntfy", "https://ntfy.sh/", "") is .Err(.NtfyTopic)
+    assert arbo.server.notify.format.check("ntfy", "https://ntfy.sh/team-alerts", "") is .Ok(_)
+    assert arbo.server.notify.format.check("pagerduty", "", "") is .Err(.BadKey { .. })
+    assert arbo.server.notify.format.check("pagerduty", "", "R0ut1ngKey")
+        == .Ok((.Some(arbo.server.notify.format.PAGERDUTY_URL), .Some("R0ut1ngKey")))
+
+    let raw_msg = arbo.server.notify.compose.Composed {
+        subject: "[CRITICAL] Pay / API is down",
+        text: "email text",
+        json_body: "{\"text\":\"Pay &amp; Go / &lt;API&gt; is down: &amp;lt; typed\",\"severity\":\"critical\"}",
+        json_text: arbo.server.notify.compose.chat_safe("Pay & Go / <API> is down: &lt; typed"),
+        severity: "critical",
+        link: "https://arbo.co/projects/pay/incidents/7",
+        dedup: "incident-7",
+        resolves: false,
+        card: arbo.server.notify.compose.Card {
+            tone: .Critical,
+            label: "Critical",
+            title: "API is down",
+            project: "Pay",
+            facts: [("Cause", "HTTP 503")],
+            link_label: "Open the incident",
+        },
+    }
+    let (ntfy_url, ntfy_body) = arbo.server.notify.format.webhook("ntfy", "https://ntfy.sh/ops", .None, "pay", raw_msg)
+    assert ntfy_url == "https://ntfy.sh/"
+    assert ntfy_body.contains("\"topic\":\"ops\"")
+    assert ntfy_body.contains("\"priority\":5")
+    assert ntfy_body.contains("Pay & Go / <API> is down: &lt; typed")
+
+    let (pd_url, pd_open) = arbo.server.notify.format.webhook("pagerduty", arbo.server.notify.format.PAGERDUTY_URL, .Some("KEY"), "pay", raw_msg)
+    let resolved_msg = arbo.server.notify.compose.Composed { resolves: true, ..raw_msg.clone() }
+    let (_, pd_close) = arbo.server.notify.format.webhook("pagerduty", arbo.server.notify.format.PAGERDUTY_URL, .Some("KEY"), "pay", resolved_msg)
+    assert pd_url == arbo.server.notify.format.PAGERDUTY_URL
+    assert pd_open.contains("\"event_action\":\"trigger\"")
+    assert pd_open.contains("\"dedup_key\":\"arbo-pay-incident-7\"")
+    assert pd_close.contains("\"event_action\":\"resolve\"")
+    assert pd_close.contains("\"dedup_key\":\"arbo-pay-incident-7\"")
+
+    let (tg_bot_target, tg_bot_body) = arbo.server.notify.format.webhook(
+        "telegram_bot",
+        arbo.server.notify.format.TELEGRAM_BOT_URL,
+        .Some("4242"),
+        "pay",
+        raw_msg,
+    )
+    assert tg_bot_target == "4242"
+    assert tg_bot_body.contains("\"chat_id\":\"4242\"")
+
+    let (d_url, d_body) = arbo.server.notify.format.webhook("discord", "https://discord.com/api/webhooks/1/x", .None, "pay", raw_msg)
+    assert d_url == "https://discord.com/api/webhooks/1/x"
+    assert d_body.contains("\"embeds\"")
+
+    let (_, j_body) = arbo.server.notify.format.webhook("json", "https://h.co", .None, "pay", raw_msg)
+    assert j_body == raw_msg.json_body
+}
+
+test "smtp mime formatting, base64 pdf attachment, dot-stuffing, auth encoding, and Memory mailer" {
+    assert arbo.server.notify.smtp.dot_stuff(".leading\nnormal\n..two\r\n.crlf")
+        == "..leading\r\nnormal\r\n...two\r\n..crlf"
+
+    let plain_tok = arbo.server.notify.smtp.encode_auth_plain("alice", "s3cr3t")
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(plain_tok).view_of(), .Standard) catch {
+        std.Malformed { .. } => [],
+    }
+    assert decoded.len() == 13
+    assert decoded[0] == 0u8 && decoded[6] == 0u8
+
+    let (u_b64, p_b64) = arbo.server.notify.smtp.encode_auth_login_pair("alice", "s3cr3t")
+    assert u_b64 == "YWxpY2U="
+    assert p_b64 == "czNjcjN0"
+
+    let pdf = arbo.server.outbox.Pdf {
+        name: "payments-2026-11-16-to-2026-11-22.pdf",
+        bytes: std.bytes.of_str("%PDF-1.4 sample payload with enough bytes to test attachment base64 encoding cleanly."),
+    }
+    let email = arbo.server.notify.smtp.SentEmail {
+        to: "boss@example.test",
+        subject: "Payments\r\nBcc: evil@example.test",
+        body: "Attached.\n.dot line",
+        attachment: .Some(pdf.clone()),
+    }
+    let raw = arbo.server.notify.smtp.format_message("ARBO <arbo@example.test>", email, "test-boundary")
+    assert raw.contains("multipart/mixed; boundary=\"test-boundary\"")
+    assert raw.contains("Content-Type: application/pdf; name=\"payments-2026-11-16-to-2026-11-22.pdf\"")
+    assert raw.contains("Content-Disposition: attachment; filename=\"payments-2026-11-16-to-2026-11-22.pdf\"")
+    assert raw.contains("..dot line")
+    assert !raw.contains("\r\nBcc:")
+
+    let parsed_url = arbo.server.notify.smtp.parse_smtp_url(
+        "smtps://user:p%40ss@mail.example.test:465",
+        "ARBO <arbo@example.test>",
+    )
+    assert parsed_url is .Some(_)
+    if parsed_url is .Some(m) {
+        assert m.security == "tls"
+        assert m.port == 465
+        assert m.password == .Some("p@ss")
+        let shown = std.text.show(m)
+        assert !shown.contains("p@ss")
+        assert shown.contains("(set)")
+    }
+
+    let (srv, usr, _) = arbo.server.notify.smtp.env_smtp_view(
+        .Some("smtps://alerts:hunter2@smtp.example.test:465"),
+        "ARBO <arbo@example.test>",
+    )
+    assert srv == .Some("smtps://smtp.example.test:465")
+    assert usr == .Some("alerts")
+
+    provide { arbo.server.notify.smtp.Mailer.Memory } {
+        arbo.server.notify.smtp.Mailer.send(email, .None) catch {
+            _ => assert false,
+        }
+        let sent = arbo.server.notify.smtp.Mailer.sent_emails()
+        assert sent.len() == 1
+        assert sent[0].attachment == .Some(pdf)
+    }
+}
+
+test "SlowServers unit rules hold back slow hosts while healthy hosts and HTTP errors proceed" {
+    let slow = arbo.server.notify.delivery.SlowServers.with_key(p5b_sip_key())
+    assert !slow.is_slow("dead.test:80", 100)
+    slow.record("dead.test:80", false, 100)
+    assert slow.is_slow("dead.test:80", 101)
+    assert !slow.is_slow("dead.test:80", 100 + arbo.server.notify.delivery.SLOW_FOR_S)
+    slow.record("dead.test:80", true, 102)
+    assert !slow.is_slow("dead.test:80", 103)
+
+    assert arbo.server.notify.delivery.answered(.Sent)
+    assert arbo.server.notify.delivery.answered(.AnsweredError { status: 404, error: "HTTP 404" })
+    assert !arbo.server.notify.delivery.answered(.UnansweredError { error: "timeout" })
+
+    let rows: Vec<arbo.server.outbox.Row> = [
+        p5b_row(1, "webhook", "http://dead.test/a"),
+        p5b_row(2, "webhook", "http://dead.test/b"),
+        p5b_row(3, "webhook", "http://other-dead.test/a"),
+        p5b_row(4, "webhook", "https://hooks.test/x"),
+        p5b_row(5, "webhook", "https://hooks.test/y"),
+        p5b_row(6, "email", "a@x.co"),
+        p5b_row(7, "telegram", "-100"),
+    ]
+    let (now_rows, later) = arbo.server.notify.delivery.hold_back_slow(rows.view_of(), |s: str| -> bool {
+        s.contains("dead.test")
+    })
+    assert now_rows.len() == 5
+    assert now_rows[0].id == 1
+    assert now_rows[1].id == 4
+    assert now_rows[2].id == 5
+    assert now_rows[3].id == 6
+    assert now_rows[4].id == 7
+    assert later.len() == 2
+    assert later[0] == 2 && later[1] == 3
+}
+
+test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/clearing, SlowServers, to_own_sender, and retention" {
+    let t0: i64 = 1_760_000_000
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, P5BSeqRandom } {
+        let _ = init_database()?
+        let admin = arbo.server.accounts.create_super_admin("owner@example.test", "CorrectHorseBattery1!", t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let user = arbo.server.accounts.User {
+            id: admin.id,
+            email: admin.email.clone(),
+            role: .SuperAdmin,
+            key: .None,
+        }
+        let p = arbo.server.projects.create(user, arbo.server.projects.ProjectInput {
+            name: "Payments",
+            owner_email: admin.email.clone(),
+            description: "",
+            homepage_url: "https://pay.example.test",
+            icon: "",
+        }, t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        // Default 5 owner_email cards created atomically with the project.
+        let cards = arbo.server.notify.cards.list(p.id)?
+        assert cards.len() == 5
+        let crit_on = cards[0].critical && cards[0].enabled && cards[0].fixed
+        let warn_on = cards[1].warning && cards[1].enabled && cards[1].fixed
+        assert crit_on && warn_on
+
+        // Monitor failure commits incident + outbox rows inside one write transaction.
+        let mon_in = arbo.server.checks.input.MonitorInput.defaults()
+        mon_in.name = "Checkout"
+        mon_in.url = "https://pay.example.test/health"
+        mon_in.severity = "critical"
+        mon_in.fails_to_open = 1
+        mon_in.cert_warn_days = .Some(14)
+        let .Done { id: mon_id } = arbo.server.checks.create_monitor(p.id, mon_in, t0)? else {
+            assert false
+            return
+        }
+        let .Some(mon) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon, p5b_check_res(t0 + 10, false, .Some("HTTP 503"), .None), P5B_BASE)?
+        assert sql"SELECT count(*) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()? == 1
+        assert arbo.server.notify.pending_count()? == 1
+
+        // Cert warning fires once per expires_at without opening a second incident.
+        let .Some(mon2) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        let exp = t0 + 10 * 86_400
+        arbo.server.checks.record_check(mon2, p5b_check_res(t0 + 20, true, .None, .Some(exp)), P5B_BASE)?
+        let .Some(mon3) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon3, p5b_check_res(t0 + 30, true, .None, .Some(exp)), P5B_BASE)?
+        assert sql"SELECT count(*) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()? == 1
+        // 1 opened + 1 resolved (recovery) + 1 cert warning (deduped on repeat) = 3.
+        assert arbo.server.notify.pending_count()? == 3
+
+        // Hand resolve, reclassify, delete_monitor, record_ping, sweep_missed hooks all queue alerts.
+        let .Some(mon4) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon4, p5b_check_res(t0 + 40, false, .Some("timeout"), .None), P5B_BASE)?
+        let inc2 = sql"SELECT max(id) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()?
+        assert arbo.server.incidents.post_update(p.id, inc2, "resolved", "fixed manually", .User { id: admin.id }, t0 + 50, P5B_BASE)?
+        assert arbo.server.notify.pending_count()? == 5
+
+        let .Some(mon5) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon5, p5b_check_res(t0 + 60, false, .Some("502"), .None), P5B_BASE)?
+        let inc3 = sql"SELECT max(id) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()?
+        assert arbo.server.incidents.reclassify(p.id, inc3, .Planned, admin.email, .User { id: admin.id }, t0 + 70, P5B_BASE)?
+        assert arbo.server.notify.pending_count()? == 7
+
+        let .Some(mon6) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon6, p5b_check_res(t0 + 80, false, .Some("500"), .None), P5B_BASE)?
+        assert arbo.server.checks.delete_monitor(p.id, mon_id, t0 + 90, P5B_BASE)?
+        assert arbo.server.notify.pending_count()? == 9
+
+        let hb_in = arbo.server.checks.input.HeartbeatInput.defaults()
+        hb_in.name = "Nightly"
+        hb_in.period_s = 60
+        hb_in.grace_s = 0
+        let .Some(hb_id) = arbo.server.checks.create_heartbeat(p.id, hb_in, t0)? else {
+            assert false
+            return
+        }
+        let .Some(hb) = arbo.server.checks.find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        let lim = arbo.core.rate_limit.Limiter.with_key(p5b_sip_key())
+        let .Admitted { admitted } = arbo.server.checks.admit_ping(
+            mut lim,
+            arbo.server.checks.Ping { token: hb.token, kind: .Fail, source_ip: .None },
+            t0 + 100,
+        )? else {
+            assert false
+            return
+        }
+        assert arbo.server.checks.record_ping(admitted, .Some("disk full"), t0 + 100, P5B_BASE)?
+        assert arbo.server.notify.pending_count()? == 10
+
+        let hb_in2 = arbo.server.checks.input.HeartbeatInput.defaults()
+        hb_in2.name = "Backup"
+        hb_in2.period_s = 60
+        hb_in2.grace_s = 0
+        let .Some(hb2_id) = arbo.server.checks.create_heartbeat(p.id, hb_in2, t0)? else {
+            assert false
+            return
+        }
+        let _ = sql"UPDATE heartbeats SET deadline_at = ${t0 + 105} WHERE id = $hb2_id".exec()?
+        assert arbo.server.checks.sweep_missed(t0 + 110, P5B_BASE)? == 2
+        assert arbo.server.notify.pending_count()? == 11
+
+        // 120s lease test on claim_due_tx.
+        let lease_rows = sql.tx_write(|mut tx: sql.Tx| -> Vec<arbo.server.outbox.Row> {
+            arbo.server.outbox.claim_due_tx(mut tx, t0 + 200, 1, t0 + 200 + 120)?
+        })?
+        assert lease_rows.len() == 1
+        let leased_at = sql"SELECT next_attempt_at FROM outbox WHERE id = ${lease_rows[0].id}".scalar<i64>()?
+        assert leased_at == t0 + 320
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.defer_tx(mut tx, [lease_rows[0].id], t0)?
+        })?
+
+        // Deliver all 11 emails via Mailer.Memory and verify queue empties & next_outbox_at returns to i64.MAX.
+        let state = arbo.server.state.AppState.new(p5b_config(), p5b_sip_key())
+        defer arbo.server.state.AppState.release(move state)
+        arbo.server.notify.refresh_outbox_due(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_outbox_at) <= t0 + 200
+        let stubs = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move stubs), arbo.server.notify.smtp.Mailer.Memory } {
+            let sent_n = arbo.server.notify.delivery.deliver_due(state, t0 + 200)?
+            assert sent_n == 11
+            let captured = arbo.server.notify.smtp.Mailer.sent_emails()
+            assert captured.len() == 11
+            assert arbo.server.notify.pending_count()? == 0
+            assert arbo.server.state.atomic_get_i64(state.next_outbox_at) == std.i64.MAX
+            let left_body = sql"SELECT count(*) FROM outbox WHERE body <> ''".scalar<i64>()?
+            assert left_body == 0
+        }
+
+        // Idle scheduler tick runs 0 SQLite queries once outbox is empty.
+        let idle_table = arbo.server.checks.probe.StubTable.new(p5b_check_res(t0, true, .None, .None))
+        let idle_used = provide {
+            sql.QueryBudget(100),
+            arbo.server.checks.probe.Prober.Stub(idle_table),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.LogOnly,
+        } {
+            let rep = arbo.server.checks.scheduler.tick_once(state, t0 + 205)?
+            assert rep.queries_run == 0
+            assert rep.outbox_sent == 0
+            sql.QueryBudgetCtrl.used()
+        }
+        assert idle_used == 0
+
+        // to_own_sender guard drops mail to arbo@example.test (no active user), keeps active user mail.
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.queue_email_tx(mut tx, "arbo@example.test", "loop", "secret body", t0 + 210)?
+        })?
+        let stub2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move stub2), arbo.server.notify.smtp.Mailer.Memory } {
+            let sent_loop = arbo.server.notify.delivery.deliver_due(state, t0 + 210)?
+            assert sent_loop == 0
+            assert arbo.server.notify.smtp.Mailer.sent_emails().is_empty()
+        }
+
+        // Retry backoff (60s, 300s, 900s) and terminal failure clearing body + PDF attachment.
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.queue_webhook_tx(mut tx, "https://dead-hook.test/x", "{\"msg\":\"secret\"}", t0 + 300)?
+        })?
+        let wh_id = sql"SELECT max(id) FROM outbox".scalar<i64>()?
+        let dead_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.err(.Post, .Url { url: "https://dead-hook.test/x" }, .Timeout { phase: .Total }))
+        provide { http.Client.Stub(move dead_cfg), arbo.server.notify.smtp.Mailer.LogOnly } {
+            assert arbo.server.notify.delivery.deliver_due(state, t0 + 300)? == 0
+            assert sql"SELECT next_attempt_at FROM outbox WHERE id = $wh_id".scalar<i64>()? == t0 + 360
+            assert arbo.server.notify.delivery.deliver_due(state, t0 + 360)? == 0
+            assert sql"SELECT next_attempt_at FROM outbox WHERE id = $wh_id".scalar<i64>()? == t0 + 660
+            assert arbo.server.notify.delivery.deliver_due(state, t0 + 660)? == 0
+            assert sql"SELECT next_attempt_at FROM outbox WHERE id = $wh_id".scalar<i64>()? == t0 + 1560
+            assert arbo.server.notify.delivery.deliver_due(state, t0 + 1560)? == 0
+            assert sql"SELECT failed_at FROM outbox WHERE id = $wh_id".scalar_opt<i64>()? == .Some(t0 + 1560)
+            assert sql"SELECT body FROM outbox WHERE id = $wh_id".scalar<str>()? == ""
+            assert sql"SELECT attachment FROM outbox WHERE id = $wh_id".scalar_opt<Vec<u8>>()? is .None
+        }
+
+        // Terminal failure also clears email PDF attachment.
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.queue_email_with_pdf_tx(
+                mut tx,
+                "boss@example.test",
+                "Report",
+                "secret invite/report body",
+                arbo.server.outbox.Pdf { name: "r.pdf", bytes: std.bytes.of_str("%PDF-1.4") },
+                t0 + 2000,
+            )?
+            let rid = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+            arbo.server.outbox.mark_failed_tx(mut tx, rid, t0 + 2001, "boom")?
+        })?
+        let pdf_row_body = sql"SELECT body FROM outbox WHERE recipient = 'boss@example.test'".scalar<str>()?
+        let pdf_row_att = sql"SELECT attachment FROM outbox WHERE recipient = 'boss@example.test'".scalar_opt<Vec<u8>>()?
+        assert pdf_row_body == ""
+        assert pdf_row_att is .None
+
+        // SlowServers holds back second row to same dead server while healthy hook proceeds.
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.outbox.queue_webhook_tx(mut tx, "https://dead-hook.test/a", "{}", t0 + 2100)?
+            arbo.server.outbox.queue_webhook_tx(mut tx, "https://dead-hook.test/b", "{}", t0 + 2100)?
+            arbo.server.outbox.queue_webhook_tx(mut tx, "https://healthy.test/ok", "{}", t0 + 2100)?
+        })?
+        let mix_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.err(.Post, .Url { url: "https://dead-hook.test/a" }, .Timeout { phase: .Total }))
+            .with_route(http.StubRoute.err(.Post, .Url { url: "https://dead-hook.test/b" }, .Timeout { phase: .Total }))
+            .with_route(http.StubRoute.text(.Post, .Url { url: "https://healthy.test/ok" }, 200, "ok"))
+        provide { http.Client.Stub(move mix_cfg), arbo.server.notify.smtp.Mailer.LogOnly } {
+            let sent_mix = arbo.server.notify.delivery.deliver_due(state, t0 + 2100)?
+            assert sent_mix == 1
+            let b_next = sql"SELECT next_attempt_at FROM outbox WHERE recipient = 'https://dead-hook.test/b'".scalar<i64>()?
+            assert b_next == t0 + 2100 + arbo.server.notify.delivery.DEFER_S
+        }
+
+        // Retention purges delivered rows older than 30 days.
+        let old_ts = t0 - 31 * 86_400
+        let _ = sql"UPDATE outbox SET created_at = $old_ts WHERE sent_at IS NOT NULL".exec()?
+        let rep = arbo.server.checks.retention.run(t0)?
+        assert rep.expired_deleted >= 11
+    }
+}
+
+test "notify HTTP API: card caps, test 6/min limit, SEC-22 redaction, telegram SEC-31, admin mail/system RBAC" {
+    provide { std.sys.Clock.Test, P5BSeqRandom, sql.sqlite.Memory } {
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.test", "CorrectHorseBattery1!", t0) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = arbo.server.state.AppState.new(p5b_config(), p5b_sip_key())
+        let tg_stub = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                .Get,
+                .Exact { path: "/bot$P5B_TG_TOKEN/getMe" },
+                200,
+                "{\"ok\":true,\"result\":{\"username\":\"ArboBot\"}}",
+            ))
+            .with_route(http.StubRoute.text(
+                .Get,
+                .Exact { path: "/bot$P5B_TG_TOKEN/getWebhookInfo" },
+                200,
+                "{\"ok\":true,\"result\":{\"url\":\"\"}}",
+            ))
+            .with_route(http.StubRoute.text(
+                .Post,
+                .Exact { path: "/bot$P5B_TG_TOKEN/sendMessage" },
+                200,
+                "{\"ok\":true}",
+            ))
+        provide {
+            http.Client.Stub(move tg_stub),
+            arbo.server.notify.smtp.Mailer.Memory,
+            std.sys.Fs.Empty, arbo.server.storage.BlobStore.Memory, ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin_cookie = p5b_login("admin@example.test", "CorrectHorseBattery1!")?
+
+            // Invite a TL and a supervisor.
+            let tl_inv = http.Call.execute(p5b_ui_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"tl@example.test\",\"role\":\"tl\"}")?)?
+            assert tl_inv.status == 201
+            let tl_tok = p5b_invite_token(p5b_json_str(p5b_body(tl_inv)?, "link")?)
+            assert http.Call.execute(p5b_ui_req(.Post, "/api/ui/invites/$tl_tok", "", "{\"password\":\"CorrectHorseBattery2!\",\"password_confirm\":\"CorrectHorseBattery2!\"}")?)?.status == 204
+            let tl_cookie = p5b_login("tl@example.test", "CorrectHorseBattery2!")?
+
+            let sup_inv = http.Call.execute(p5b_ui_req(.Post, "/api/ui/admin/users", admin_cookie, "{\"email\":\"sup@example.test\",\"role\":\"supervisor\"}")?)?
+            assert sup_inv.status == 201
+            let sup_tok = p5b_invite_token(p5b_json_str(p5b_body(sup_inv)?, "link")?)
+            assert http.Call.execute(p5b_ui_req(.Post, "/api/ui/invites/$sup_tok", "", "{\"password\":\"CorrectHorseBattery3!\",\"password_confirm\":\"CorrectHorseBattery3!\"}")?)?.status == 204
+            let sup_cookie = p5b_login("sup@example.test", "CorrectHorseBattery3!")?
+
+            // Create a project as admin.
+            let p_res = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects",
+                admin_cookie,
+                "{\"name\":\"Checkout\",\"homepage_url\":\"https://pay.example.test\"}",
+            )?)?
+            assert p_res.status == 201
+            let slug = p5b_json_str(p5b_body(p_res)?, "slug")?
+
+            // Alerts preview endpoint.
+            let prev_res = http.Call.execute(p5b_ui_req(.Get, "/api/ui/projects/$slug/alerts-preview", admin_cookie, "")?)?
+            assert prev_res.status == 200
+            let prev_body = p5b_body(prev_res)?
+            assert prev_body.contains("incident.opened")
+            assert prev_body.contains("certificate.expiring")
+            assert prev_body.contains("ticket.moved")
+
+            // Create 10 custom incident cards; 11th must fail with 422.
+            let first_card_id: i64 = 0
+            for idx in 0..10 {
+                let cr = http.Call.execute(p5b_ui_req(
+                    .Post,
+                    "/api/ui/projects/$slug/alert-cards",
+                    admin_cookie,
+                    "{\"section\":\"incidents\",\"kind\":\"discord\",\"name\":\"Hook $idx\",\"critical\":true,\"url\":\"https://discord.com/api/webhooks/1/secret$idx\"}",
+                )?)?
+                assert cr.status == 201
+                if idx == 0 {
+                    let c = std.json.Cursor.new(std.bytes.of_str(p5b_body(cr)?).view_of())
+                    first_card_id = match c.get_field("data")? {
+                        .Some(d) => match d.get_field("id")? {
+                            .Some(v) => v.as_i64()?,
+                            .None => 0i64,
+                        },
+                        .None => 0i64,
+                    }
+                }
+            }
+            let over = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects/$slug/alert-cards",
+                admin_cookie,
+                "{\"section\":\"incidents\",\"kind\":\"json\",\"name\":\"Extra\",\"critical\":true,\"url\":\"https://hooks.test/extra\"}",
+            )?)?
+            assert over.status == 422
+
+            // Reject 21 emails on one card.
+            let many = std.text.with_capacity(300)
+            for i in 0..21 {
+                if i > 0 { many.push(",") }
+                many.push("u$i@example.test")
+            }
+            let too_many_emails = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects/$slug/alert-cards",
+                admin_cookie,
+                "{\"section\":\"tickets\",\"kind\":\"email\",\"name\":\"Many\",\"new_tickets\":true,\"emails\":\"$many\"}",
+            )?)?
+            assert too_many_emails.status == 422
+
+            // SEC-22: supervisor GET 200 sees (hidden) for url/key, writes are 403.
+            let sup_list = http.Call.execute(p5b_ui_req(.Get, "/api/ui/projects/$slug/alert-cards", sup_cookie, "")?)?
+            assert sup_list.status == 200
+            let sup_body = p5b_body(sup_list)?
+            assert !sup_body.contains("secret0")
+            assert sup_body.contains("(hidden)")
+            assert http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects/$slug/alert-cards",
+                sup_cookie,
+                "{\"section\":\"tickets\",\"kind\":\"json\",\"name\":\"X\",\"new_tickets\":true,\"url\":\"https://x.test/h\"}",
+            )?)?.status == 403
+
+            // Admin test card rate limit: 6 succeed, 7th returns 429.
+            for _ in 0..6 {
+                let tr = http.Call.execute(p5b_ui_req(.Post, "/api/ui/projects/$slug/alert-cards/$first_card_id/test", admin_cookie, "")?)?
+                assert tr.status == 200
+            }
+            let limited = http.Call.execute(p5b_ui_req(.Post, "/api/ui/projects/$slug/alert-cards/$first_card_id/test", admin_cookie, "")?)?
+            assert limited.status == 429
+
+            // Telegram: admin sets bot, unproved chat refused (SEC-31), link + check proves chat, card succeeds.
+            assert http.Call.execute(p5b_ui_req(.Put, "/api/ui/admin/telegram", sup_cookie, "{\"token\":\"$P5B_TG_TOKEN\"}")?)?.status == 403
+            assert http.Call.execute(p5b_ui_req(.Put, "/api/ui/admin/telegram", tl_cookie, "{\"token\":\"$P5B_TG_TOKEN\"}")?)?.status == 403
+            let set_bot_res = http.Call.execute(p5b_ui_req(.Put, "/api/ui/admin/telegram", admin_cookie, "{\"token\":\"$P5B_TG_TOKEN\"}")?)?
+            assert set_bot_res.status == 200
+            assert p5b_body(set_bot_res)?.contains("ArboBot")
+            assert !p5b_body(set_bot_res)?.contains(P5B_TG_TOKEN)
+
+            let unproved = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects/$slug/alert-cards",
+                admin_cookie,
+                "{\"section\":\"tickets\",\"kind\":\"telegram_bot\",\"name\":\"Unproved\",\"new_tickets\":true,\"key\":\"-100999\"}",
+            )?)?
+            assert unproved.status == 422
+
+            let link_res = http.Call.execute(p5b_ui_req(.Post, "/api/ui/projects/$slug/telegram-link", admin_cookie, "")?)?
+            assert link_res.status == 200
+            let link_code = p5b_json_str(p5b_body(link_res)?, "code")?
+            assert !link_code.is_empty()
+            // Only SHA-256 hash stored in telegram_links, never raw code.
+            assert sql"SELECT count(*) FROM telegram_links WHERE code_hash = $link_code".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM telegram_links".scalar<i64>()? == 1
+
+            http.ClientStubCtrl.add_route(http.StubRoute.text(
+                .Get,
+                .Exact { path: "/bot$P5B_TG_TOKEN/getUpdates" },
+                200,
+                "{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":{\"text\":\"/start@ArboBot $link_code\",\"chat\":{\"id\":-100999,\"title\":\"Ops Chat\"}}}]}",
+            ))
+            let chk_res = http.Call.execute(p5b_ui_req(.Post, "/api/ui/projects/$slug/telegram-link/check", admin_cookie, "{\"code\":\"$link_code\"}")?)?
+            assert chk_res.status == 200
+            assert p5b_body(chk_res)?.contains("-100999")
+            let proved_card = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/projects/$slug/alert-cards",
+                admin_cookie,
+                "{\"section\":\"tickets\",\"kind\":\"telegram_bot\",\"name\":\"Ops TG\",\"new_tickets\":true,\"key\":\"-100999\"}",
+            )?)?
+            assert proved_card.status == 201
+            // Card stores placeholder URL, never the bot token.
+            let stored_tg = sql"SELECT url FROM alert_cards WHERE kind = 'telegram_bot'".scalar<str>()?
+            assert !stored_tg.contains(P5B_TG_TOKEN)
+
+            // Admin mail + system RBAC (supervisor GET 200 / writes 403, TL 403).
+            assert http.Call.execute(p5b_ui_req(.Get, "/api/ui/admin/system", tl_cookie, "")?)?.status == 403
+            let sup_sys = http.Call.execute(p5b_ui_req(.Get, "/api/ui/admin/system", sup_cookie, "")?)?
+            assert sup_sys.status == 200
+            assert !p5b_body(sup_sys)?.contains("supersecret")
+            assert http.Call.execute(p5b_ui_req(.Put, "/api/ui/admin/mail", sup_cookie, "{}")?)?.status == 403
+            assert http.Call.execute(p5b_ui_req(.Put, "/api/ui/admin/mail", tl_cookie, "{}")?)?.status == 403
+
+            let save_mail = http.Call.execute(p5b_ui_req(
+                .Put,
+                "/api/ui/admin/mail",
+                admin_cookie,
+                "{\"host\":\"mail.company.co.id\",\"port\":\"587\",\"security\":\"starttls\",\"user\":\"arbo\",\"password\":\"mailpw\",\"from\":\"ARBO <arbo@company.co.id>\"}",
+            )?)?
+            assert save_mail.status == 204
+            let adm_sys = http.Call.execute(p5b_ui_req(.Get, "/api/ui/admin/system", admin_cookie, "")?)?
+            assert adm_sys.status == 200
+            let adm_sys_body = p5b_body(adm_sys)?
+            assert adm_sys_body.contains("\"source\":\"saved\"")
+            assert adm_sys_body.contains("\"has_password\":true")
+            assert !adm_sys_body.contains("mailpw")
+
+            let tc_res = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/admin/mail/test-connection",
+                admin_cookie,
+                "{\"host\":\"mail.company.co.id\",\"port\":\"587\",\"security\":\"starttls\",\"user\":\"arbo\",\"password\":\"\",\"from\":\"ARBO <arbo@company.co.id>\"}",
+            )?)?
+            assert tc_res.status == 200
+            assert p5b_body(tc_res)?.contains("\"ok\":true")
+
+            let ts_res = http.Call.execute(p5b_ui_req(
+                .Post,
+                "/api/ui/admin/mail/test-send",
+                admin_cookie,
+                "{\"to\":\"you@company.co.id\"}",
+            )?)?
+            assert ts_res.status == 200
+            assert p5b_body(ts_res)?.contains("\"ok\":true")
+            assert arbo.server.notify.smtp.Mailer.sent_emails().len() == 1
+
+            assert http.Call.execute(p5b_ui_req(.Delete, "/api/ui/admin/mail", admin_cookie, "")?)?.status == 204
+            let after_del = http.Call.execute(p5b_ui_req(.Get, "/api/ui/admin/system", admin_cookie, "")?)?
+            assert p5b_body(after_del)?.contains("\"source\":\"env\"")
+        }
+    }
+}

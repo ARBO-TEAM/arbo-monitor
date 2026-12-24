@@ -1,0 +1,356 @@
+namespace arbo.server.storage.api
+
+priv const R_STORAGE_GET: u32 = 700
+priv const R_STORAGE_PUT: u32 = 701
+priv const R_STORAGE_TEST: u32 = 702
+
+@derive(std.Json)
+priv struct StorageView {
+    place: str
+    folder: str
+    endpoint: Option<str>
+    r#region: Option<str>
+    bucket: Option<str>
+    access_key: Option<str>
+    has_secret: bool
+}
+
+@derive(Copy, std.Json)
+priv struct TestOkView {
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct TestErrView {
+    ok: bool
+    error: str
+}
+
+priv struct StorageInput {
+    place: str
+    endpoint: str
+    r#region: str
+    bucket: str
+    access_key: str
+    secret_key: str
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "storage operation failed" })
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        ""
+    } else {
+        raw[0..end].clone()
+    }
+}
+
+priv fn is_ascii_graphic(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x21 || b > 0x7E {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_region(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_bucket_name(s: str) -> bool {
+    if s.len() < 3 || s.len() > 63 {
+        return false
+    }
+    let first = s.byte(0)
+    if !(first >= 'a' && first <= 'z') && !(first >= '0' && first <= '9') {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_origin(endpoint: str) -> bool {
+    if !arbo.core.security.valid_http_url(endpoint) || arbo.core.security.has_userinfo(endpoint) {
+        return false
+    }
+    let parsed = std.url.parse(endpoint) catch {
+        std.Malformed { .. } => return false,
+    }
+    parsed.path == "/" && parsed.query is .None && parsed.fragment is .None
+}
+
+priv fn parse_input(body: [u8]) -> Result<StorageInput, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(r) => return .Err(r),
+    }
+    let place = match arbo.server.ui.json_str_or(c, "place", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let endpoint = match arbo.server.ui.json_str_or(c, "endpoint", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let r#region = match arbo.server.ui.json_str_or(c, "region", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let bucket = match arbo.server.ui.json_str_or(c, "bucket", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let access_key = match arbo.server.ui.json_str_or(c, "access_key", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let secret_key = match arbo.server.ui.json_str_or(c, "secret_key", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(StorageInput {
+        place,
+        endpoint,
+        r#region,
+        bucket,
+        access_key,
+        secret_key,
+    })
+}
+
+/// Validates bucket fields, preserving the saved secret key when `secret_key` is blank.
+priv fn validate_bucket(
+    f: StorageInput,
+    saved: arbo.server.storage.Settings,
+) -> Result<arbo.server.storage.BucketSettings, Vec<(str, str)>> {
+    let fields: Vec<(str, str)> = []
+    let endpoint = trim_trailing_slashes(std.text.trim(f.endpoint))
+    if !valid_origin(endpoint) {
+        fields.push(("endpoint", "Enter the store's address without the bucket, for example https://s3.company.co.id."))
+    }
+    let r#region = std.text.trim(f.r#region)
+    if !valid_region(r#region) {
+        fields.push(("region", "Enter the region, for example us-east-1."))
+    }
+    let bucket = std.text.trim(f.bucket)
+    if !valid_bucket_name(bucket) {
+        fields.push(("bucket", "Enter the bucket's name: 3 to 63 lowercase letters, digits, dashes or dots."))
+    }
+    let access_key = std.text.trim(f.access_key)
+    if !is_ascii_graphic(access_key) {
+        fields.push(("access_key", "Enter the access key ID."))
+    }
+    let typed_secret = std.text.trim(f.secret_key)
+    let secret_key = if typed_secret.is_empty() {
+        let addr = "$endpoint/$bucket"
+        match arbo.server.storage.Settings.bucket(saved, addr) {
+            .Some(b) => b.secret_key.clone(),
+            .None => match arbo.server.storage.Settings.latest(saved) {
+                .Some(b) => b.secret_key.clone(),
+                .None => "",
+            },
+        }
+    } else {
+        typed_secret
+    }
+    if !is_ascii_graphic(secret_key) {
+        fields.push(("secret_key", "Enter the secret access key."))
+    }
+    if !fields.is_empty() {
+        return .Err(fields)
+    }
+    .Ok(arbo.server.storage.BucketSettings {
+        endpoint,
+        r#region,
+        bucket,
+        access_key,
+        secret_key,
+    })
+}
+
+priv fn random_test_key() -> str needs { std.sys.Random } fails { arbo.server.storage.Error } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Io { message: "random entropy unavailable" },
+    }
+    if raw.len() != 16 {
+        fail .Io { message: "random entropy returned short buffer" }
+    }
+    let arr: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    "arbo-test-${arbo.core.token.token_from_entropy(arr)}.txt"
+}
+
+priv fn s3_round_trip(bucket: arbo.server.storage.BucketSettings) needs { std.sys.Random, http.Client, std.sys.Clock } fails { arbo.server.storage.Error } {
+    let key = random_test_key()?
+    let payload = std.bytes.of_str("ARBO wrote this file to test the bucket.")
+    arbo.server.storage.s3_put(bucket, key, "text/plain", payload)?
+    let read_back = arbo.server.storage.s3_get(bucket, key)?
+    arbo.server.storage.s3_delete(bucket, key)?
+    let matched = match read_back {
+        .Some(bytes) => std.bytes.eq(bytes.view_of(), payload.view_of()),
+        .None => false,
+    }
+    if !matched {
+        fail arbo.server.storage.Error.S3 { message: "The test file did not come back as it was written" }
+    }
+}
+
+priv fn handle_get(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let saved = arbo.server.storage.saved()?
+    let latest = arbo.server.storage.Settings.latest(saved)
+    let is_local = arbo.server.storage.Settings.place(saved) is .Local
+    let view = StorageView {
+        place: if is_local { "local" } else { "bucket" },
+        folder: arbo.server.storage.images_dir(state.config.db_path),
+        endpoint: match latest { .Some(b) => .Some(b.endpoint.clone()), .None => .None },
+        r#region: match latest { .Some(b) => .Some(b.r#region.clone()), .None => .None },
+        bucket: match latest { .Some(b) => .Some(b.bucket.clone()), .None => .None },
+        access_key: if user.is_admin() {
+            match latest { .Some(b) => .Some(b.access_key.clone()), .None => .None }
+        } else {
+            .None
+        },
+        has_secret: latest is .Some(_),
+    }
+    arbo.server.ui.data_json(200, std.json.encode(view))
+}
+
+priv fn handle_put(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let f = match parse_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let saved = arbo.server.storage.saved()?
+    let next = if f.place == "local" {
+        arbo.server.storage.Settings.use_local(saved)
+    } else if f.place == "bucket" {
+        match validate_bucket(f, saved) {
+            .Ok(b) => arbo.server.storage.Settings.use_bucket(saved, b),
+            .Err(fields) => {
+                return arbo.server.ui.Error.into_response(.Invalid {
+                    message: fields[0].1.clone(),
+                    fields,
+                })
+            }
+        }
+    } else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("place", "Pick where images are saved."))
+    }
+    arbo.server.storage.save(next)?
+    std.sync.Shared.with_mutex<arbo.server.storage.Settings, ()>(
+        state.storage_cfg,
+        |mut s: arbo.server.storage.Settings| {
+            s = next.clone()
+        },
+    )
+    http.Response.no_content()
+}
+
+priv fn handle_test(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let f = match parse_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let saved = arbo.server.storage.saved()?
+    let bucket = match validate_bucket(f, saved) {
+        .Ok(b) => b,
+        .Err(fields) => {
+            return arbo.server.ui.Error.into_response(.Invalid {
+                message: fields[0].1.clone(),
+                fields,
+            })
+        }
+    }
+    let json = try {
+        s3_round_trip(bucket)?
+        std.json.encode(TestOkView { ok: true })
+    } catch {
+        e => std.json.encode(TestErrView { ok: false, error: e.message() }),
+    }
+    arbo.server.ui.data_json(200, json)
+}
+
+/// Registers admin image storage routes (`700..702`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/admin/image-storage", R_STORAGE_GET)?
+    b.add(.Put, "/api/ui/admin/image-storage", R_STORAGE_PUT)?
+    b.add(.Post, "/api/ui/admin/image-storage/test", R_STORAGE_TEST)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
+    if rid == R_STORAGE_GET {
+        .Some(handle_get(req, path, state, now)?)
+    } else if rid == R_STORAGE_PUT {
+        .Some(handle_put(req, path, state, now)?)
+    } else if rid == R_STORAGE_TEST {
+        .Some(handle_test(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched admin image storage routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

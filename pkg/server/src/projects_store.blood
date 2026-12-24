@@ -1,0 +1,581 @@
+namespace arbo.server.projects.store
+
+/// Sort order for the project list; `id` breaks ties so page boundaries stay stable.
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    Name
+    NameDesc
+    Newest
+    Oldest
+}
+
+/// Returns the static SQL `ORDER BY` clause for `sort`.
+pub fn Sort.order_by(sort: Sort) -> str {
+    match sort {
+        .Name => "p.name COLLATE NOCASE, p.id",
+        .NameDesc => "p.name COLLATE NOCASE DESC, p.id DESC",
+        .Newest => "p.created_at DESC, p.id DESC",
+        .Oldest => "p.created_at, p.id",
+    }
+}
+
+/// Project ids kept or excluded by the state filter.
+@derive(Eq, Show)
+pub enum Ids {
+    Only { ids: Vec<i64> }
+    Not { ids: Vec<i64> }
+}
+
+/// Filter parameters for project list counting and paging.
+@derive(Eq, Show)
+pub struct Filter {
+    pub owner_id: Option<i64>
+    pub q: str
+    pub owner_email: str
+    pub sort: Sort
+    pub ids: Option<Ids>
+    pub viewer: Option<i64>
+}
+
+/// Raw `projects` row joined with its owner row from `users`.
+@derive(sql.Row)
+pub struct RawProjectRow {
+    pub id: i64
+    pub owner_id: i64
+    pub owner_email: str
+    pub name: str
+    pub slug: str
+    pub ip_allowlist: Option<str>
+    pub created_at: i64
+    pub owner_active: i64
+    pub description: Option<str>
+    pub icon_at: Option<i64>
+    pub show_known_issues: i64
+    pub show_report: i64
+    pub show_incidents: i64
+    pub homepage_url: Option<str>
+    pub show_changelog: i64
+    pub owner_avatar_at: Option<i64>
+    pub offer_indonesian: i64
+}
+
+/// Raw `api_keys` listing projection (never includes `key_hash`).
+@derive(sql.Row)
+pub struct RawApiKeyRow {
+    pub id: i64
+    pub name: str
+    pub prefix: str
+    pub last_used_at: Option<i64>
+    pub revoked_at: Option<i64>
+    pub created_at: i64
+    pub scope: str
+}
+
+/// Flat live API key lookup projection joined with its project and owner.
+@derive(sql.Row)
+pub struct RawLiveKeyRow {
+    pub id: i64
+    pub owner_id: i64
+    pub owner_email: str
+    pub name: str
+    pub slug: str
+    pub ip_allowlist: Option<str>
+    pub created_at: i64
+    pub owner_active: i64
+    pub description: Option<str>
+    pub icon_at: Option<i64>
+    pub show_known_issues: i64
+    pub show_report: i64
+    pub show_incidents: i64
+    pub homepage_url: Option<str>
+    pub show_changelog: i64
+    pub owner_avatar_at: Option<i64>
+    pub offer_indonesian: i64
+    pub key_id: i64
+    pub key_last_used_at: Option<i64>
+    pub key_scope: str
+    pub key_name: str
+}
+
+/// Stored project icon MIME type and raw image bytes.
+@derive(sql.Row)
+pub struct RawIconRow {
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// Project name and slug projection.
+@derive(sql.Row)
+pub struct RawNameSlugRow {
+    pub name: str
+    pub slug: str
+}
+
+/// Secret metadata projection (never includes `value`).
+@derive(sql.Row)
+pub struct RawSecretRow {
+    pub id: i64
+    pub name: str
+    pub updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct RawEmailRow {
+    email: str
+}
+
+@derive(Copy, sql.Row)
+priv struct RawPinIdRow {
+    project_id: i64
+}
+
+/// Parameters for inserting a new API key row without adjacent transpose-prone string args.
+@derive(Eq, Show)
+pub struct NewKeyRow {
+    pub project_id: i64
+    pub name: str
+    pub hash: str
+    pub prefix: str
+    pub scope: str
+}
+
+/// Public status page tab flags passed to `set_pages_tx`.
+@derive(Copy, Eq, Show)
+pub struct PageFlags {
+    pub incidents: bool
+    pub known_issues: bool
+    pub report: bool
+    pub changelog: bool
+}
+
+priv fn int_csv(ids: [i64]) -> str {
+    let out = std.text.with_capacity(ids.len() * 6)
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        std.text.push_i64(mut out, ids[i])
+    }
+    out
+}
+
+priv fn state_sql(ids_opt: Option<Ids>) -> str {
+    match ids_opt {
+        .None => "",
+        .Some(.Only { ids }) => {
+            if ids.is_empty() {
+                " AND 0"
+            } else {
+                " AND p.id IN (${int_csv(ids.view_of())})"
+            }
+        }
+        .Some(.Not { ids }) => {
+            if ids.is_empty() {
+                ""
+            } else {
+                " AND p.id NOT IN (${int_csv(ids.view_of())})"
+            }
+        }
+    }
+}
+
+pub fn insert_project_tx(
+    mut tx: sql.Tx,
+    owner_id: i64,
+    name: str,
+    slug: str,
+    description: Option<str>,
+    homepage_url: str,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    // Migration 0001 defaults show_changelog to 0 for legacy rows; new projects start with it on.
+    tx.scalar<i64>(sql"""
+        INSERT INTO projects (owner_id, name, slug, description, homepage_url, show_changelog)
+        VALUES ($owner_id, $name, $slug, $description, $homepage_url, 1)
+        RETURNING id
+    """)?
+}
+
+pub fn is_active_tl_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"""
+        SELECT 1 FROM users WHERE id = $user_id AND role = ${"tl"} AND disabled_at IS NULL LIMIT 1
+    """)? is .Some(_)
+}
+
+pub fn can_own_projects_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"""
+        SELECT 1 FROM users
+        WHERE id = $user_id AND disabled_at IS NULL AND (role = ${"tl"} OR role = ${"super_admin"})
+        LIMIT 1
+    """)? is .Some(_)
+}
+
+pub fn set_description_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    description: Option<str>,
+    homepage_url: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE projects SET description = $description, homepage_url = $homepage_url, updated_at = $at
+        WHERE id = $project_id
+    """)?
+}
+
+pub fn set_icon_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    mime: str,
+    data: Vec<u8>,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO project_icons (project_id, mime, data) VALUES ($project_id, $mime, $data)
+        ON CONFLICT (project_id) DO UPDATE SET mime = excluded.mime, data = excluded.data
+    """)?
+    let _ = tx.exec(sql"""
+        UPDATE projects SET icon_at = $at, updated_at = $at WHERE id = $project_id
+    """)?
+}
+
+pub fn remove_icon_tx(mut tx: sql.Tx, project_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM project_icons WHERE project_id = $project_id")?
+    let _ = tx.exec(sql"""
+        UPDATE projects SET icon_at = NULL, updated_at = $at WHERE id = $project_id
+    """)?
+}
+
+pub fn icon(project_id: i64) -> Option<RawIconRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT mime, data FROM project_icons WHERE project_id = $project_id".query_opt<RawIconRow>()?
+}
+
+pub fn name_slug_tx(mut tx: sql.Tx, project_id: i64) -> Option<RawNameSlugRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawNameSlugRow>(sql"SELECT name, slug FROM projects WHERE id = $project_id")?
+}
+
+pub fn owner_email_tx(mut tx: sql.Tx, project_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"""
+        SELECT u.email FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE p.id = $project_id AND u.disabled_at IS NULL
+    """)?
+}
+
+pub fn find_by_slug(slug: str) -> Option<RawProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE p.slug = $slug
+    """.query_opt<RawProjectRow>()?
+}
+
+pub fn find_by_slug_tx(mut tx: sql.Tx, slug: str) -> Option<RawProjectRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawProjectRow>(sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE p.slug = $slug
+    """)?
+}
+
+pub fn count_matching(f: Filter) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clause = state_sql(f.ids)
+    let owner_id = f.owner_id
+    let q = f.q
+    let owner_email = f.owner_email
+    sql"""
+        SELECT count(*)
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE ($owner_id IS NULL OR p.owner_id = $owner_id)
+          AND ($owner_email = '' OR u.email = $owner_email)
+          AND ($q = '' OR instr(lower(p.name), $q) > 0
+               OR instr(lower(p.slug), $q) > 0
+               OR instr(lower(u.email), $q) > 0
+               OR instr(lower(coalesce(p.description, '')), $q) > 0)
+        ${sql.unsafe_raw(clause)}
+    """.scalar<i64>()?
+}
+
+pub fn page_matching(f: Filter, limit: i64, offset: i64) -> Vec<RawProjectRow> needs { sql.Db } fails { sql.Error } {
+    let clause = state_sql(f.ids)
+    let order = Sort.order_by(f.sort)
+    let owner_id = f.owner_id
+    let q = f.q
+    let owner_email = f.owner_email
+    let viewer = f.viewer
+    sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE ($owner_id IS NULL OR p.owner_id = $owner_id)
+          AND ($owner_email = '' OR u.email = $owner_email)
+          AND ($q = '' OR instr(lower(p.name), $q) > 0
+               OR instr(lower(p.slug), $q) > 0
+               OR instr(lower(u.email), $q) > 0
+               OR instr(lower(coalesce(p.description, '')), $q) > 0)
+        ${sql.unsafe_raw(clause)}
+        ORDER BY p.id IN (SELECT project_id FROM project_pins WHERE user_id = $viewer) DESC, ${sql.unsafe_raw(order)}
+        LIMIT $limit OFFSET $offset
+    """.query_as<RawProjectRow>()?
+}
+
+pub fn owner_emails() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.USERS
+    let rows = sql"""
+        SELECT DISTINCT u.email
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        ORDER BY u.email
+        LIMIT $cap
+    """.query_as<RawEmailRow>()?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].email.clone())
+    }
+    out
+}
+
+pub fn after_id_tx(mut tx: sql.Tx, last_id: i64, limit: i64) -> Vec<RawProjectRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<RawProjectRow>(sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE p.id > $last_id
+        ORDER BY p.id
+        LIMIT $limit
+    """)?
+}
+
+pub fn by_ids(ids: [i64]) -> Vec<RawProjectRow> needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(ids)
+    let cap = arbo.core.caps.ACROSS_PAGE
+    sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian
+        FROM projects p JOIN users u ON u.id = p.owner_id
+        WHERE p.id IN (${sql.unsafe_raw(csv)})
+        LIMIT $cap
+    """.query_as<RawProjectRow>()?
+}
+
+pub fn owns_any_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"SELECT 1 FROM projects WHERE owner_id = $user_id LIMIT 1")? is .Some(_)
+}
+
+pub fn set_owner_tx(mut tx: sql.Tx, project_id: i64, owner_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE projects SET owner_id = $owner_id, updated_at = $at WHERE id = $project_id")?
+}
+
+pub fn set_pages_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    flags: PageFlags,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let i_flag: i64 = if flags.incidents { 1 } else { 0 }
+    let k_flag: i64 = if flags.known_issues { 1 } else { 0 }
+    let r_flag: i64 = if flags.report { 1 } else { 0 }
+    let c_flag: i64 = if flags.changelog { 1 } else { 0 }
+    let _ = tx.exec(sql"""
+        UPDATE projects
+        SET show_known_issues = $k_flag,
+            show_report = $r_flag,
+            show_incidents = $i_flag,
+            show_changelog = $c_flag,
+            updated_at = $at
+        WHERE id = $project_id
+    """)?
+}
+
+pub fn set_indonesian_tx(mut tx: sql.Tx, project_id: i64, on: bool, at: i64) needs { sql.Db } fails { sql.Error } {
+    let flag: i64 = if on { 1 } else { 0 }
+    let _ = tx.exec(sql"UPDATE projects SET offer_indonesian = $flag, updated_at = $at WHERE id = $project_id")?
+}
+
+pub fn set_allowlist_tx(mut tx: sql.Tx, project_id: i64, list: Option<str>, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE projects SET ip_allowlist = $list, updated_at = $at WHERE id = $project_id")?
+}
+
+pub fn delete_project_tx(mut tx: sql.Tx, project_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM projects WHERE id = $project_id")?
+}
+
+pub fn insert_key_tx(mut tx: sql.Tx, row: NewKeyRow) needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let name = row.name
+    let hash = row.hash
+    let prefix = row.prefix
+    let scope = row.scope
+    let _ = tx.exec(sql"""
+        INSERT INTO api_keys (project_id, name, key_hash, key_prefix, scope)
+        VALUES ($project_id, $name, $hash, $prefix, $scope)
+    """)?
+}
+
+pub fn list_keys(project_id: i64) -> Vec<RawApiKeyRow> needs { sql.Db } fails { sql.Error } {
+    let cap = 2 * arbo.core.caps.KEYS_PER_PROJECT
+    sql"""
+        SELECT id, name, key_prefix AS prefix, last_used_at, revoked_at, created_at, scope
+        FROM api_keys
+        WHERE project_id = $project_id
+        ORDER BY revoked_at IS NOT NULL, coalesce(revoked_at, created_at) DESC
+        LIMIT $cap
+    """.query_as<RawApiKeyRow>()?
+}
+
+pub fn revoke_key_tx(mut tx: sql.Tx, project_id: i64, key_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE api_keys SET revoked_at = $at
+        WHERE id = $key_id AND project_id = $project_id AND revoked_at IS NULL
+    """)?
+}
+
+pub fn find_live_key(hash: str) -> Option<RawLiveKeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.id, p.owner_id, u.email AS owner_email, p.name, p.slug, p.ip_allowlist, p.created_at,
+               (u.disabled_at IS NULL) AS owner_active, p.description, p.icon_at,
+               p.show_known_issues, p.show_report, p.show_incidents, p.homepage_url,
+               p.show_changelog, u.avatar_at AS owner_avatar_at, p.offer_indonesian,
+               k.id AS key_id, k.last_used_at AS key_last_used_at,
+               k.scope AS key_scope, k.name AS key_name
+        FROM api_keys k
+        JOIN projects p ON p.id = k.project_id
+        JOIN users u ON u.id = p.owner_id
+        WHERE k.key_hash = $hash AND k.revoked_at IS NULL
+    """.query_opt<RawLiveKeyRow>()?
+}
+
+pub fn touch_key_tx(mut tx: sql.Tx, key_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE api_keys SET last_used_at = $at WHERE id = $key_id")?
+}
+
+pub fn count_live_keys_tx(mut tx: sql.Tx, project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM api_keys WHERE project_id = $project_id AND revoked_at IS NULL")?
+}
+
+pub fn pin_count_tx(mut tx: sql.Tx, user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM project_pins WHERE user_id = $user_id")?
+}
+
+pub fn pin_has_tx(mut tx: sql.Tx, user_id: i64, project_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM project_pins WHERE user_id = $user_id AND project_id = $project_id")? > 0
+}
+
+pub fn pin_add_tx(mut tx: sql.Tx, user_id: i64, project_id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO project_pins (user_id, project_id, pinned_at)
+        VALUES ($user_id, $project_id, $at)
+        ON CONFLICT DO NOTHING
+    """)?
+}
+
+pub fn pin_remove_tx(mut tx: sql.Tx, user_id: i64, project_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM project_pins WHERE user_id = $user_id AND project_id = $project_id")?
+}
+
+pub fn pin_ids(user_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.PINS
+    let rows = sql"""
+        SELECT project_id FROM project_pins
+        WHERE user_id = $user_id
+        ORDER BY pinned_at, project_id
+        LIMIT $cap
+    """.query_as<RawPinIdRow>()?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].project_id)
+    }
+    out
+}
+
+pub fn secret_list(project_id: i64) -> Vec<RawSecretRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SECRETS_PER_PROJECT
+    sql"""
+        SELECT id, name, updated_at
+        FROM project_secrets
+        WHERE project_id = $project_id
+        ORDER BY name
+        LIMIT $cap
+    """.query_as<RawSecretRow>()?
+}
+
+pub fn secret_count_tx(mut tx: sql.Tx, project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM project_secrets WHERE project_id = $project_id")?
+}
+
+pub fn secret_find_tx(mut tx: sql.Tx, project_id: i64, id: i64) -> Option<RawSecretRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawSecretRow>(sql"""
+        SELECT id, name, updated_at FROM project_secrets
+        WHERE project_id = $project_id AND id = $id
+    """)?
+}
+
+pub fn secret_name_taken_tx(mut tx: sql.Tx, project_id: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM project_secrets WHERE project_id = $project_id AND name = $name")? == 1
+}
+
+pub fn secret_insert_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    name: str,
+    value: str,
+    at: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        INSERT INTO project_secrets (project_id, name, value, created_at, updated_at)
+        VALUES ($project_id, $name, $value, $at, $at)
+        RETURNING id
+    """)?
+}
+
+pub fn secret_replace_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    value: str,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"""
+        UPDATE project_secrets SET value = $value, updated_at = $at
+        WHERE project_id = $project_id AND id = $id
+    """)?
+    n > 0
+}
+
+pub fn secret_delete_tx(mut tx: sql.Tx, project_id: i64, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = tx.exec(sql"DELETE FROM project_secrets WHERE project_id = $project_id AND id = $id")?
+    n > 0
+}
+
+pub fn secret_users_tx(mut tx: sql.Tx, project_id: i64, secret_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM monitors
+        WHERE project_id = $project_id AND auth_secret_id = $secret_id
+    """)?
+}
+
+pub fn secret_users(project_id: i64, secret_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) FROM monitors
+        WHERE project_id = $project_id AND auth_secret_id = $secret_id
+    """.scalar<i64>()?
+}
+
+// SEC-23/SEC-34: The sole reader of project_secrets.value; only outbound checks may call it.
+pub fn value_of_tx(mut tx: sql.Tx, project_id: i64, id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"""
+        SELECT value FROM project_secrets WHERE project_id = $project_id AND id = $id
+    """)?
+}

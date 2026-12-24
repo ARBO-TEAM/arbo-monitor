@@ -1,0 +1,1063 @@
+namespace arbo.server.projects
+
+priv const SLUG_SUFFIX_LEN: u64 = 6
+priv const SLUG_MAX: u64 = 40
+priv const DESCRIPTION_MAX: u64 = 280
+priv const NAME_MAX: u64 = 80
+priv const KEY_NAME_MAX: u64 = 60
+priv const KEY_PREFIX: str = "ak_"
+priv const KEY_PREFIX_LEN: u64 = 9
+priv const PULSE_HOURS: i64 = 24
+priv const HOMEPAGE_HINT: str = "Enter the address where people use it, starting with https://, with no user name or password."
+
+/// Public status-page tabs besides Uptime (which always shows).
+@derive(Copy, Eq, Show, std.Json)
+pub struct PublicPages {
+    pub incidents: bool
+    pub known_issues: bool
+    pub report: bool
+    pub changelog: bool
+}
+
+/// Default tabs for a newly created project (all enabled).
+pub fn PublicPages.all_on() -> PublicPages {
+    PublicPages {
+        incidents: true,
+        known_issues: true,
+        report: true,
+        changelog: true,
+    }
+}
+
+/// Scope grant for a project API key (`ref_ids`, `read`, or `write`).
+@derive(Copy, Eq, Show)
+pub enum KeyScope {
+    RefIds
+    Read
+    Write
+}
+
+/// Parses a stored or submitted API key scope string.
+pub fn KeyScope.parse(raw: str) -> Option<KeyScope> {
+    if raw == "ref_ids" {
+        .Some(.RefIds)
+    } else if raw == "read" {
+        .Some(.Read)
+    } else if raw == "write" {
+        .Some(.Write)
+    } else {
+        .None
+    }
+}
+
+/// Wire string stored in `api_keys.scope`.
+pub fn KeyScope.as_str(scope: KeyScope) -> str {
+    match scope {
+        .RefIds => "ref_ids",
+        .Read => "read",
+        .Write => "write",
+    }
+}
+
+/// API key metadata returned to project settings (never carries the raw key or hash).
+@derive(Eq, Show, std.Json)
+pub struct ApiKeyRow {
+    pub id: i64
+    pub name: str
+    pub prefix: str
+    pub scope: str
+    pub last_used_at: Option<i64>
+    pub revoked_at: Option<i64>
+    pub created_at: i64
+}
+
+/// Domain view of a project joined with its owner.
+@derive(Eq, Show)
+pub struct Project {
+    pub id: i64
+    pub owner_id: i64
+    pub owner_email: str
+    pub owner_active: bool
+    pub owner_avatar_at: Option<i64>
+    pub name: str
+    pub slug: str
+    pub ip_allowlist: Option<str>
+    pub created_at: i64
+    pub description: Option<str>
+    pub icon_at: Option<i64>
+    pub pages: PublicPages
+    pub indonesian: bool
+    pub homepage_url: Option<str>
+}
+
+/// Stored project icon MIME type and raw image bytes.
+@derive(Eq, Show)
+pub struct Icon {
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// Input payload for creating a new project.
+@derive(Eq, Show)
+pub struct ProjectInput {
+    pub name: str
+    pub owner_email: str
+    pub description: str
+    pub homepage_url: str
+    pub icon: str
+}
+
+/// Input payload for updating a project's profile fields.
+@derive(Eq, Show)
+pub struct ProfileInput {
+    pub description: str
+    pub homepage_url: str
+    pub icon: str
+    pub remove_icon: str
+}
+
+/// Project list sort mode (re-exported from `projects.store`).
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    Name
+    NameDesc
+    Newest
+    Oldest
+}
+
+/// Parses `?sort=` values; anything unrecognized defaults to newest first.
+pub fn Sort.parse(raw: str) -> Sort {
+    if raw == "name" {
+        .Name
+    } else if raw == "name_desc" {
+        .NameDesc
+    } else if raw == "oldest" {
+        .Oldest
+    } else {
+        .Newest
+    }
+}
+
+priv fn sort_to_store(s: Sort) -> arbo.server.projects.store.Sort {
+    match s {
+        .Name => .Name,
+        .NameDesc => .NameDesc,
+        .Newest => .Newest,
+        .Oldest => .Oldest,
+    }
+}
+
+/// Project list state filter (`all`, `down`, `issue`, or `up`).
+@derive(Copy, Eq, Show)
+pub enum StateFilter {
+    All
+    Down
+    Issue
+    Up
+}
+
+/// Parses `?state=` values; anything unrecognized defaults to `All`.
+pub fn StateFilter.parse(raw: str) -> StateFilter {
+    if raw == "down" {
+        .Down
+    } else if raw == "issue" {
+        .Issue
+    } else if raw == "up" {
+        .Up
+    } else {
+        .All
+    }
+}
+
+/// Query parameters selecting a page of projects.
+@derive(Eq, Show)
+pub struct ListAt {
+    pub q: str
+    pub owner: str
+    pub sort: Sort
+    pub state: StateFilter
+    pub page: i64
+    pub page_size: i64
+}
+
+/// One page of visible projects and its total matching count.
+@derive(Eq, Show)
+pub struct ProjectPage {
+    pub projects: Vec<Project>
+    pub total: i64
+    pub page: i64
+}
+
+/// Tab badge counts for a project header.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TabCounts {
+    pub monitors: i64
+    pub heartbeats: i64
+    pub monitors_down: i64
+    pub heartbeats_down: i64
+    pub incidents: i64
+    pub tickets: i64
+    pub triage: i64
+    pub on_hold: i64
+}
+
+/// Monitor or heartbeat summary line matching Monita's Overview JSON shape.
+@derive(Eq, Show, std.Json)
+pub struct Summary {
+    pub total: i64
+    pub kind: str
+    pub text: str
+}
+
+/// One hourly bucket in a project pulse bar.
+@derive(Eq, Show, std.Json)
+pub struct Hour {
+    pub day: str
+    pub uptime: Option<f64>
+    pub downtime_s: i64
+}
+
+/// At-a-glance health summary for the project list.
+@derive(Eq, Show, std.Json)
+pub struct Pulse {
+    pub kind: str
+    pub monitors: Summary
+    pub heartbeats: Summary
+    pub incidents: i64
+    pub tickets: i64
+    pub hours: Vec<Hour>
+}
+
+/// Project overview payload returned by `/overview`.
+@derive(Show, std.Json)
+pub struct Overview {
+    pub monitors: Summary
+    pub heartbeats: Summary
+    pub triage: i64
+    pub incidents: Vec<arbo.server.incidents.IncidentRow>
+    pub active_keys: i64
+    pub chart: arbo.server.checks.chart.OverviewChart
+}
+
+/// Domain errors for project CRUD, settings, keys, allowlists, and pins.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidName
+    UnknownOwner
+    CannotOwn
+    LongDescription
+    Invalid { fields: Vec<(str, str)> }
+    BadIcon { message: str }
+    InvalidCidr { entry: str }
+    ConfirmMismatch
+    Full { message: str }
+    PinFull { name: str }
+    NotFound
+    Internal { message: str }
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidName => "Enter a name.",
+        .UnknownOwner => "Pick the owner from the list: yourself or an active tech lead.",
+        .CannotOwn => "Your account can no longer own projects.",
+        .LongDescription => "The description needs at most 280 characters.",
+        .Invalid { fields } => {
+            if fields.is_empty() {
+                "Fix the fields marked below."
+            } else {
+                fields[0].1.clone()
+            }
+        }
+        .BadIcon { message } => message.clone(),
+        .InvalidCidr { entry } => "Not a valid IP or CIDR: $entry",
+        .ConfirmMismatch => "Type the project's name exactly to delete it.",
+        .Full { message } => message.clone(),
+        .PinFull { name } => "${arbo.core.caps.PINS} projects are pinned, which is the most, so unpin one to pin $name.",
+        .NotFound => "This does not exist, or you cannot open it.",
+        .Internal { message } => message.clone(),
+    }
+}
+
+priv fn from_raw(move r: arbo.server.projects.store.RawProjectRow) -> Project {
+    Project {
+        id: r.id,
+        owner_id: r.owner_id,
+        owner_email: r.owner_email,
+        owner_active: r.owner_active != 0,
+        owner_avatar_at: r.owner_avatar_at,
+        name: r.name,
+        slug: r.slug,
+        ip_allowlist: r.ip_allowlist,
+        created_at: r.created_at,
+        description: r.description,
+        icon_at: r.icon_at,
+        pages: PublicPages {
+            incidents: r.show_incidents != 0,
+            known_issues: r.show_known_issues != 0,
+            report: r.show_report != 0,
+            changelog: r.show_changelog != 0,
+        },
+        indonesian: r.offer_indonesian != 0,
+        homepage_url: r.homepage_url,
+    }
+}
+
+priv fn from_raw_key(move r: arbo.server.projects.store.RawApiKeyRow) -> ApiKeyRow {
+    ApiKeyRow {
+        id: r.id,
+        name: r.name,
+        prefix: r.prefix,
+        scope: r.scope,
+        last_used_at: r.last_used_at,
+        revoked_at: r.revoked_at,
+        created_at: r.created_at,
+    }
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Internal { message: "random entropy unavailable" }
+    }
+    if raw.len() != 16 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let bytes: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    arbo.core.token.token_from_entropy(bytes)
+}
+
+priv fn homepage_ok(raw: str) -> Option<str> {
+    let u = std.text.trim(raw)
+    if arbo.core.security.valid_http_url(u) && u.len() <= 2000 && !arbo.core.security.has_userinfo(u) {
+        .Some(u)
+    } else {
+        .None
+    }
+}
+
+priv fn check_description(raw: str) -> Result<Option<str>, Error> {
+    let d = std.text.trim(raw)
+    if d.is_empty() {
+        .Ok(.None)
+    } else if std.text.char_count(d) > DESCRIPTION_MAX {
+        .Err(.LongDescription)
+    } else {
+        .Ok(.Some(d))
+    }
+}
+
+priv fn parse_icon(field: str) -> Result<Option<arbo.server.image.Image>, Error> {
+    try {
+        .Ok(arbo.server.image.parse(field)?)
+    } catch {
+        arbo.server.image.Error { message } => .Err(.BadIcon { message })
+    }
+}
+
+priv fn trim_trailing_dash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == 0 {
+        ""
+    } else {
+        let out = std.text.with_capacity(end)
+        out.push(s[0..end])
+        out
+    }
+}
+
+/// Builds `<slug>-<suffix>` (at most 40 bytes), falling back to `"project"` when `name` has no ASCII alphanumerics.
+pub fn slug_for(name: str, suffix: str) -> str {
+    let max_base = if SLUG_MAX > 1 + suffix.len() {
+        SLUG_MAX - 1 - suffix.len()
+    } else {
+        1
+    }
+    let lowered = std.text.lower(name)
+    let base = std.text.with_capacity(max_base)
+    for c: u32 in lowered.chars() {
+        if base.len() >= max_base {
+            break
+        }
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            base.push_byte(c.to_u8())
+        } else if !base.is_empty() && !base.ends_with("-") {
+            base.push_byte('-')
+        }
+    }
+    let trimmed = trim_trailing_dash(base)
+    let stem = if trimmed.is_empty() { "project" } else { trimmed }
+    "$stem-$suffix"
+}
+
+/// Returns whether `user` may view `project`.
+pub fn can_view(user: arbo.server.accounts.User, project: Project) -> bool {
+    match user.key {
+        .Some(k) => project.id == k.project_id,
+        .None => user.sees_all() || project.owner_id == user.id,
+    }
+}
+
+/// Lists eligible project owners: the acting super admin first, then active TLs.
+pub fn eligible_owners(acting: arbo.server.accounts.User) -> Vec<arbo.server.accounts.UserRow> needs { sql.Db } fails { sql.Error } {
+    let all = arbo.server.accounts.list_users()?
+    let first: Vec<arbo.server.accounts.UserRow> = []
+    let rest: Vec<arbo.server.accounts.UserRow> = []
+    for i in 0..all.len() {
+        let u = all[i].clone()
+        if u.id == acting.id {
+            first.push(u)
+        } else if u.role == "tl" && u.disabled_at is .None {
+            rest.push(u)
+        }
+    }
+    for i in 0..rest.len() {
+        first.push(rest[i].clone())
+    }
+    first
+}
+
+/// Finds an eligible owner id by email (ASCII case-insensitive).
+pub fn find_owner(acting: arbo.server.accounts.User, email_raw: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let needle = std.text.trim(email_raw)
+    let owners = eligible_owners(acting)?
+    for i in 0..owners.len() {
+        if std.text.eq_ignore_ascii_case(owners[i].email, needle) {
+            return .Some(owners[i].id)
+        }
+    }
+    .None
+}
+
+/// Returns the project identified by `slug` when `user` may view it, otherwise `NotFound`.
+pub fn find_for(user: arbo.server.accounts.User, slug: str) -> Project needs { sql.Db } fails { sql.Error, Error } {
+    let row = arbo.server.projects.store.find_by_slug(slug)?
+    let .Some(raw) = row else {
+        fail Error.NotFound
+    }
+    let project = from_raw(raw)
+    if can_view(user, project) {
+        project
+    } else {
+        fail Error.NotFound
+    }
+}
+
+/// Looks up a project by `slug` without permission checks (for public status pages and icons).
+pub fn find_public(slug: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.projects.store.find_by_slug(slug)? {
+        .Some(raw) => .Some(from_raw(raw)),
+        .None => .None,
+    }
+}
+
+/// Versioned public icon URL, or `None` when the project has no icon.
+pub fn public_icon_url(p: Project) -> Option<str> {
+    match p.icon_at {
+        .Some(v) => .Some("/api/ui/public/${p.slug}/icon?v=$v"),
+        .None => .None,
+    }
+}
+
+/// Versioned team icon URL, or `None` when the project has no icon.
+pub fn icon_url(p: Project) -> Option<str> {
+    match p.icon_at {
+        .Some(v) => .Some("/projects/${p.slug}/icon?v=$v"),
+        .None => .None,
+    }
+}
+
+/// Returns projects in id order after `last_id`, bounded by `limit`.
+pub fn after_id_tx(mut tx: sql.Tx, last_id: i64, limit: i64) -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.projects.store.after_id_tx(mut tx, last_id, limit)?
+    let out: Vec<Project> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(from_raw(rows[i].clone()))
+    }
+    out
+}
+
+/// Returns projects matching `ids` (capped at `caps.ACROSS_PAGE`).
+pub fn by_ids(ids: [i64]) -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.projects.store.by_ids(ids)?
+    let out: Vec<Project> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(from_raw(rows[i].clone()))
+    }
+    out
+}
+
+/// Returns whether `user_id` owns any project inside the caller's write transaction.
+pub fn owns_any_tx(mut tx: sql.Tx, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    arbo.server.projects.store.owns_any_tx(mut tx, user_id)?
+}
+
+/// Distinct emails that own at least one project.
+pub fn owner_emails() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    arbo.server.projects.store.owner_emails()?
+}
+
+priv fn checked_offset(page: i64, page_size: i64) -> (i64, i64) {
+    let safe_page = if page < 1 { 1i64 } else { page }
+    let safe_size = if page_size < 1 { 1i64 } else { page_size }
+    let step = safe_page - 1
+    let offset = std.i64.checked_mul(step, safe_size) catch {
+        std.Overflow { .. } => std.i64.MAX,
+    }
+    (safe_page, offset)
+}
+
+/// Returns one bounded page of projects visible to `user`.
+pub fn page_for(user: arbo.server.accounts.User, at: ListAt) -> ProjectPage needs { sql.Db } fails { sql.Error } {
+    let trimmed_q = std.text.lower(std.text.trim(at.q))
+    let q = arbo.core.token.prefix_of(trimmed_q, 100)
+    let ids_opt: Option<arbo.server.projects.store.Ids> = match at.state {
+        .All => .None,
+        _ => {
+            let (down, issue) = arbo.server.incidents.troubled_projects()?
+            match at.state {
+                .Down => .Some(.Only { ids: down }),
+                .Issue => .Some(.Only { ids: issue }),
+                .Up => {
+                    let both: Vec<i64> = Vec.with_capacity(down.len() + issue.len())
+                    for i in 0..down.len() {
+                        both.push(down[i])
+                    }
+                    for i in 0..issue.len() {
+                        both.push(issue[i])
+                    }
+                    .Some(.Not { ids: both })
+                }
+                .All => .None,
+            }
+        }
+    }
+    let owner_filter: Option<i64> = if user.sees_all() { .None } else { .Some(user.id) }
+    let f = arbo.server.projects.store.Filter {
+        owner_id: owner_filter,
+        q,
+        owner_email: std.text.trim(at.owner),
+        sort: sort_to_store(at.sort),
+        ids: ids_opt,
+        viewer: user.pin_owner(),
+    }
+    let (page, offset) = checked_offset(at.page, at.page_size)
+    let total = arbo.server.projects.store.count_matching(f)?
+    let raw_rows = arbo.server.projects.store.page_matching(f, at.page_size, offset)?
+    let projects: Vec<Project> = Vec.with_capacity(raw_rows.len())
+    for i in 0..raw_rows.len() {
+        projects.push(from_raw(raw_rows[i].clone()))
+    }
+    ProjectPage { projects, total, page }
+}
+
+/// Validates and creates a new project with up to 3 slug collision retries.
+pub fn create(
+    acting: arbo.server.accounts.User,
+    input: ProjectInput,
+    now: i64,
+) -> Project needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let name = std.text.trim(input.name)
+    let bad: Vec<(str, str)> = []
+    if name.is_empty() || std.text.char_count(name) > NAME_MAX {
+        bad.push(("name", "Enter a name of up to 80 characters."))
+    }
+    let hp_opt = homepage_ok(input.homepage_url)
+    if hp_opt is .None {
+        bad.push(("homepage_url", HOMEPAGE_HINT))
+    }
+    let desc_res = check_description(input.description)
+    if desc_res is .Err(_) {
+        bad.push(("description", "The description needs at most 280 characters."))
+    }
+    let icon_res = parse_icon(input.icon)
+    if icon_res is .Err(.BadIcon { message }) {
+        bad.push(("icon", message.clone()))
+    }
+    if !bad.is_empty() {
+        fail .Invalid { fields: bad }
+    }
+    let .Some(homepage_url) = hp_opt else {
+        fail .Invalid { fields: [("homepage_url", HOMEPAGE_HINT)] }
+    }
+    let .Ok(description) = desc_res else {
+        fail .LongDescription
+    }
+    let .Ok(icon) = icon_res else {
+        fail .BadIcon { message: "Use a PNG or WebP picture." }
+    }
+    let owner = if acting.is_admin() && !std.text.trim(input.owner_email).is_empty() {
+        match find_owner(acting, input.owner_email)? {
+            .Some(id) => id,
+            .None => fail .UnknownOwner,
+        }
+    } else {
+        acting.id
+    }
+    let slugs: Vec<str> = Vec.with_capacity(3)
+    for _ in 0..3 {
+        let suffix = arbo.core.token.prefix_of(random_token()?, SLUG_SUFFIX_LEN)
+        slugs.push(slug_for(name, suffix))
+    }
+    let res: Result<str, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<str, Error> {
+        if owner != acting.id && !arbo.server.projects.store.is_active_tl_tx(mut tx, owner)? {
+            return .Err(.UnknownOwner)
+        }
+        if owner == acting.id && !arbo.server.projects.store.can_own_projects_tx(mut tx, owner)? {
+            return .Err(.CannotOwn)
+        }
+        for i in 0..slugs.len() {
+            let candidate = slugs[i].clone()
+            if arbo.server.projects.store.find_by_slug_tx(mut tx, candidate)? is .None {
+                let id = arbo.server.projects.store.insert_project_tx(
+                    mut tx,
+                    owner,
+                    name,
+                    candidate,
+                    description.clone(),
+                    homepage_url,
+                )?
+                if icon is .Some(img) {
+                    arbo.server.projects.store.set_icon_tx(mut tx, id, img.mime, img.data.clone(), now)?
+                }
+                arbo.server.notify.create_alerts_tx(mut tx, id)?
+                return .Ok(candidate)
+            }
+        }
+        .Err(.Internal { message: "three random slugs were taken" })
+    })?
+    let slug = match res {
+        .Ok(s) => s,
+        .Err(err) => fail err,
+    }
+    match arbo.server.projects.store.find_by_slug(slug)? {
+        .Some(raw) => from_raw(raw),
+        .None => fail Error.Internal { message: "project vanished after insert" },
+    }
+}
+
+/// Updates a project's description, homepage URL, and icon (a new icon overrides `remove_icon`).
+pub fn update_profile(
+    project_id: i64,
+    input: ProfileInput,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let bad: Vec<(str, str)> = []
+    let desc_res = check_description(input.description)
+    if desc_res is .Err(_) {
+        bad.push(("description", "The description needs at most 280 characters."))
+    }
+    let hp_opt = homepage_ok(input.homepage_url)
+    if hp_opt is .None {
+        bad.push(("homepage_url", HOMEPAGE_HINT))
+    }
+    let icon_res = parse_icon(input.icon)
+    if icon_res is .Err(.BadIcon { message }) {
+        bad.push(("icon", message.clone()))
+    }
+    if !bad.is_empty() {
+        fail .Invalid { fields: bad }
+    }
+    let .Ok(description) = desc_res else {
+        fail .LongDescription
+    }
+    let .Some(homepage_url) = hp_opt else {
+        fail .Invalid { fields: [("homepage_url", HOMEPAGE_HINT)] }
+    }
+    let .Ok(icon) = icon_res else {
+        fail .BadIcon { message: "Use a PNG or WebP picture." }
+    }
+    let remove = input.remove_icon == "on"
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.projects.store.set_description_tx(mut tx, project_id, description, homepage_url, now)?
+        match icon {
+            .Some(img) => arbo.server.projects.store.set_icon_tx(mut tx, project_id, img.mime, img.data, now)?,
+            .None => {
+                if remove {
+                    arbo.server.projects.store.remove_icon_tx(mut tx, project_id, now)?
+                }
+            }
+        }
+    })?
+}
+
+/// Reads the stored icon MIME type and bytes for `project_id`.
+pub fn icon(project_id: i64) -> Option<Icon> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.projects.store.icon(project_id)? {
+        .Some(raw) => .Some(Icon { mime: raw.mime, data: raw.data }),
+        .None => .None,
+    }
+}
+
+/// Reassigns `project_id` to an active TL or the acting super admin; anyone else fails with `NotFound`.
+pub fn reassign(
+    project_id: i64,
+    new_owner: i64,
+    acting: arbo.server.accounts.User,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let done = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if new_owner != acting.id && !arbo.server.projects.store.is_active_tl_tx(mut tx, new_owner)? {
+            return false
+        }
+        arbo.server.projects.store.set_owner_tx(mut tx, project_id, new_owner, now)?
+        true
+    })?
+    if !done {
+        fail Error.NotFound
+    }
+}
+
+/// Deletes a project when `confirm` matches the project's exact name (trimmed).
+pub fn delete(project: Project, confirm: str) needs { sql.Db } fails { sql.Error, Error } {
+    if std.text.trim(confirm) != project.name {
+        fail .ConfirmMismatch
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        let sources = arbo.server.checks.forget_project_tx(mut tx, project.id)?
+        arbo.server.incidents.forget_sources_tx(mut tx, sources.view_of())?
+        arbo.server.projects.store.delete_project_tx(mut tx, project.id)?
+    })?
+}
+
+/// Creates a scoped API key (`ak_...`) up to `caps.KEYS_PER_PROJECT`, returning the raw key once.
+pub fn create_key(
+    project_id: i64,
+    name_raw: str,
+    scope: KeyScope,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let name = std.text.trim(name_raw)
+    if name.is_empty() || std.text.char_count(name) > KEY_NAME_MAX {
+        fail .InvalidName
+    }
+    let raw = "$KEY_PREFIX${random_token()?}"
+    let hash = arbo.core.token.hash(raw)
+    let prefix = arbo.core.token.prefix_of(raw, KEY_PREFIX_LEN)
+    let scope_str = KeyScope.as_str(scope)
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if arbo.server.projects.store.count_live_keys_tx(mut tx, project_id)? >= arbo.core.caps.KEYS_PER_PROJECT {
+            return .Err(.Full {
+                message: "A project holds ${arbo.core.caps.KEYS_PER_PROJECT} live keys at most, so revoke one first.",
+            })
+        }
+        arbo.server.projects.store.insert_key_tx(mut tx, arbo.server.projects.store.NewKeyRow {
+            project_id,
+            name,
+            hash,
+            prefix,
+            scope: scope_str,
+        })?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+    raw
+}
+
+/// Lists live and revoked API keys for `project_id` (capped at `2 * KEYS_PER_PROJECT`).
+pub fn list_keys(project_id: i64) -> Vec<ApiKeyRow> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.projects.store.list_keys(project_id)?
+    let out: Vec<ApiKeyRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(from_raw_key(rows[i].clone()))
+    }
+    out
+}
+
+/// Revokes an API key belonging to `project_id`.
+pub fn revoke_key(project_id: i64, key_id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.projects.store.revoke_key_tx(mut tx, project_id, key_id, now)?
+    })?
+}
+
+/// Updates which optional public tabs appear on the project's status page.
+pub fn set_pages(project_id: i64, pages: PublicPages, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.projects.store.set_pages_tx(
+            mut tx,
+            project_id,
+            arbo.server.projects.store.PageFlags {
+                incidents: pages.incidents,
+                known_issues: pages.known_issues,
+                report: pages.report,
+                changelog: pages.changelog,
+            },
+            now,
+        )?
+    })?
+}
+
+/// Enables or disables the Indonesian language option on public pages.
+pub fn set_indonesian(project_id: i64, on: bool, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.projects.store.set_indonesian_tx(mut tx, project_id, on, now)?
+    })?
+}
+
+/// Normalizes and saves the project's API key IP allowlist (empty turns it off).
+pub fn set_allowlist(project_id: i64, raw: str, now: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let normalized = match arbo.server.projects.allowlist.normalize(raw) {
+        .Ok(list) => list,
+        .Err(entry) => fail .InvalidCidr { entry },
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.projects.store.set_allowlist_tx(mut tx, project_id, normalized, now)?
+    })?
+}
+
+/// Pins or unpins `project` for `user_id`, enforcing `caps.PINS` inside the write transaction.
+pub fn pin_set(user_id: i64, project: Project, on: bool, now: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let done = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if !on {
+            arbo.server.projects.store.pin_remove_tx(mut tx, user_id, project.id)?
+            return true
+        }
+        if !arbo.server.projects.store.pin_has_tx(mut tx, user_id, project.id)?
+            && arbo.server.projects.store.pin_count_tx(mut tx, user_id)? >= arbo.core.caps.PINS
+        {
+            return false
+        }
+        arbo.server.projects.store.pin_add_tx(mut tx, user_id, project.id, now)?
+        true
+    })?
+    if !done {
+        fail Error.PinFull { name: project.name.clone() }
+    }
+}
+
+/// Returns up to `caps.PINS` pinned project ids for `viewer` (empty for API keys).
+pub fn pin_ids(viewer: Option<i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    match viewer {
+        .Some(user_id) => arbo.server.projects.store.pin_ids(user_id)?,
+        .None => [],
+    }
+}
+
+priv fn to_summary(move s: arbo.server.checks.series.SourceSummary) -> Summary {
+    Summary {
+        total: s.total,
+        kind: s.kind,
+        text: s.text,
+    }
+}
+
+priv fn pulse_hours(
+    spans: [(i64, i64)],
+    watched: [(i64, i64)],
+    now: i64,
+    off: i64,
+) -> Vec<Hour> {
+    let shifted = std.i64.saturating_add(now, std.i64.saturating_mul(off, 60))
+    let rem = std.i64.rem_floor(shifted, 3600)
+    let current = std.i64.saturating_sub(std.i64.saturating_sub(shifted, rem), std.i64.saturating_mul(off, 60))
+    let out: Vec<Hour> = Vec.with_capacity(PULSE_HOURS.to_u64())
+    for i in 0..PULSE_HOURS {
+        let back = (PULSE_HOURS - 1 - i) * 3600
+        let lo = std.i64.saturating_sub(current, back)
+        let hi_raw = std.i64.saturating_add(lo, 3600)
+        let hi = if hi_raw < now { hi_raw } else { now }
+        let down: i64 = 0
+        for j in 0..spans.len() {
+            let sp = spans[j]
+            let s = if sp.0 > lo { sp.0 } else { lo }
+            let e = if sp.1 < hi { sp.1 } else { hi }
+            let ov = std.i64.saturating_sub(e, s)
+            if ov > 0 {
+                down = std.i64.saturating_add(down, ov)
+            }
+        }
+        let span: i64 = 0
+        for j in 0..watched.len() {
+            let wt = watched[j]
+            let s = if wt.0 > lo { wt.0 } else { lo }
+            let e = if wt.1 < hi { wt.1 } else { hi }
+            let ov = std.i64.saturating_sub(e, s)
+            if ov > 0 {
+                span = std.i64.saturating_add(span, ov)
+            }
+        }
+        let uptime: Option<f64> = if span > 0 {
+            let clamped = if down < span { down } else { span }
+            let pct = 10_000.0 * (1.0 - std.i64.to_f64(clamped) / std.i64.to_f64(span))
+            .Some(std.f64.round(pct) / 100.0)
+        } else {
+            .None
+        }
+        let stamp = arbo.core.time.local(lo, off)
+        let hhmm = if stamp.len() >= 16 { stamp[11..16].clone() } else { "00:00" }
+        out.push(Hour {
+            day: hhmm,
+            uptime,
+            downtime_s: down,
+        })
+    }
+    out
+}
+
+priv fn contains_item(items: [arbo.server.incidents.ItemRef], target: arbo.server.incidents.ItemRef) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Project tab counts with live monitor, heartbeat, down, on-hold, and open incident totals.
+pub fn tab_counts(project_id: i64, now: i64) -> TabCounts needs { sql.Db } fails { sql.Error } {
+    let (monitors, heartbeats) = arbo.server.checks.counts(project_id)?
+    let states = arbo.server.incidents.team_states_for(project_id, now)?
+    let mon_list = arbo.server.checks.list_monitors(project_id)?
+    let hb_list = arbo.server.checks.list_heartbeats(project_id)?
+    let monitors_down: i64 = 0
+    let heartbeats_down: i64 = 0
+    let held: Vec<arbo.server.incidents.ItemRef> = []
+    for i in 0..mon_list.len() {
+        let m = mon_list[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+        let st = states.get_cloned(key)
+        if st is .Some(.Down) {
+            monitors_down += 1
+        }
+        if m.paused_at is .Some(_) || st is .Some(.Maintenance) {
+            if !contains_item(held.view_of(), key) {
+                held.push(key)
+            }
+        }
+    }
+    for i in 0..hb_list.len() {
+        let h = hb_list[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+        let st = states.get_cloned(key)
+        if st is .Some(.Down) {
+            heartbeats_down += 1
+        }
+        if h.paused_at is .Some(_) || st is .Some(.Maintenance) {
+            if !contains_item(held.view_of(), key) {
+                held.push(key)
+            }
+        }
+    }
+    let incidents = arbo.server.incidents.open_count(project_id)?
+    let tickets = arbo.server.tickets.open_count(project_id)?
+    let triage = arbo.server.tickets.triage_count(project_id)?
+    TabCounts {
+        monitors,
+        heartbeats,
+        monitors_down,
+        heartbeats_down,
+        incidents,
+        tickets,
+        triage,
+        on_hold: held.len().to_i64(),
+    }
+}
+
+priv fn pulse_rank(k: str) -> u8 {
+    if k == "down" {
+        4
+    } else if k == "issue" {
+        3
+    } else if k == "maintenance" {
+        2
+    } else if k == "up" {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn worse_pulse_kind(a: str, b: str) -> str {
+    if pulse_rank(b) > pulse_rank(a) { b.clone() } else { a.clone() }
+}
+
+/// Project state for the compact grid, derived from monitors and heartbeats.
+pub fn state(project_id: i64, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let (m_sum, b_sum) = arbo.server.checks.series.summaries(project_id, now)?
+    worse_pulse_kind(m_sum.kind, b_sum.kind)
+}
+
+/// Project pulse for the list view with live summaries, incident count, and hourly bars.
+pub fn pulse(project_id: i64, now: i64, off: i64) -> Pulse needs { sql.Db } fails { sql.Error } {
+    let (m_sum, b_sum) = arbo.server.checks.series.summaries(project_id, now)?
+    let kind = worse_pulse_kind(m_sum.kind, b_sum.kind)
+    let since = std.i64.saturating_sub(now, PULSE_HOURS * 3600)
+    let intervals = arbo.server.incidents.history_intervals(project_id, since, now)?
+    let monitors = arbo.server.checks.list_monitors(project_id)?
+    let beats = arbo.server.checks.list_heartbeats(project_id)?
+    let spans: Vec<(i64, i64)> = []
+    for i in 0..monitors.len() {
+        let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: monitors[i].id }
+        if intervals.get_view(key) is .Some(list) {
+            for j in 0..list.len() {
+                spans.push((list[j].start, list[j].end))
+            }
+        }
+    }
+    for i in 0..beats.len() {
+        let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: beats[i].id }
+        if intervals.get_view(key) is .Some(list) {
+            for j in 0..list.len() {
+                spans.push((list[j].start, list[j].end))
+            }
+        }
+    }
+    let watched: Vec<(i64, i64)> = Vec.with_capacity(m_sum.watched.len() + b_sum.watched.len())
+    for i in 0..m_sum.watched.len() {
+        watched.push(m_sum.watched[i])
+    }
+    for i in 0..b_sum.watched.len() {
+        watched.push(b_sum.watched[i])
+    }
+    let incidents = arbo.server.incidents.open_count(project_id)?
+    let tickets = arbo.server.tickets.open_count(project_id)?
+    Pulse {
+        kind,
+        monitors: to_summary(m_sum),
+        heartbeats: to_summary(b_sum),
+        incidents,
+        tickets,
+        hours: pulse_hours(spans.view_of(), watched.view_of(), now, off),
+    }
+}
+
+/// Project overview combining live active key count, summaries, open incidents, and 24-hour chart.
+pub fn overview(
+    project_id: i64,
+    viewer: Option<i64>,
+    now: i64,
+    off: i64,
+) -> Overview needs { sql.Db } fails { sql.Error } {
+    let keys = list_keys(project_id)?
+    let active_keys: i64 = 0
+    for i in 0..keys.len() {
+        if keys[i].revoked_at is .None {
+            active_keys += 1
+        }
+    }
+    let (m_sum, b_sum) = arbo.server.checks.series.summaries(project_id, now)?
+    let all_open = arbo.server.incidents.list(project_id, .Some(true), .None, .None)?
+    let shown: Vec<arbo.server.incidents.IncidentRow> = []
+    let cap = if all_open.len() < 5 { all_open.len() } else { 5u64 }
+    for i in 0..cap {
+        shown.push(all_open[i].clone())
+    }
+    let chart = arbo.server.checks.series.project_overview_chart(project_id, viewer, now, off)?
+    let triage = arbo.server.tickets.triage_count(project_id)?
+    Overview {
+        monitors: to_summary(m_sum),
+        heartbeats: to_summary(b_sum),
+        triage,
+        incidents: shown,
+        active_keys,
+        chart,
+    }
+}

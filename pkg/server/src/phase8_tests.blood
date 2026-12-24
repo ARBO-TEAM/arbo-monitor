@@ -1,0 +1,921 @@
+namespace arbo.server.app
+
+priv const P8_BASE: str = "http://localhost:7488"
+priv const P8_NOW: i64 = 1_795_428_000
+priv const P8_WIB: i64 = 420
+
+priv fn p8_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P8SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(8800)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p8_next_seed(state), n)
+    }
+}
+
+priv layer P8FixedClock: std.sys.Clock {
+    fn now() -> u64 {
+        P8_NOW.to_u64() * 1_000_000_000
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: P8_NOW * 1_000_000_000 }
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0
+    }
+
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+    }
+}
+
+priv fn p8_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7488,
+        base_url: P8_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@example.test>",
+        ping_url: .None,
+        telegram_api: "http://tg.test",
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p8_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [8, 1, 8, 2, 8, 3, 8, 4, 8, 5, 8, 6, 8, 7, 8, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p8_cookie(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn p8_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn p8_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P8_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", P8_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p8_probe_req(method: http.Method, path: str, token: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P8_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_ct = if method is .Post {
+        base.with_header("Content-Type", "application/json")?
+    } else {
+        base
+    }
+    let with_auth = if token.is_empty() {
+        with_ct
+    } else {
+        with_ct.with_header("Authorization", "Bearer $token")?
+    }
+    if body.is_empty() {
+        with_auth
+    } else {
+        with_auth.with_text_body(body)
+    }
+}
+
+priv fn p8_login(email: str, password: str) -> str needs { http.Call } fails { http.InvalidHeader, http.ClientError } {
+    let res = http.Call.execute(p8_req(.Post, "/api/ui/login", "", "{\"email\":\"$email\",\"password\":\"$password\"}")?)?
+    assert res.status == 204
+    p8_cookie(res)
+}
+
+priv fn p8_invite_and_login(
+    admin: str,
+    email: str,
+    role: str,
+    password: str,
+) -> str needs { http.Call } fails { http.InvalidHeader, http.ClientError, std.json.Bad } {
+    let inv = http.Call.execute(p8_req(.Post, "/api/ui/admin/users", admin, "{\"email\":\"$email\",\"role\":\"$role\"}")?)?
+    assert inv.status == 201
+    let inv_url = std.json.Cursor.new(inv.body.view_of()).field("data")?.field("link")?.as_str()?
+    let pair = std.text.rsplit_once(inv_url, "/") catch {
+        NotFound { .. } => std.text.Pair { before: "", after: "" }
+    }
+    let tok = pair.after
+    let acc = http.Call.execute(p8_req(.Post, "/api/ui/invites/$tok", "", "{\"password\":\"$password\",\"password_confirm\":\"$password\"}")?)?
+    assert acc.status == 204
+    p8_login(email, password)?
+}
+
+priv fn p8_data_i64(body: [u8], field: str) -> i64 fails { std.json.Bad } {
+    std.json.Cursor.new(body).field("data")?.field(field)?.as_i64()?
+}
+
+priv fn p8_data_u64(body: [u8], field: str) -> u64 fails { std.json.Bad } {
+    std.json.Cursor.new(body).field("data")?.field(field)?.as_i64()?.to_u64()
+}
+
+priv fn p8_data_str(body: [u8], field: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(body).field("data")?.field(field)?.as_str()?
+}
+
+priv fn p8_find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(from)
+    }
+    if from + needle.len() > haystack.len() {
+        return .None
+    }
+    let last = haystack.len() - needle.len()
+    for i in from..=last {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn p8_rfind_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return .None
+    }
+    let i = haystack.len() - needle.len()
+    loop {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        if i == 0 {
+            return .None
+        }
+        i = i - 1
+    }
+}
+
+priv fn p8_starts_with_bytes(haystack: [u8], offset: u64, prefix: [u8]) -> bool {
+    if offset + prefix.len() > haystack.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if haystack[offset + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn p8_parse_dec(bytes: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > bytes.len() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..len {
+        let b = bytes[start + i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn p8_pdf_inflate_all(pdf: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    let marker = std.bytes.of_str(">>\nstream\n")
+    let end_marker = std.bytes.of_str("\nendstream")
+    loop {
+        let .Some(idx) = p8_find_bytes(pdf, marker.view_of(), at) else {
+            break
+        }
+        let start = idx + marker.len()
+        let .Some(end_idx) = p8_find_bytes(pdf, end_marker.view_of(), start) else {
+            assert false
+            break
+        }
+        let inflated = std.compress.deflate.inflate_zlib(
+            pdf[start..end_idx],
+            std.compress.deflate.Options.default(),
+        ) catch {
+            _ => {
+                assert false
+                break
+            }
+        }
+        out.push(std.text.from_utf8_lossy(inflated.view_of()))
+        at = end_idx + end_marker.len()
+    }
+    out
+}
+
+priv fn p8_assert_valid_pdf(pdf: [u8]) -> str {
+    assert p8_starts_with_bytes(pdf, 0, std.bytes.of_str("%PDF-1.4\n").view_of())
+    assert p8_starts_with_bytes(pdf, pdf.len() - 6, std.bytes.of_str("%%EOF\n").view_of())
+    assert p8_find_bytes(pdf, std.bytes.of_str("/Producer (ARBO)").view_of(), 0) is .Some(_)
+    let .Some(sx_at) = p8_rfind_bytes(pdf, std.bytes.of_str("startxref\n").view_of()) else {
+        assert false
+        return ""
+    }
+    let num_start = sx_at + 10
+    let .Some(num_end) = p8_find_bytes(pdf, std.bytes.of_str("\n").view_of(), num_start) else {
+        assert false
+        return ""
+    }
+    let .Some(xref_off) = p8_parse_dec(pdf, num_start, num_end - num_start) else {
+        assert false
+        return ""
+    }
+    let xref_prefix = std.bytes.of_str("xref\n0 ")
+    assert p8_starts_with_bytes(pdf, xref_off, xref_prefix.view_of())
+    let count_start = xref_off + xref_prefix.len()
+    let .Some(count_end) = p8_find_bytes(pdf, std.bytes.of_str("\n").view_of(), count_start) else {
+        assert false
+        return ""
+    }
+    let .Some(table_size) = p8_parse_dec(pdf, count_start, count_end - count_start) else {
+        assert false
+        return ""
+    }
+    let first_free = std.bytes.of_str("0000000000 65535 f \n")
+    let row_pos = count_end + 1
+    assert p8_starts_with_bytes(pdf, row_pos, first_free.view_of())
+    let obj_pos = row_pos + first_free.len()
+    for i in 1u64..table_size {
+        let .Some(obj_off) = p8_parse_dec(pdf, obj_pos + (i - 1) * 20, 10) else {
+            assert false
+            return ""
+        }
+        let header = std.bytes.of_str("$i 0 obj\n")
+        assert p8_starts_with_bytes(pdf, obj_off, header.view_of())
+    }
+    p8_pdf_inflate_all(pdf)
+}
+
+priv fn p8_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    let lim = hay.len() - needle.len()
+    while pos <= lim {
+        let matched = for j in 0..needle.len() {
+            if hay.byte(pos + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            count = count + 1
+            pos = pos + needle.len()
+        } else {
+            pos = pos + 1
+        }
+    }
+    count
+}
+
+priv fn p8_repeat(unit: str, n: u64) -> str {
+    let out = std.text.with_capacity(unit.len() * n)
+    for _ in 0..n {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn p8_create_monitor_input(name: str, url: str, quorum: i64, locs: [i64]) -> arbo.server.checks.input.MonitorInput {
+    let loc_vec: Vec<i64> = []
+    for i in 0..locs.len() {
+        loc_vec.push(locs[i])
+    }
+    let base = arbo.server.checks.input.MonitorInput.defaults()
+    arbo.server.checks.input.MonitorInput {
+        name: name.clone(),
+        kind: "http",
+        url: url.clone(),
+        interval_s: 60,
+        timeout_ms: 10_000,
+        expected_status: "2xx",
+        severity: "critical",
+        fails_to_open: 1,
+        quorum,
+        location_ids: loc_vec,
+        ..base
+    }
+}
+
+priv fn p8_make_fail(at: i64, err: str) -> arbo.server.checks.probe.CheckResult {
+    arbo.server.checks.probe.CheckResult {
+        checked_at: at,
+        ok: false,
+        status_code: .Some(500u16),
+        latency_ms: 120,
+        error: .Some(err.clone()),
+        cert_expires_at: .None,
+    }
+}
+
+priv fn p8_make_ok(at: i64) -> arbo.server.checks.probe.CheckResult {
+    arbo.server.checks.probe.CheckResult {
+        checked_at: at,
+        ok: true,
+        status_code: .Some(200u16),
+        latency_ms: 40,
+        error: .None,
+        cert_expires_at: .None,
+    }
+}
+
+test "locations enforce cap 10, al_ 9-char prefix, stale open_claims reset, quorum 2, and deleted monitor skip" {
+    provide { P8FixedClock, P8SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let admin_user = arbo.server.accounts.create_super_admin("admin@arbo.test", "StrongPassw0rd!", P8_NOW)?
+        let proj = arbo.server.projects.create(
+            admin_user,
+            arbo.server.projects.ProjectInput {
+                name: "Quorum App",
+                owner_email: "admin@arbo.test",
+                description: "",
+                homepage_url: "https://quorum.example",
+                icon: "",
+            },
+            P8_NOW,
+        )?
+        let pid = proj.id
+
+        let created = arbo.server.checks.locations.create("Singapore", P8_NOW)?
+        let .Ok((loc_id, loc_tok)) = created else {
+            assert false
+            return
+        }
+        assert loc_tok.starts_with("al_")
+        assert arbo.server.checks.locations.create("Singapore", P8_NOW)? is .Err(.Taken)
+        assert arbo.server.checks.locations.create("   ", P8_NOW)? is .Err(.BadName)
+
+        let listed = arbo.server.checks.locations.list()?
+        assert listed.len() == 1
+        assert listed[0].token_prefix == arbo.core.token.prefix_of(loc_tok, 9)
+        assert listed[0].token_prefix.len() == 9
+
+        assert arbo.server.checks.locations.authenticate(loc_tok)? is .Some(_)
+        let .Some(rotated) = arbo.server.checks.locations.rotate(loc_id)? else {
+            assert false
+            return
+        }
+        assert rotated.starts_with("al_")
+        assert arbo.server.checks.locations.authenticate(loc_tok)? is .None
+        assert arbo.server.checks.locations.authenticate(rotated)? is .Some(_)
+
+        // Fill remaining 9 slots to hit caps.LOCATIONS = 10.
+        for i in 1..10 {
+            let r = arbo.server.checks.locations.create("Region $i", P8_NOW)?
+            assert r is .Ok(_)
+        }
+        assert arbo.server.checks.locations.create("Overflow", P8_NOW)? is .Err(.Full)
+
+        // Create a monitor with quorum = 2 across local + Singapore.
+        let m_input = p8_create_monitor_input("API", "https://api.example.test/health", 2, [loc_id])
+        let .Done { id: mid } = arbo.server.checks.create_monitor(pid, m_input, P8_NOW)? else {
+            assert false
+            return
+        }
+        let .Some(mon) = arbo.server.checks.find_monitor(pid, mid)? else {
+            assert false
+            return
+        }
+        assert mon.located == 1
+        assert mon.quorum == 2
+
+        // Force claim due and test open_claims <= 2 stale reset.
+        let _ = sql"UPDATE monitor_locations SET next_check_at = $P8_NOW WHERE monitor_id = $mid AND location_id = $loc_id".exec()?
+        let jobs1 = arbo.server.checks.locations.claim_work(loc_id, .None, 10, P8_NOW)?
+        assert jobs1.len() == 1
+        assert sql"SELECT open_claims FROM monitor_locations WHERE monitor_id = $mid AND location_id = $loc_id".scalar<i64>()? == 1
+
+        // Claim twice more without answering (still fresh -> capped at 2).
+        let _ = sql"UPDATE monitor_locations SET next_check_at = $P8_NOW + 60 WHERE monitor_id = $mid AND location_id = $loc_id".exec()?
+        let jobs2 = arbo.server.checks.locations.claim_work(loc_id, .None, 10, P8_NOW + 60)?
+        assert jobs2.len() == 1
+        assert sql"SELECT open_claims FROM monitor_locations WHERE monitor_id = $mid AND location_id = $loc_id".scalar<i64>()? == 2
+        let jobs3 = arbo.server.checks.locations.claim_work(loc_id, .None, 10, P8_NOW + 120)?
+        assert jobs3.len() == 1
+        assert sql"SELECT open_claims FROM monitor_locations WHERE monitor_id = $mid AND location_id = $loc_id".scalar<i64>()? == 2
+
+        // After stale window (> 2*60 + 10 + 30 = 160s), stale count resets to 1.
+        let t_stale = P8_NOW + 400
+        let stale_jobs = arbo.server.checks.locations.claim_work(loc_id, .None, 10, t_stale)?
+        assert stale_jobs.len() == 1
+        assert sql"SELECT open_claims FROM monitor_locations WHERE monitor_id = $mid AND location_id = $loc_id".scalar<i64>()? == 1
+
+        // Record remote OK + local fail at t_stale -> quorum 2 keeps monitor UP.
+        let (stored_ok, skipped_ok) = arbo.server.checks.locations.post_results(
+            loc_id,
+            [arbo.server.checks.locations.Reported { monitor_id: mid, ok: true, status_code: .Some(200u16), latency_ms: 50, error: .None }],
+            t_stale,
+        )?
+        assert stored_ok == 1 && skipped_ok == 0
+        arbo.server.checks.record_check(mon, p8_make_fail(t_stale, "Local 500"), P8_BASE)?
+        assert arbo.server.incidents.open_count(pid)? == 0
+
+        // Claim again, post remote fail, then local fail -> 2 of 2 failed opens outage!
+        let _ = sql"UPDATE monitor_locations SET next_check_at = $t_stale + 60 WHERE monitor_id = $mid AND location_id = $loc_id".exec()?
+        let _ = arbo.server.checks.locations.claim_work(loc_id, .None, 10, t_stale + 60)?
+        let (stored_f, _) = arbo.server.checks.locations.post_results(
+            loc_id,
+            [arbo.server.checks.locations.Reported { monitor_id: mid, ok: false, status_code: .Some(502u16), latency_ms: 80, error: .Some("Remote 502") }],
+            t_stale + 60,
+        )?
+        assert stored_f == 1
+        arbo.server.checks.record_check(mon, p8_make_fail(t_stale + 60, "Local 500"), P8_BASE)?
+        assert arbo.server.incidents.open_count(pid)? == 1
+
+        // Stale remote location (> 2*60 + 30 = 150s old) auto-degrades quorum to 1 even if remote was OK.
+        let _ = sql"UPDATE monitor_locations SET next_check_at = $t_stale + 120 WHERE monitor_id = $mid AND location_id = $loc_id".exec()?
+        let _ = arbo.server.checks.locations.claim_work(loc_id, .None, 10, t_stale + 120)?
+        let _ = arbo.server.checks.locations.post_results(
+            loc_id,
+            [arbo.server.checks.locations.Reported { monitor_id: mid, ok: true, status_code: .Some(200u16), latency_ms: 20, error: .None }],
+            t_stale + 120,
+        )?
+        arbo.server.checks.record_check(mon, p8_make_ok(t_stale + 120), P8_BASE)?
+        assert arbo.server.incidents.open_count(pid)? == 0
+
+        let t_later = t_stale + 400
+        arbo.server.checks.record_check(mon, p8_make_fail(t_later, "Solo local fail"), P8_BASE)?
+        assert arbo.server.incidents.open_count(pid)? == 1
+
+        // Deleting a monitor before probe posts results skips it cleanly.
+        let m2_in = p8_create_monitor_input("Temp", "https://temp.example.test", 1, [loc_id])
+        let .Done { id: m2_id } = arbo.server.checks.create_monitor(pid, m2_in, t_later)? else {
+            assert false
+            return
+        }
+        let _ = sql"UPDATE monitor_locations SET next_check_at = $t_later WHERE monitor_id = $m2_id AND location_id = $loc_id".exec()?
+        let temp_jobs = arbo.server.checks.locations.claim_work(loc_id, .None, 10, t_later)?
+        let claimed_m2 = for i in 0..temp_jobs.len() {
+            if temp_jobs[i].monitor_id == m2_id {
+                break true
+            }
+        } else {
+            false
+        }
+        assert claimed_m2
+        assert arbo.server.checks.delete_monitor(pid, m2_id, t_later, P8_BASE)?
+        let (st_del, sk_del) = arbo.server.checks.locations.post_results(
+            loc_id,
+            [arbo.server.checks.locations.Reported { monitor_id: m2_id, ok: true, status_code: .Some(200u16), latency_ms: 10, error: .None }],
+            t_later,
+        )?
+        assert st_del == 0 && sk_del == 1
+
+        // Deleting the location clamps monitor quorum back to 1.
+        assert arbo.server.checks.locations.delete(loc_id)?
+        let .Some(mon_after) = arbo.server.checks.find_monitor(pid, mid)? else {
+            assert false
+            return
+        }
+        assert mon_after.quorum == 1
+        assert mon_after.located == 0
+    }
+}
+
+test "probe HTTP routes, admin locations RBAC, check-options, monitor places, and cli_probe parser" {
+    provide { P8FixedClock, P8SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@arbo.test", "StrongPassw0rd!", P8_NOW)?
+        let state = arbo.server.state.AppState.new(p8_config(), p8_sip_key())
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.Memory,
+            arbo.server.storage.BlobStore.Memory,
+            std.sys.Fs.Empty,
+            ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin = p8_login("admin@arbo.test", "StrongPassw0rd!")?
+            let sup = p8_invite_and_login(admin, "sup@arbo.test", "supervisor", "SupStrongPass1!")?
+
+            let create_loc = http.Call.execute(p8_req(.Post, "/api/ui/admin/locations", admin, "{\"name\":\"Jakarta\"}")?)?
+            assert create_loc.status == 201
+            let loc_id = p8_data_i64(create_loc.body.view_of(), "id")?
+            let loc_tok = p8_data_str(create_loc.body.view_of(), "token")?
+            assert loc_tok.starts_with("al_")
+
+            assert http.Call.execute(p8_req(.Get, "/api/ui/admin/locations", sup, "")?)?.status == 200
+            assert http.Call.execute(p8_req(.Post, "/api/ui/admin/locations", sup, "{\"name\":\"Blocked\"}")?)?.status == 403
+            assert http.Call.execute(p8_req(.Post, "/api/ui/admin/locations/$loc_id/token", sup, "")?)?.status == 403
+            assert http.Call.execute(p8_req(.Delete, "/api/ui/admin/locations/$loc_id", sup, "")?)?.status == 403
+
+            let proj_res = http.Call.execute(p8_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Probe Test\",\"homepage_url\":\"https://probe.example\"}")?)?
+            let slug = p8_data_str(proj_res.body.view_of(), "slug")?
+            let opts_txt = p8_body(http.Call.execute(p8_req(.Get, "/api/ui/check-options", admin, "")?)?)?
+            assert opts_txt.contains("Jakarta")
+
+            let sys_txt = p8_body(http.Call.execute(p8_req(.Get, "/api/ui/admin/system", admin, "")?)?)?
+            assert sys_txt.contains("Remote probe locations")
+
+            let mon_res = http.Call.execute(p8_req(
+                .Post,
+                "/api/ui/projects/$slug/monitors",
+                admin,
+                "{\"name\":\"Web\",\"kind\":\"http\",\"url\":\"https://web.example/ok\",\"interval_s\":60,\"timeout_s\":10,\"expected_status\":\"2xx\",\"severity\":\"warning\",\"quorum\":2,\"location_ids\":[$loc_id]}",
+            )?)?
+            assert mon_res.status == 201
+            let mid = p8_data_i64(mon_res.body.view_of(), "id")?
+
+            let lm_txt = p8_body(http.Call.execute(p8_req(.Get, "/api/ui/admin/locations/$loc_id/monitors", admin, "")?)?)?
+            assert lm_txt.contains("Web")
+            assert lm_txt.contains(slug)
+
+            // Probe routes are CSRF-exempt and enforce bearer token auth.
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?free=5&wait=25", "", "")?)?.status == 401
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?free=5&wait=25", "al_invalid", "")?)?.status == 401
+            assert http.Call.execute(p8_probe_req(.Post, "/api/v1/probe/results", "al_invalid", "{\"results\":[{\"monitor_id\":$mid,\"ok\":true,\"latency_ms\":10}]}")?)?.status == 401
+
+            // Validation on free/wait bounds.
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?free=0", loc_tok, "")?)?.status == 422
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?wait=26", loc_tok, "")?)?.status == 422
+
+            // Empty immediate poll (non-blocking reactor behavior).
+            let empty_work = http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?free=5&wait=25", loc_tok, "")?)?
+            assert empty_work.status == 200
+            let empty_jobs = arbo.server.cli.probe.parse_work_jobs(empty_work.body.view_of())
+            assert empty_jobs is .Ok(_)
+
+            // Force monitor due and round-trip work -> results.
+            let _ = sql"UPDATE monitor_locations SET next_check_at = $P8_NOW WHERE monitor_id = $mid AND location_id = $loc_id".exec()?
+            let work_res = http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work?free=5&wait=25", loc_tok, "")?)?
+            assert work_res.status == 200
+            let parsed_jobs = match arbo.server.cli.probe.parse_work_jobs(work_res.body.view_of()) {
+                .Ok(js) => js,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert parsed_jobs.len() == 1
+            assert parsed_jobs[0].monitor_id == mid
+            assert parsed_jobs[0].target == "https://web.example/ok"
+
+            let payload = arbo.server.cli.probe.encode_results_body([
+                arbo.server.checks.locations.Reported { monitor_id: mid, ok: true, status_code: .Some(200u16), latency_ms: 42, error: .None },
+            ])
+            let ack = http.Call.execute(p8_probe_req(.Post, "/api/v1/probe/results", loc_tok, payload)?)?
+            assert ack.status == 200
+            assert p8_data_u64(ack.body.view_of(), "stored")? == 1
+            assert p8_data_u64(ack.body.view_of(), "skipped")? == 0
+
+            let det_txt = p8_body(http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/monitors/$mid", admin, "")?)?)?
+            assert det_txt.contains("\"location_ids\":[$loc_id]")
+            assert det_txt.contains("This server")
+            assert det_txt.contains("Jakarta")
+
+            // Token rotation immediately invalidates old token.
+            let rot_res = http.Call.execute(p8_req(.Post, "/api/ui/admin/locations/$loc_id/token", admin, "")?)?
+            assert rot_res.status == 200
+            let new_tok = p8_data_str(rot_res.body.view_of(), "token")?
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work", loc_tok, "")?)?.status == 401
+            assert http.Call.execute(p8_probe_req(.Get, "/api/v1/probe/work", new_tok, "")?)?.status == 200
+        }
+    }
+
+    // CLI probe env fallbacks (ARBO_PROBE_* preferred over MONITA_PROBE_*).
+    let cfg_arbo = arbo.server.cli.probe.parse_args([], |k: str| -> Option<str> {
+        if k == "ARBO_PROBE_SERVER" { .Some("https://arbo.local/") }
+        else if k == "MONITA_PROBE_SERVER" { .Some("https://monita.local") }
+        else if k == "MONITA_PROBE_TOKEN" { .Some("al_fallbacktok") }
+        else { .None }
+    })
+    match cfg_arbo {
+        .Ok(c) => {
+            assert c.server == "https://arbo.local"
+            assert c.token == "al_fallbacktok"
+            assert c.concurrency == 10
+        }
+        .Err(_) => assert false,
+    }
+    let bad_tok = arbo.server.cli.probe.parse_args(["--server", "https://arbo.local", "--token", "ml_wrong"], |_k: str| -> Option<str> { .None })
+    assert bad_tok is .Err(_)
+    let bad_conc = arbo.server.cli.probe.parse_args(["--server=https://arbo.local", "--token=al_ok", "--concurrency=51"], |_k: str| -> Option<str> { .None })
+    assert bad_conc is .Err(_)
+}
+
+test "report period calculations, summary helpers, and postmortem state table" {
+    // 2026-11-23 10:00 UTC is Monday 17:00 in UTC+7.
+    assert arbo.core.time.day_at(P8_NOW, P8_WIB) == "2026-11-23"
+    let r7 = arbo.server.reports.period.last_7_days(P8_NOW, P8_WIB)
+    assert arbo.core.time.day_at(r7.from, P8_WIB) == "2026-11-16"
+    assert arbo.core.time.day_at(r7.to - 1, P8_WIB) == "2026-11-22"
+
+    let rm = arbo.server.reports.period.last_month(P8_NOW, P8_WIB)
+    assert arbo.core.time.day_at(rm.from, P8_WIB) == "2026-10-01"
+    assert arbo.core.time.day_at(rm.to - 1, P8_WIB) == "2026-10-31"
+
+    let rq = arbo.server.reports.period.last_quarter(P8_NOW, P8_WIB)
+    assert arbo.core.time.day_at(rq.from, P8_WIB) == "2026-07-01"
+    assert arbo.core.time.day_at(rq.to - 1, P8_WIB) == "2026-09-30"
+
+    for d in 0i64..7i64 {
+        let rw = arbo.server.reports.period.last_week(P8_NOW + d * 86_400, P8_WIB)
+        assert arbo.core.time.day_at(rw.from, P8_WIB) == "2026-11-16"
+        assert arbo.core.time.day_at(rw.to - 1, P8_WIB) == "2026-11-22"
+    }
+
+    let .Some(feb) = arbo.core.time.parse_day_at("2027-02-10", 0) else {
+        assert false
+        return
+    }
+    let q1_prev = arbo.server.reports.period.last_quarter(feb, 0)
+    assert arbo.core.time.day_at(q1_prev.from, 0) == "2026-10-01"
+    assert arbo.core.time.day_at(q1_prev.to - 1, 0) == "2026-12-31"
+
+    assert arbo.server.reports.period.days("2026-11-31", "2026-12-01", P8_NOW, P8_WIB) is .Err(.BadDay)
+    assert arbo.server.reports.period.days("2026-11-05", "2026-11-04", P8_NOW, P8_WIB) is .Err(.Backwards)
+    assert arbo.server.reports.period.days("2026-11-24", "2026-11-30", P8_NOW, P8_WIB) is .Err(.Future)
+    assert arbo.server.reports.period.days("2025-11-01", "2026-11-02", P8_NOW, P8_WIB) is .Err(.TooLong)
+    assert arbo.server.reports.period.days("2025-11-02", "2026-11-02", P8_NOW, P8_WIB) is .Ok(_)
+
+    // Maintenance union overlaps count once.
+    let w_range = arbo.server.reports.period.Range { from: 1_000, to: 2_000 }
+    assert arbo.server.reports.maintenance_s([
+        arbo.server.reports.WindowLine { title: "A", starts_at: 900, ends_at: 1_200 },
+        arbo.server.reports.WindowLine { title: "B", starts_at: 1_100, ends_at: 1_300 },
+        arbo.server.reports.WindowLine { title: "C", starts_at: 1_800, ends_at: 2_500 },
+    ], w_range) == 500
+
+    // Source weighting: overall uptime, MTTR, MTBF.
+    let s1 = arbo.server.reports.SourceLine { kind: .Monitor, id: 1, name: "A", created_at: 0, availability: .None, downtime_s: 1_000, incidents: 2, mttr_s: .Some(100), span_s: 10_000 }
+    let s2 = arbo.server.reports.SourceLine { kind: .Monitor, id: 2, name: "B", created_at: 0, availability: .None, downtime_s: 0, incidents: 0, mttr_s: .None, span_s: 30_000 }
+    assert s1.mtbf_s() == .Some(4_500)
+    assert s2.mtbf_s() is .None
+    assert arbo.server.reports.mean_repair([s1.clone(), s2.clone()]) == .Some(100)
+    let .Some(pct) = arbo.server.reports.overall([s1, s2]) else {
+        assert false
+        return
+    }
+    assert pct > 97.49 && pct < 97.51
+
+    // Exhaustive postmortem state transition table.
+    assert arbo.server.reports.postmortem.next(.None, .Save, .Resolved, .NeverPublished) is .Ok(.Draft)
+    assert arbo.server.reports.postmortem.next(.None, .Publish, .Resolved, .NeverPublished) is .Ok(.Published)
+    assert arbo.server.reports.postmortem.next(.Draft, .Save, .Resolved, .NeverPublished) is .Ok(.Draft)
+    assert arbo.server.reports.postmortem.next(.Draft, .Publish, .Resolved, .WasPublished) is .Ok(.Published)
+    assert arbo.server.reports.postmortem.next(.Draft, .Discard, .Resolved, .NeverPublished) is .Ok(.None)
+    assert arbo.server.reports.postmortem.next(.Draft, .Discard, .Resolved, .WasPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.Published, .Edit, .Resolved, .WasPublished) is .Ok(.Draft)
+    assert arbo.server.reports.postmortem.next(.Published, .Save, .Resolved, .WasPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.Published, .Publish, .Resolved, .WasPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.Published, .Discard, .Resolved, .WasPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.None, .Edit, .Resolved, .NeverPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.None, .Discard, .Resolved, .NeverPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.Draft, .Edit, .Resolved, .NeverPublished) is .Err(.NotAllowed { .. })
+    assert arbo.server.reports.postmortem.next(.None, .Save, .Open, .NeverPublished) is .Err(.IncidentOpen)
+    assert arbo.server.reports.postmortem.next(.Draft, .Publish, .Open, .NeverPublished) is .Err(.IncidentOpen)
+    assert arbo.server.reports.postmortem.next(.Published, .Edit, .Open, .WasPublished) is .Err(.IncidentOpen)
+
+    let empty_pm = arbo.server.reports.postmortem.Text.empty()
+    assert arbo.server.reports.postmortem.check(empty_pm, .Save) is .Ok(())
+    match arbo.server.reports.postmortem.check(empty_pm, .Publish) {
+        .Err(.Invalid { fields }) => {
+            assert fields.len() == 3
+            assert fields[0].0 == "summary"
+            assert fields[1].0 == "root_cause"
+            assert fields[2].0 == "resolution"
+        }
+        _ => assert false,
+    }
+    let long_pm = arbo.server.reports.postmortem.Text {
+        summary: "s",
+        root_cause: "r",
+        resolution: p8_repeat("x", arbo.server.reports.postmortem.SECTION_MAX),
+        lessons: p8_repeat("é", arbo.server.reports.postmortem.SECTION_MAX + 1),
+        ..empty_pm
+    }
+    match arbo.server.reports.postmortem.check(long_pm, .Save) {
+        .Err(.Invalid { fields }) => {
+            assert fields.len() == 1 && fields[0].0 == "lessons"
+        }
+        _ => assert false,
+    }
+
+    // Multi-page Sheet table repeats header and numbers pages.
+    let sheet = arbo.server.reports.pdf.Sheet.new("Multi", "Payments")
+    sheet.title("Payments report")
+    let rows: Vec<Vec<str>> = []
+    for i in 0..120 {
+        rows.push(["Monitor $i", "99.00%"])
+    }
+    sheet.table([arbo.server.reports.pdf.Col.left("Name", 0.7), arbo.server.reports.pdf.Col.right("Availability", 0.3)], rows.view_of())
+    let sheet_pdf = sheet.finish()
+    let sheet_text = p8_assert_valid_pdf(sheet_pdf.view_of())
+    let header_hits = p8_count_substr(sheet_text, "(Name)")
+    assert header_hits >= 3
+    assert sheet_text.contains("(Payments   Page $header_hits of $header_hits)")
+    assert sheet_text.contains("(Monitor 119)")
+}
+
+test "summary_pdf never leaks URLs or secrets, schedules send PDFs idempotently, and postmortems enforce RBAC and email delivery" {
+    provide { P8FixedClock, P8SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@arbo.test", "StrongPassw0rd!", P8_NOW)?
+        let state = arbo.server.state.AppState.new(p8_config(), p8_sip_key())
+        let test_state = arbo.server.state.AppState.share(state)
+        defer arbo.server.state.AppState.release(move test_state)
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.Memory,
+            arbo.server.storage.BlobStore.Memory,
+            std.sys.Fs.Empty,
+            ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let admin = p8_login("admin@arbo.test", "StrongPassw0rd!")?
+            let sup = p8_invite_and_login(admin, "sup@arbo.test", "supervisor", "SupStrongPass1!")?
+            let tl_other = p8_invite_and_login(admin, "tl2@arbo.test", "tl", "TlStrongPass12!")?
+
+            let p_res = http.Call.execute(p8_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Billing\",\"homepage_url\":\"https://billing.example\"}")?)?
+            let slug = p8_data_str(p_res.body.view_of(), "slug")?
+
+            let sec_res = http.Call.execute(p8_req(.Post, "/api/ui/projects/$slug/secrets", admin, "{\"name\":\"api_key\",\"value\":\"ULTRASECRETTOKEN77\"}")?)?
+            assert sec_res.status == 201
+            let sid = p8_data_i64(sec_res.body.view_of(), "id")?
+
+            let secret_url = "https://secret-internal.example/hook?key=TOPSECRETURL99"
+            let mon_res = http.Call.execute(p8_req(
+                .Post,
+                "/api/ui/projects/$slug/monitors",
+                admin,
+                "{\"name\":\"Checkout API\",\"kind\":\"http\",\"url\":\"$secret_url\",\"interval_s\":60,\"timeout_s\":10,\"expected_status\":\"2xx\",\"severity\":\"critical\",\"auth_kind\":\"bearer\",\"auth_secret_id\":$sid}",
+            )?)?
+            assert mon_res.status == 201
+            let mid = p8_data_i64(mon_res.body.view_of(), "id")?
+
+            let inc_res = http.Call.execute(p8_req(
+                .Post,
+                "/api/ui/projects/$slug/incidents",
+                admin,
+                "{\"title\":\"Checkout outage\",\"severity\":\"critical\",\"items\":[\"monitor:$mid\"],\"message\":\"Investigating latency\"}",
+            )?)?
+            assert inc_res.status == 201
+            let inc_id = p8_data_i64(inc_res.body.view_of(), "id")?
+
+            // Summary PDF must be valid, contain /Producer (ARBO), and NEVER leak URL or secret.
+            let sum_res = http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/report?period=7d", sup, "")?)?
+            assert sum_res.status == 200
+            assert sum_res.header("content-type") == .Some("application/pdf")
+            let sum_text = p8_assert_valid_pdf(sum_res.body.view_of())
+            assert sum_text.contains("Billing report")
+            assert sum_text.contains("Checkout API")
+            assert !sum_text.contains("secret-internal.example")
+            assert !sum_text.contains("TOPSECRETURL99")
+            assert !sum_text.contains("ULTRASECRETTOKEN77")
+            assert p8_find_bytes(sum_res.body.view_of(), std.bytes.of_str("TOPSECRETURL99").view_of(), 0) is .None
+            assert p8_find_bytes(sum_res.body.view_of(), std.bytes.of_str("ULTRASECRETTOKEN77").view_of(), 0) is .None
+
+            // TL non-owner receives 404 on report, schedule, postmortem, and recipients.
+            assert http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/report?period=7d", tl_other, "")?)?.status == 404
+            assert http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/report-schedules", tl_other, "")?)?.status == 404
+            assert http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", tl_other, "")?)?.status == 404
+
+            // Supervisor can read (200) and cannot mutate (403).
+            assert http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/report-schedules", sup, "")?)?.status == 200
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/report-schedules/weekly", sup, "{\"enabled\":true,\"emails\":\"a@b.co\"}")?)?.status == 403
+            assert http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", sup, "")?)?.status == 200
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", sup, "{\"action\":\"save\",\"summary\":\"x\"}")?)?.status == 403
+            assert http.Call.execute(p8_req(.Delete, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", sup, "")?)?.status == 403
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/postmortem-recipients", sup, "{\"enabled\":true,\"emails\":\"a@b.co\"}")?)?.status == 403
+
+            // Post-mortem refused while incident is open.
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "{\"action\":\"save\",\"summary\":\"too early\"}")?)?.status == 422
+
+            // Resolve incident and save recipients.
+            assert http.Call.execute(p8_req(.Post, "/api/ui/projects/$slug/incidents/$inc_id/updates", admin, "{\"label\":\"resolved\",\"message\":\"Rolled back deploy\"}")?)?.status == 204
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/postmortem-recipients", admin, "{\"enabled\":true,\"emails\":\"exec@arbo.test\\nsre@arbo.test\"}")?)?.status == 204
+
+            // Publish missing required sections fails 422 with field errors.
+            let bad_pub = http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "{\"action\":\"publish\",\"summary\":\"only summary\"}")?)?
+            assert bad_pub.status == 422
+            let bad_pub_txt = p8_body(bad_pub)?
+            assert bad_pub_txt.contains("root_cause")
+            assert bad_pub_txt.contains("resolution")
+
+            // Save draft -> incident PDF shows draft -> discard -> re-save -> publish queues PDF emails.
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "{\"action\":\"save\",\"summary\":\"Brief outage\"}")?)?.status == 200
+            let draft_pdf_res = http.Call.execute(p8_req(.Get, "/api/ui/projects/$slug/incidents/$inc_id/report", admin, "")?)?
+            assert draft_pdf_res.status == 200
+            let draft_pdf_txt = p8_assert_valid_pdf(draft_pdf_res.body.view_of())
+            assert draft_pdf_txt.contains("Post-mortem \\(draft\\)")
+            assert http.Call.execute(p8_req(.Delete, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "")?)?.status == 204
+
+            let pub_res = http.Call.execute(p8_req(
+                .Put,
+                "/api/ui/projects/$slug/incidents/$inc_id/postmortem",
+                admin,
+                "{\"action\":\"publish\",\"summary\":\"Brief outage\",\"root_cause\":\"Bad config\",\"resolution\":\"Rolled back\"}",
+            )?)?
+            assert pub_res.status == 200
+            assert p8_data_str(pub_res.body.view_of(), "state")? == "published"
+            assert p8_data_u64(pub_res.body.view_of(), "emailed")? == 2
+
+            // Published cannot be overwritten or deleted, and even after Edit back to draft cannot be deleted.
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "{\"action\":\"save\",\"summary\":\"x\"}")?)?.status == 422
+            assert http.Call.execute(p8_req(.Delete, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "")?)?.status == 422
+            let edit_res = http.Call.execute(p8_req(.Post, "/api/ui/projects/$slug/incidents/$inc_id/postmortem/edit", admin, "")?)?
+            assert edit_res.status == 200
+            assert p8_data_str(edit_res.body.view_of(), "state")? == "draft"
+            assert http.Call.execute(p8_req(.Delete, "/api/ui/projects/$slug/incidents/$inc_id/postmortem", admin, "")?)?.status == 422
+
+            // Weekly & monthly report schedules: enabling marks last closed period sent; next period queues PDF attachment idempotently.
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/report-schedules/weekly", admin, "{\"enabled\":true,\"emails\":\"boss@arbo.test\"}")?)?.status == 204
+            assert http.Call.execute(p8_req(.Put, "/api/ui/projects/$slug/report-schedules/monthly", admin, "{\"enabled\":true,\"emails\":\"board@arbo.test\"}")?)?.status == 204
+            assert arbo.server.reports.schedule.run_due(P8_BASE, P8_NOW)? == 0
+
+            // Advance 7 days to close next week (still same month -> 1 weekly email queued).
+            let next_week = P8_NOW + 7 * 86_400
+            assert arbo.server.reports.schedule.run_due(P8_BASE, next_week)? == 1
+            assert arbo.server.reports.schedule.run_due(P8_BASE, next_week)? == 0
+
+            // Advance to next month (2026-12-02, Wednesday) -> monthly report queued once; same week stays skipped.
+            let .Some(next_month) = arbo.core.time.parse_day_at("2026-12-02", 0) else {
+                assert false
+                return
+            }
+            assert arbo.server.reports.schedule.run_due(P8_BASE, next_month)? == 1
+            assert arbo.server.reports.schedule.run_due(P8_BASE, next_month)? == 0
+
+            let sent_n = arbo.server.notify.delivery.deliver_due(test_state, next_month)?
+            // 2 invite emails + 2 post-mortem PDFs + 1 weekly PDF + 1 monthly PDF.
+            assert sent_n == 6
+            let emails = arbo.server.notify.smtp.Mailer.sent_emails()
+            assert emails.len() == 6
+            let pdf_count: u64 = 0
+            for i in 0..emails.len() {
+                if emails[i].attachment is .Some(att) {
+                    let _ = p8_assert_valid_pdf(att.bytes.view_of())
+                    pdf_count = pdf_count + 1
+                }
+            }
+            assert pdf_count == 4
+        }
+    }
+}

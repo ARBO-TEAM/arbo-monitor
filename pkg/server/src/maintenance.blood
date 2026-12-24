@@ -1,0 +1,475 @@
+namespace arbo.server.maintenance
+
+priv const TITLE_MAX: u64 = 120
+priv const MESSAGE_MAX: u64 = 1_000
+
+/// Longest permitted maintenance window duration (30 days in seconds).
+pub const LONGEST_S: i64 = 30 * 86_400
+
+/// Planned maintenance window with its covered project items.
+@derive(Eq, Show)
+pub struct Window {
+    pub id: i64
+    pub title: str
+    pub message: str
+    pub starts_at: i64
+    pub ends_at: i64
+    pub items: Vec<arbo.server.incidents.ItemRef>
+}
+
+/// Form payload for creating or editing a maintenance window (`items` are `"kind:id"` strings).
+@derive(Eq, Show)
+pub struct WindowInput {
+    pub title: str
+    pub message: str
+    pub starts_at: Option<i64>
+    pub ends_at: Option<i64>
+    pub items: Vec<str>
+}
+
+/// Filter parameters for listing a project's maintenance windows.
+@derive(Eq, Show)
+pub struct Filter {
+    pub q: str
+    pub state: Option<arbo.core.maintenance.State>
+    pub oldest: bool
+    pub from: Option<i64>
+    pub to: Option<i64>
+}
+
+/// Domain errors returned by maintenance window CRUD and state transitions.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { fields: Vec<(str, str)> }
+    Full
+    Started
+    NotActive
+    AlreadyEnded
+    NotFound
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid { fields } => {
+            if fields.is_empty() {
+                "Fix the fields marked below."
+            } else {
+                fields[0].1.clone()
+            }
+        }
+        .Full => "${arbo.core.caps.OPEN_WINDOWS_PER_PROJECT} windows are scheduled or active, which is the limit, so delete or end one first.",
+        .Started => "This window has started, so end it instead.",
+        .NotActive => "Only an active window can end now.",
+        .AlreadyEnded => "This window has ended, so it stays as a record.",
+        .NotFound => "This window does not exist.",
+    }
+}
+
+priv struct ValidatedEdit {
+    title: str
+    message: str
+    starts_at: i64
+    ends_at: i64
+    items: Option<Vec<arbo.server.incidents.ItemRef>>
+}
+
+priv fn check_title(title_raw: str, mut bad: Vec<(str, str)>) -> str {
+    let title = std.text.trim(title_raw)
+    if title.is_empty() || std.text.char_count(title) > TITLE_MAX {
+        bad.push(("title", "Enter a title of up to 120 characters."))
+    }
+    title
+}
+
+priv fn check_end(start_opt: Option<i64>, end_opt: Option<i64>, now: i64, mut bad: Vec<(str, str)>) {
+    let .Some(end) = end_opt else {
+        bad.push(("ends_at", "Pick when the work ends."))
+        return
+    }
+    if end <= now {
+        bad.push(("ends_at", "Pick an end in the future."))
+        return
+    }
+    if start_opt is .Some(s) {
+        if end <= s {
+            bad.push(("ends_at", "Pick an end after the start."))
+            return
+        }
+        let dur_ok = match (std.i64.checked_sub(end, s) catch {
+            std.Overflow { .. } => -1i64,
+        }) {
+            d if d < 0 => false,
+            d => d <= LONGEST_S,
+        }
+        if !dur_ok {
+            bad.push(("ends_at", "A window lasts 30 days at most."))
+        }
+    }
+}
+
+priv fn check_message(message_raw: str, mut bad: Vec<(str, str)>) -> str {
+    let msg = std.text.trim(message_raw)
+    if std.text.char_count(msg) > MESSAGE_MAX {
+        bad.push(("message", "Use at most 1000 characters."))
+    }
+    msg
+}
+
+priv fn source_pairs(items: [arbo.server.incidents.ItemRef]) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push((arbo.server.incidents.source_kind_str(items[i].kind), items[i].id))
+    }
+    out
+}
+
+priv fn validate_new(
+    f: WindowInput,
+    names: [(arbo.server.incidents.ItemRef, str)],
+    now: i64,
+) -> Result<ValidatedEdit, Error> {
+    let bad: Vec<(str, str)> = []
+    let title = check_title(f.title, mut bad)
+    let start_opt: Option<i64> = match f.starts_at {
+        .Some(s) => .Some(if s > now { s } else { now }),
+        .None => {
+            bad.push(("starts_at", "Pick when the work starts."))
+            .None
+        }
+    }
+    check_end(start_opt, f.ends_at, now, mut bad)
+    let items = arbo.server.incidents.pick_items(names, f.items.view_of())
+    if items.is_empty() {
+        bad.push(("items", "Pick at least one monitor or heartbeat."))
+    }
+    let message = check_message(f.message, mut bad)
+    match (start_opt, f.ends_at) {
+        (.Some(s), .Some(e)) => {
+            if bad.is_empty() {
+                .Ok(ValidatedEdit { title, message, starts_at: s, ends_at: e, items: .Some(items) })
+            } else {
+                .Err(.Invalid { fields: bad })
+            }
+        }
+        _ => .Err(.Invalid { fields: bad }),
+    }
+}
+
+priv fn validate_active(f: WindowInput, start: i64, now: i64) -> Result<ValidatedEdit, Error> {
+    let bad: Vec<(str, str)> = []
+    let title = check_title(f.title, mut bad)
+    check_end(.Some(start), f.ends_at, now, mut bad)
+    let message = check_message(f.message, mut bad)
+    match f.ends_at {
+        .Some(e) => {
+            if bad.is_empty() {
+                .Ok(ValidatedEdit { title, message, starts_at: start, ends_at: e, items: .None })
+            } else {
+                .Err(.Invalid { fields: bad })
+            }
+        }
+        .None => .Err(.Invalid { fields: bad }),
+    }
+}
+
+priv fn hydrate_windows(
+    rows: [arbo.server.maintenance.store.RawWindowRow],
+    raw_items: [arbo.server.maintenance.store.RawWindowItemRow],
+) -> Vec<Window> {
+    let by_window: std.Map<i64, Vec<arbo.server.incidents.ItemRef>> = std.Map.new()
+    for i in 0..raw_items.len() {
+        let it = raw_items[i]
+        let .Some(kind) = arbo.server.incidents.parse_source_kind(it.source_kind) else {
+            continue
+        }
+        let cur = by_window.get_cloned(it.window_id) ?? []
+        cur.push(arbo.server.incidents.ItemRef { kind, id: it.source_id })
+        by_window.insert(it.window_id, cur)
+    }
+    let out: Vec<Window> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let w = rows[i].clone()
+        let items = by_window.get_cloned(w.id) ?? []
+        out.push(Window {
+            id: w.id,
+            title: w.title,
+            message: w.message,
+            starts_at: w.starts_at,
+            ends_at: w.ends_at,
+            items,
+        })
+    }
+    out
+}
+
+priv fn window_ids_of(rows: [arbo.server.maintenance.store.RawWindowRow]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+priv fn check_edit_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    f: WindowInput,
+    now: i64,
+) -> Result<ValidatedEdit, Error> needs { sql.Db } fails { sql.Error } {
+    let .Some(times) = arbo.server.maintenance.store.times_tx(mut tx, project_id, id)? else {
+        return .Err(.NotFound)
+    }
+    match arbo.core.maintenance.state(times.starts_at, times.ends_at, now) {
+        .Ended => .Err(.AlreadyEnded),
+        .Active => validate_active(f, times.starts_at, now),
+        .Scheduled => {
+            let names = arbo.server.incidents.item_names_tx(mut tx, project_id)?
+            validate_new(f, names.view_of(), now)
+        }
+    }
+}
+
+/// Plans a maintenance window, validating on a read tx first and re-checking inside `tx_write`.
+pub fn create(
+    project_id: i64,
+    input: WindowInput,
+    now: i64,
+) -> i64 needs { sql.Db } fails { sql.Error, Error } {
+    let pre_names = arbo.server.incidents.item_names(project_id)?
+    if validate_new(input, pre_names.view_of(), now) is .Err(err) {
+        fail err
+    }
+    if arbo.server.maintenance.store.open_count(project_id, now)? >= arbo.core.caps.OPEN_WINDOWS_PER_PROJECT {
+        fail .Full
+    }
+    let res: Result<i64, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, Error> {
+        if arbo.server.maintenance.store.open_count_tx(mut tx, project_id, now)? >= arbo.core.caps.OPEN_WINDOWS_PER_PROJECT {
+            return .Err(.Full)
+        }
+        let names = arbo.server.incidents.item_names_tx(mut tx, project_id)?
+        let valid = match validate_new(input, names.view_of(), now) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let items = valid.items ?? []
+        let id = arbo.server.maintenance.store.insert_tx(
+            mut tx,
+            arbo.server.maintenance.store.NewWindowRow {
+                project_id,
+                title: valid.title,
+                message: valid.message,
+                starts_at: valid.starts_at,
+                ends_at: valid.ends_at,
+                now,
+            },
+            source_pairs(items.view_of()).view_of(),
+        )?
+        .Ok(id)
+    })?
+    match res {
+        .Ok(id) => id,
+        .Err(err) => fail err,
+    }
+}
+
+/// Edits a scheduled window (all fields) or an active window (title, message, end). Ended windows refuse edits.
+pub fn update(
+    project_id: i64,
+    id: i64,
+    input: WindowInput,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let pre: Result<ValidatedEdit, Error> = sql.tx(|mut tx: sql.Tx| -> Result<ValidatedEdit, Error> {
+        check_edit_tx(mut tx, project_id, id, input, now)?
+    })?
+    if pre is .Err(err) {
+        fail err
+    }
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        let valid = match check_edit_tx(mut tx, project_id, id, input, now)? {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let row = arbo.server.maintenance.store.UpdateWindowRow {
+            id,
+            title: valid.title,
+            message: valid.message,
+            starts_at: valid.starts_at,
+            ends_at: valid.ends_at,
+        }
+        match valid.items {
+            .Some(list) => {
+                let pairs = source_pairs(list.view_of())
+                arbo.server.maintenance.store.update_tx(mut tx, row, .Some(pairs.view_of()))?
+            }
+            .None => {
+                arbo.server.maintenance.store.update_tx(mut tx, row, .None)?
+            }
+        }
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Deletes a scheduled window. Active or ended windows fail with `Error.Started`.
+pub fn delete(project_id: i64, id: i64, now: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        let .Some(times) = arbo.server.maintenance.store.times_tx(mut tx, project_id, id)? else {
+            return .Err(.NotFound)
+        }
+        if !(arbo.core.maintenance.state(times.starts_at, times.ends_at, now) is .Scheduled) {
+            return .Err(.Started)
+        }
+        arbo.server.maintenance.store.delete_tx(mut tx, id)?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Ends an active window immediately by setting `ends_at = now`.
+pub fn end_now(project_id: i64, id: i64, now: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        let .Some(times) = arbo.server.maintenance.store.times_tx(mut tx, project_id, id)? else {
+            return .Err(.NotFound)
+        }
+        if !(arbo.core.maintenance.state(times.starts_at, times.ends_at, now) is .Active) {
+            return .Err(.NotActive)
+        }
+        arbo.server.maintenance.store.set_end_tx(mut tx, id, now)?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Reads one window scoped to `project_id`.
+pub fn one(project_id: i64, id: i64) -> Option<Window> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = arbo.server.maintenance.store.one(project_id, id)? else {
+        return .None
+    }
+    let raw_items = arbo.server.maintenance.store.items_for_windows([row.id])?
+    let list = hydrate_windows([row], raw_items.view_of())
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+/// Reads one page of windows matching `f` and the total matching count.
+pub fn page(
+    project_id: i64,
+    page_num: i64,
+    f: Filter,
+    now: i64,
+) -> (Vec<Window>, i64) needs { sql.Db } fails { sql.Error } {
+    let safe_page = if page_num < 1 { 1i64 } else { page_num }
+    let offset = std.i64.checked_mul(safe_page - 1, arbo.core.caps.WINDOWS_PAGE) catch {
+        std.Overflow { .. } => std.i64.MAX,
+    }
+    let state_str = match f.state {
+        .Some(s) => arbo.core.maintenance.State.as_str(s),
+        .None => "",
+    }
+    let params = arbo.server.maintenance.store.PageParams {
+        project_id,
+        q: f.q.clone(),
+        state: state_str,
+        now,
+        from: f.from,
+        to: f.to,
+        oldest: f.oldest,
+        limit: arbo.core.caps.WINDOWS_PAGE,
+        offset,
+    }
+    let rows = arbo.server.maintenance.store.page(params)?
+    let total = arbo.server.maintenance.store.count(params)?
+    let ids = window_ids_of(rows.view_of())
+    let raw_items = arbo.server.maintenance.store.items_for_windows(ids.view_of())?
+    (hydrate_windows(rows.view_of(), raw_items.view_of()), total)
+}
+
+/// Returns the latest `ends_at` among active windows covering `(kind, id)` at `at`.
+pub fn covers_tx(
+    mut tx: sql.Tx,
+    kind: arbo.core.incidents.SourceKind,
+    id: i64,
+    at: i64,
+) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    arbo.server.maintenance.store.covers_tx(mut tx, arbo.server.incidents.source_kind_str(kind), id, at)?
+}
+
+/// Lists all active windows for `project_id` with their items, soonest end first.
+pub fn active(project_id: i64, at: i64) -> Vec<Window> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.maintenance.store.active(project_id, at)?
+    let ids = window_ids_of(rows.view_of())
+    let raw_items = arbo.server.maintenance.store.items_for_windows(ids.view_of())?
+    hydrate_windows(rows.view_of(), raw_items.view_of())
+}
+
+/// Returns the active window covering `(kind, id)` that ends last, if any.
+pub fn covering(
+    project_id: i64,
+    kind: arbo.core.incidents.SourceKind,
+    id: i64,
+    at: i64,
+) -> Option<Window> needs { sql.Db } fails { sql.Error } {
+    let windows = active(project_id, at)?
+    let best: Option<Window> = .None
+    for i in 0..windows.len() {
+        let w = windows[i].clone()
+        let hits = for j in 0..w.items.len() {
+            if w.items[j].kind == kind && w.items[j].id == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if hits {
+            match best {
+                .Some(cur) => {
+                    if w.ends_at >= cur.ends_at {
+                        best = .Some(w)
+                    }
+                }
+                .None => best = .Some(w),
+            }
+        }
+    }
+    best
+}
+
+/// Lists `(starts_at, ends_at, title)` for windows covering `(kind, id)` overlapping `[from, to)`.
+pub fn spans(
+    kind: arbo.core.incidents.SourceKind,
+    id: i64,
+    from: i64,
+    to: i64,
+) -> Vec<(i64, i64, str)> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.maintenance.store.spans(arbo.server.incidents.source_kind_str(kind), id, from, to)?
+    let out: Vec<(i64, i64, str)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push((r.starts_at, r.ends_at, r.title))
+    }
+    out
+}
+
+/// Set of `(kind, id)` items covered by any active window in `project_id` at `at`.
+pub fn covered(
+    project_id: i64,
+    at: i64,
+) -> std.Map<arbo.server.incidents.ItemRef, bool> needs { sql.Db } fails { sql.Error } {
+    let windows = active(project_id, at)?
+    let out: std.Map<arbo.server.incidents.ItemRef, bool> = std.Map.new()
+    for i in 0..windows.len() {
+        let items = windows[i].items
+        for j in 0..items.len() {
+            out.insert(items[j], true)
+        }
+    }
+    out
+}

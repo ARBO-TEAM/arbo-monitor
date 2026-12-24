@@ -1,0 +1,471 @@
+namespace arbo.server.app
+
+priv const P9_BASE: str = "http://localhost:7499"
+priv const P9_NOW: i64 = 1_792_108_800
+
+priv fn p9_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P9SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(9900)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p9_next_seed(state), n)
+    }
+}
+
+priv layer P9FixedClock: std.sys.Clock {
+    fn now() -> u64 {
+        P9_NOW.to_u64() * 1_000_000_000
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: P9_NOW * 1_000_000_000 }
+    }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0
+    }
+
+    fn sleep(d: std.time.Duration) {
+        let _ = d
+    }
+}
+
+priv fn p9_config(env: arbo.core.config.Env, db_path: str, backup_dir: Option<str>, reset_token: Option<str>) -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env,
+        bind_host: "127.0.0.1",
+        bind_port: 7499,
+        base_url: P9_BASE,
+        db_path: db_path.clone(),
+        backup_dir: backup_dir.clone(),
+        backup_keep: 7,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@example.test>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: reset_token.clone(),
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p9_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [9, 1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9, 7, 9, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p9_temp_root(prefix: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "/tmp"
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let dir = p9_join(base, "$prefix-$pid-$seed")
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Fs.remove_tree(dir)?
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn p9_join(dir: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
+priv fn p9_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn p9_repeat(chunk: str, count: u64) -> str {
+    let out = std.text.with_capacity(chunk.len() * count)
+    for _ in 0..count {
+        out.push(chunk)
+    }
+    out
+}
+
+test "backup writes verified arbo-YYYYMMDD.db, skips empty/memory, and prunes beyond keep" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, P9FixedClock } {
+        let root = p9_temp_root("arbo_p9_backup")?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root)? }
+        }
+        let db_path = p9_join(root, "arbo.db")
+        let backup_dir = p9_join(root, "backups")
+        std.sys.Fs.make_dir_all(backup_dir)?
+
+        // Pre-seed two older backups so keep=2 prunes the oldest after writing today's snapshot.
+        p9_write_text(p9_join(backup_dir, "arbo-20261010.db"), "old1")?
+        p9_write_text(p9_join(backup_dir, "arbo-20261011.db"), "old2")?
+        p9_write_text(p9_join(backup_dir, "keep-me.txt"), "unrelated")?
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = init_database()?
+            let _ = sql"INSERT INTO users (email, role) VALUES (${"bak@arbo.test"}, ${"super_admin"})".exec()?
+
+            assert arbo.server.backup.run(db_path, .None, 7, P9_NOW)? is .None
+            assert arbo.server.backup.run(db_path, .Some("   "), 7, P9_NOW)? is .None
+            assert arbo.server.backup.run(":memory:", .Some(backup_dir.clone()), 7, P9_NOW)? is .None
+
+            let written = arbo.server.backup.run(db_path, .Some(backup_dir.clone()), 2, P9_NOW)?
+            let .Some(file_path) = written else {
+                assert false
+                return
+            }
+            let expected_day = arbo.core.time.day(P9_NOW)
+            let expected_compact = std.text.with_capacity(8)
+            for i in 0..expected_day.len() {
+                let b = expected_day.byte(i)
+                if b >= '0' && b <= '9' {
+                    expected_compact.push_byte(b)
+                }
+            }
+            let expected_name = "arbo-$expected_compact.db"
+            assert file_path.ends_with(expected_name)
+            assert std.sys.Fs.exists(file_path)?
+
+            assert !std.sys.Fs.exists(p9_join(backup_dir, "arbo-20261010.db"))?
+            assert std.sys.Fs.exists(p9_join(backup_dir, "arbo-20261011.db"))?
+            assert std.sys.Fs.exists(p9_join(backup_dir, "keep-me.txt"))?
+
+            // Verify backup opens standalone, passes integrity_check, and preserves inserted row.
+            provide { sql.sqlite.Open(file_path, .{}) } {
+                assert sql.sqlite.Sqlite.pragma_str("integrity_check")? == "ok"
+                let count = sql"SELECT count(*) FROM users WHERE email = ${"bak@arbo.test"}".scalar<i64>()?
+                assert count == 1
+            }
+
+            // Re-running on the same day replaces atomically without failing.
+            let rerun = arbo.server.backup.run(db_path, .Some(backup_dir.clone()), 2, P9_NOW)?
+            assert rerun == .Some(file_path)
+        }
+    }
+}
+
+test "cli_env round-trips values, reads double quotes, preserves comments, refuses single quotes" {
+    let values: [(str, str)] = [
+        ("A", "plain-value_1.2:3@x/y"),
+        ("B", "ARBO <arbo@x.co.id>"),
+        ("C", "with $$dollar and \"quotes\""),
+        ("D", ""),
+    ]
+    let text = arbo.server.cli.env.update("", values)?
+    assert text.contains("A=plain-value_1.2:3@x/y\n")
+    assert text.contains("C='with $$dollar and \"quotes\"'\n")
+    let parsed = arbo.server.cli.env.parse(text)
+    assert parsed.len() == 4
+    assert parsed[0] == arbo.server.cli.env.Entry { key: "A", value: "plain-value_1.2:3@x/y" }
+    assert parsed[1] == arbo.server.cli.env.Entry { key: "B", value: "ARBO <arbo@x.co.id>" }
+    assert parsed[2] == arbo.server.cli.env.Entry { key: "C", value: "with $$dollar and \"quotes\"" }
+    assert parsed[3] == arbo.server.cli.env.Entry { key: "D", value: "" }
+
+    let dq = arbo.server.cli.env.parse("# note\nARBO_MAIL_FROM=\"ARBO <a@b.id> \\\"ops\\\"\"\n\nnot a line\n")
+    assert dq.len() == 1
+    assert dq[0].key == "ARBO_MAIL_FROM"
+    assert dq[0].value == "ARBO <a@b.id> \"ops\""
+
+    let old = "# head\nARBO_BIND=1\nARBO_LOG=info\n# ARBO_BIND=commented\n"
+    let updated = arbo.server.cli.env.update(old, [
+        ("ARBO_BIND", "127.0.0.1:9000"),
+        ("ARBO_SMTP_URL", "smtp://h"),
+    ])?
+    assert updated == "# head\nARBO_BIND=127.0.0.1:9000\nARBO_LOG=info\n# ARBO_BIND=commented\nARBO_SMTP_URL=smtp://h\n"
+
+    let refused: Result<str, arbo.server.cli.env.Error> = try {
+        .Ok(arbo.server.cli.env.update("", [("ARBO_SMTP_URL", "it's")])?)
+    } catch {
+        err => .Err(err),
+    }
+    match refused {
+        .Err(.InvalidValue { key, .. }) => assert key == "ARBO_SMTP_URL",
+        _ => assert false,
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = p9_temp_root("arbo_p9_env")?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root)? }
+        }
+        let env_path = p9_join(root, "arbo.env")
+        arbo.server.cli.env.write_atomic(env_path, updated)?
+        let loaded = arbo.server.cli.env.load_env_file(env_path)?
+        assert loaded.len() == 3
+        assert arbo.server.cli.env.lookup(loaded.view_of(), "ARBO_BIND", |_k: str| -> Option<str> { .Some("env-wins") }) == .Some("env-wins")
+        assert arbo.server.cli.env.lookup(loaded.view_of(), "ARBO_LOG", |_k: str| -> Option<str> { .None }) == .Some("info")
+    }
+}
+
+test "cli_service builds ARBO systemd units, refuses relative db path, validates probe env and whereis" {
+    let prod_cfg = arbo.core.config.Config.from_lookup(|k: str| -> Option<str> {
+        if k == "ARBO_ENV" {
+            .Some("prod")
+        } else if k == "ARBO_BASE_URL" {
+            .Some("https://arbo.example.com")
+        } else if k == "ARBO_DB_PATH" {
+            .Some("/srv/arbo/arbo.db")
+        } else if k == "ARBO_BACKUP_DIR" {
+            .Some("/srv/arbo-backups")
+        } else {
+            .None
+        }
+    })?
+    let unit = arbo.server.cli.service.systemd_unit("/opt/bin/arbo", "/etc/arbo/arbo.env", prod_cfg)?
+    assert unit.contains("\nExecStart=/opt/bin/arbo serve\n")
+    assert unit.contains("\nEnvironmentFile=/etc/arbo/arbo.env\n")
+    assert unit.contains("\nReadWritePaths=/srv/arbo /srv/arbo-backups\n")
+    assert unit.contains("\nUser=arbo\n")
+
+    let rel_cfg = p9_config(.Dev, "data/arbo.db", .None, .None)
+    let rel_res: Result<str, arbo.server.cli.service.Error> = try {
+        .Ok(arbo.server.cli.service.systemd_unit("/opt/bin/arbo", "/etc/arbo/arbo.env", rel_cfg)?)
+    } catch {
+        err => .Err(err),
+    }
+    match rel_res {
+        .Err(.InvalidPath { message }) => assert message.contains("data/arbo.db"),
+        _ => assert false,
+    }
+
+    let probe_unit = arbo.server.cli.service.probe_systemd_unit("/opt/arbo/arbo")?
+    assert probe_unit.contains("ExecStart=/opt/arbo/arbo probe\n")
+    assert probe_unit.contains("EnvironmentFile=/etc/arbo/probe.env\n")
+
+    let probe_env = arbo.server.cli.service.probe_env_file("https://arbo.example.com/ ", "al_secret123")?
+    assert probe_env == "ARBO_PROBE_SERVER=https://arbo.example.com\nARBO_PROBE_TOKEN=al_secret123\n"
+
+    let bad_tok: Result<str, arbo.server.cli.service.Error> = try {
+        .Ok(arbo.server.cli.service.probe_env_file("https://arbo.example.com", "ak_wrong")?)
+    } catch {
+        err => .Err(err),
+    }
+    assert bad_tok is .Err(.InvalidConfig { .. })
+
+    let table = arbo.server.cli.service.whereis(
+        |k: str| -> Option<str> {
+            if k == "ARBO_DB_PATH" { .Some("/srv/arbo/arbo.db") } else { .None }
+        },
+        .Some("/etc/arbo/arbo.env"),
+        "/usr/local/bin/arbo",
+        .None,
+    )
+    assert table.contains("/etc/arbo/arbo.env")
+    assert table.contains("/srv/arbo/arbo.db")
+    assert table.contains("/etc/systemd/system/arbo.service")
+    assert table.contains("journalctl -u arbo")
+
+    let one = arbo.server.cli.service.whereis(
+        |_k: str| -> Option<str> { .None },
+        .None,
+        "/usr/local/bin/arbo",
+        .Some(.Service),
+    )
+    assert one == "/etc/systemd/system/arbo.service\n"
+}
+
+test "cli_admin create, reset-password, reset-sign-in, and build_setup_env work end-to-end" {
+    let (env_text, cfg) = arbo.server.cli.admin.build_setup_env("", |k: str| -> Option<str> {
+        if k == "ARBO_BASE_URL" {
+            .Some("https://status.arbo.test")
+        } else {
+            .None
+        }
+    })?
+    assert env_text.contains("ARBO_ENV=prod\n")
+    assert env_text.contains("ARBO_BASE_URL=https://status.arbo.test\n")
+    assert cfg.env == .Prod
+    assert cfg.db_path == "/var/lib/arbo/arbo.db"
+    assert cfg.backup_dir == .Some("/var/backups/arbo")
+
+    let parsed_cmd = arbo.server.cli.admin.parse_admin_args(["reset-sign-in", "--email", "ops@arbo.test"])?
+    assert parsed_cmd == .ResetSignIn { email: "ops@arbo.test" }
+
+    provide { P9FixedClock, P9SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let user = arbo.server.cli.admin.create_super_admin("Admin@Arbo.Test", "correct-horse-1", P9_NOW)?
+        assert user.email == "admin@arbo.test"
+        assert user.role == .SuperAdmin
+
+        let limiter = std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(
+            arbo.core.rate_limit.Limiter.with_key(p9_sip_key()),
+        )
+        defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move limiter)
+
+        let first_login = arbo.server.accounts.login(limiter, "admin@arbo.test", "correct-horse-1", P9_NOW)?
+        assert first_login is .Session { .. }
+        let .Session { token: old_tok } = first_login else {
+            assert false
+            return
+        }
+        assert arbo.server.accounts.resolve_session_user(old_tok, P9_NOW)? is .Some(_)
+
+        arbo.server.cli.admin.reset_password("admin@arbo.test", "new-strong-pass-2", P9_NOW + 10)?
+        assert arbo.server.accounts.resolve_session_user(old_tok, P9_NOW + 10)? is .None
+
+        let old_pw_res: Result<arbo.server.accounts.SignIn, arbo.server.accounts.Error> = try {
+            .Ok(arbo.server.accounts.login(limiter, "admin@arbo.test", "correct-horse-1", P9_NOW + 10)?)
+        } catch {
+            arbo.server.accounts.Error.BadCredentials => .Err(.BadCredentials),
+            err => fail err,
+        }
+        assert old_pw_res is .Err(.BadCredentials)
+
+        let new_login = arbo.server.accounts.login(limiter, "admin@arbo.test", "new-strong-pass-2", P9_NOW + 10)?
+        assert new_login is .Session { .. }
+
+        let link = arbo.server.cli.admin.reset_sign_in(P9_BASE, "admin@arbo.test", P9_NOW + 20)?
+        assert link.starts_with("$P9_BASE/invite/")
+        let pair = std.text.rsplit_once(link, "/") catch {
+            NotFound { .. } => std.text.Pair { before: "", after: "" }
+        }
+        assert arbo.server.accounts.invite_is_usable(pair.after, P9_NOW + 20)?
+    }
+}
+
+test "reset-state qa and demo seeds populate valid ARBO schema rows" {
+    provide { P9FixedClock, P9SeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.new(p9_config(.Test, ":memory:", .None, .Some("tok-p9")), p9_sip_key())
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            std.sys.Fs.Empty,
+            arbo.server.notify.smtp.Mailer.LogOnly,
+            arbo.server.storage.BlobStore.Memory,
+            ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let qa_res = http.Call.execute(
+                http.ClientRequest.post("$P9_BASE/admin/reset-state")
+                    .with_header("x-reset-token", "tok-p9")?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"seed\":\"qa\"}"),
+            )?
+            assert qa_res.status == 204
+            assert sql"SELECT count(*) FROM users".scalar<i64>()? == 2
+            assert sql"SELECT count(*) FROM projects".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM monitors".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM heartbeats".scalar<i64>()? == 1
+
+            let demo_res = http.Call.execute(
+                http.ClientRequest.post("$P9_BASE/admin/reset-state")
+                    .with_header("x-reset-token", "tok-p9")?
+                    .with_header("Content-Type", "application/json")?
+                    .with_text_body("{\"seed\":\"demo\"}"),
+            )?
+            assert demo_res.status == 204
+            assert sql"SELECT count(*) FROM users".scalar<i64>()? == 2
+            assert sql"SELECT count(*) FROM monitors".scalar<i64>()? == 2
+            assert sql"SELECT count(*) FROM changelog_entries".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "assets serve MIME, gzip, immutable headers, reject traversal, and fall back to SPA outside /api/" {
+    assert arbo.server.assets.mime_type("app.js") == "text/javascript; charset=utf-8"
+    assert arbo.server.assets.mime_type("site.css") == "text/css; charset=utf-8"
+    assert arbo.server.assets.mime_type("logo.svg") == "image/svg+xml"
+    assert arbo.server.assets.mime_type("font.woff2") == "font/woff2"
+    assert arbo.server.assets.mime_type("icon.png") == "image/png"
+    assert arbo.server.assets.mime_type("pic.webp") == "image/webp"
+    assert arbo.server.assets.mime_type("data.json") == "application/json"
+    assert arbo.server.assets.mime_type("app.js.map") == "application/json"
+    assert arbo.server.assets.mime_type("favicon.ico") == "image/x-icon"
+
+    assert !arbo.server.assets.is_safe_rel_path("../secret")
+    assert !arbo.server.assets.is_safe_rel_path("..\\secret")
+    assert !arbo.server.assets.is_safe_rel_path("a/../b")
+    assert !arbo.server.assets.is_safe_rel_path("%2e%2e/secret")
+    assert !arbo.server.assets.is_safe_rel_path("foo%5cbar")
+    assert !arbo.server.assets.is_safe_rel_path("/etc/passwd")
+    assert arbo.server.assets.is_safe_rel_path("app-abc123.js")
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, P9FixedClock, P9SeqRandom, sql.sqlite.Memory } {
+        let root = p9_temp_root("arbo_p9_assets")?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root)? }
+        }
+        let dist_dir = p9_join(root, "web/dist")
+        let assets_dir = p9_join(dist_dir, "assets")
+        let static_dir = p9_join(root, "static")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        std.sys.Fs.make_dir_all(static_dir)?
+
+        let big_js = p9_repeat("console.log('arbo-monitor-static-asset-payload');\n", 40)
+        p9_write_text(p9_join(dist_dir, "index.html"), "<!doctype html><html><body>ARBO SPA</body></html>")?
+        p9_write_text(p9_join(assets_dir, "app-1234.js"), big_js)?
+        p9_write_text(p9_join(static_dir, "theme.css"), "body{color:#111}")?
+        p9_write_text(p9_join(root, "secret"), "top-secret")?
+
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.with_static_dir(
+            arbo.server.state.AppState.new(p9_config(.Test, ":memory:", .None, .None), p9_sip_key()),
+            .Some(root.clone()),
+        )
+
+        // Direct traversal checks on dispatch() guarantee 404 even if a client bypasses URL normalization.
+        let trav1 = arbo.server.assets.dispatch(arbo.server.assets.ROUTE_ASSETS, .Get, "/assets/../secret", .None, .Some(root.clone()))
+        let trav2 = arbo.server.assets.dispatch(arbo.server.assets.ROUTE_STATIC, .Get, "/static/..\\secret", .None, .Some(root.clone()))
+        let .Some(t1) = trav1 else { assert false; return }
+        let .Some(t2) = trav2 else { assert false; return }
+        assert t1.status == 404
+        assert t2.status == 404
+
+        provide {
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            arbo.server.notify.smtp.Mailer.LogOnly,
+            arbo.server.storage.BlobStore.Memory,
+            ArboApp(move state),
+            http.Call.Loopback,
+        } {
+            let root_res = http.Call.execute(http.ClientRequest.get("$P9_BASE/"))?
+            assert root_res.status == 200
+            assert root_res.header("cache-control") == .Some("no-cache")
+            assert root_res.header("content-type") == .Some("text/html; charset=utf-8")
+            assert std.bytes.to_str(root_res.body.view_of())?.contains("ARBO SPA")
+
+            let spa_res = http.Call.execute(http.ClientRequest.get("$P9_BASE/projects/foo"))?
+            assert spa_res.status == 200
+            assert spa_res.header("cache-control") == .Some("no-cache")
+            assert std.bytes.to_str(spa_res.body.view_of())?.contains("ARBO SPA")
+
+            let js_res = http.Call.execute(
+                http.ClientRequest.get("$P9_BASE/assets/app-1234.js")
+                    .with_header("Accept-Encoding", "gzip")?,
+            )?
+            assert js_res.status == 200
+            assert js_res.header("content-type") == .Some("text/javascript; charset=utf-8")
+            assert js_res.header("cache-control") == .Some("public, max-age=31536000, immutable")
+            assert js_res.header("content-encoding") == .Some("gzip")
+            assert js_res.header("vary") == .Some("accept-encoding")
+            let raw_js = std.compress.gzip.decompress(js_res.body.view_of(), 1024 * 1024)?
+            assert std.bytes.to_str(raw_js.view_of())? == big_js
+
+            let css_res = http.Call.execute(http.ClientRequest.get("$P9_BASE/static/theme.css"))?
+            assert css_res.status == 200
+            assert css_res.header("content-type") == .Some("text/css; charset=utf-8")
+            assert css_res.header("cache-control") == .Some("public, max-age=31536000, immutable")
+
+            let api_404 = http.Call.execute(http.ClientRequest.get("$P9_BASE/api/unknown"))?
+            assert api_404.status == 404
+            assert std.bytes.to_str(api_404.body.view_of())?.contains("\"code\":\"not_found\"")
+
+            let post_csrf = http.Call.execute(http.ClientRequest.post("$P9_BASE/unknown"))?
+            assert post_csrf.status == 403
+
+            let post_404 = http.Call.execute(
+                http.ClientRequest.post("$P9_BASE/unknown")
+                    .with_header("Origin", P9_BASE)?,
+            )?
+            assert post_404.status == 404
+
+            let http_trav = http.Call.execute(http.ClientRequest.get("$P9_BASE/assets/%2e%2e/secret"))?
+            assert http_trav.status == 404
+        }
+    }
+}

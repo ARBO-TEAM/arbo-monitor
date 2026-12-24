@@ -1,0 +1,464 @@
+namespace arbo.server.multipart
+
+/// Maximum byte length of a single non-image multipart field (SEC-19 gate).
+pub const FIELD_LIMIT: u64 = 64 * 1024
+
+/// Maximum combined byte length of all non-image multipart fields (128 KiB).
+pub const MAX_TEXT_BYTES: u64 = 128 * 1024
+
+/// Maximum number of image parts accepted on one ticket submission.
+pub const MAX_IMAGES: u64 = arbo.core.caps.IMAGES_PER_TICKET
+
+/// Maximum byte size of a single uploaded image (10 MiB).
+pub const MAX_IMAGE_BYTES: u64 = arbo.core.caps.IMAGE_BYTES
+
+/// Maximum combined byte size of all uploaded images on one ticket (15 MiB).
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = arbo.core.caps.TICKET_IMAGE_BYTES
+
+/// Maximum total byte size of a multipart ticket request body (16 MiB).
+pub const MAX_FORM_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum bytes allowed for one part's headers and framing overhead.
+pub const MAX_PART_OVERHEAD_BYTES: u64 = 64 * 1024
+
+/// Maximum seconds a single multipart part may take to arrive (10 MB at ~0.7 Mbit/s).
+pub const ARRIVE_TIMEOUT_S: u64 = 120
+
+/// Maximum seconds to drain a rejected multipart upload body.
+pub const DRAIN_TIMEOUT_S: u64 = 60
+
+priv const MAX_BOUNDARY_LEN: u64 = 70
+priv const MAX_HEADER_LINE_BYTES: u64 = 4096
+
+/// Text fields extracted before any image bytes are read or kept (SEC-19 gate).
+@derive(Eq, Show)
+pub struct TextFields {
+    pub ref_id: str
+    pub title: str
+    pub description: str
+    pub page_url: Option<str>
+    pub stage: str
+}
+
+/// Returns an empty `TextFields` record.
+pub fn TextFields.empty() -> TextFields {
+    TextFields {
+        ref_id: "",
+        title: "",
+        description: "",
+        page_url: .None,
+        stage: "",
+    }
+}
+
+/// Parsed RFC 7578 ticket form with validated text fields and raw image parts.
+@derive(Eq)
+pub struct Form {
+    pub fields: TextFields
+    pub images: Vec<Vec<u8>>
+}
+
+impl std.Show for Form {
+    fn show(f: Form, mut s: str) {
+        s.push("MultipartForm { title_len: ")
+        std.text.push_u64(mut s, f.fields.title.len())
+        s.push(", images: ")
+        std.text.push_u64(mut s, f.images.len())
+        s.push(" }")
+    }
+}
+
+/// Errors produced while parsing or gating an RFC 7578 multipart ticket submission.
+@derive(Eq, Show)
+pub enum Error {
+    Unreadable { message: str }
+    TooLarge
+    FieldTooLarge
+    Images { message: str }
+    GateRefused
+}
+
+/// True when `path` is one of the three ticket-filing routes that accept 16 MiB multipart forms:
+/// `/api/v1/tickets`, `/api/ui/public/{slug}/report`, or `/api/ui/projects/{slug}/tickets`.
+pub fn is_multipart_ticket_path(path: str) -> bool {
+    if path == "/api/v1/tickets" {
+        return true
+    }
+    if path.starts_with("/api/ui/public/") && path.ends_with("/report") {
+        let prefix: u64 = 15
+        let suffix: u64 = 7
+        if path.len() > prefix + suffix {
+            let slug = path[prefix..path.len() - suffix]
+            return !slug.is_empty() && !slug.contains("/")
+        }
+        return false
+    }
+    if path.starts_with("/api/ui/projects/") && path.ends_with("/tickets") {
+        let prefix: u64 = 17
+        let suffix: u64 = 8
+        if path.len() > prefix + suffix {
+            let slug = path[prefix..path.len() - suffix]
+            return !slug.is_empty() && !slug.contains("/")
+        }
+        return false
+    }
+    false
+}
+
+/// True when `content_type` starts with `multipart/form-data` (ASCII case-insensitive).
+pub fn is_multipart_content_type(content_type: str) -> bool {
+    let trimmed = std.text.trim(content_type)
+    let prefix = "multipart/form-data"
+    if trimmed.len() < prefix.len() {
+        return false
+    }
+    if std.text.get_view(trimmed, 0, prefix.len()) is .Some(v) {
+        if !std.text.eq_ignore_ascii_case(v, prefix) {
+            return false
+        }
+        if trimmed.len() == prefix.len() {
+            return true
+        }
+        let next = trimmed.byte(prefix.len())
+        next == ';' || next == ' ' || next == '\t'
+    } else {
+        false
+    }
+}
+
+priv fn unquote_param(raw: str) -> Option<str> {
+    let t = std.text.trim(raw)
+    if t.is_empty() {
+        return .None
+    }
+    if t.byte(0) == '"' {
+        if t.len() < 2 || t.byte(t.len() - 1) != '"' {
+            return .None
+        }
+        let out: Vec<u8> = Vec.with_capacity_u8(t.len() - 2)
+        let i: u64 = 1
+        let end = t.len() - 1
+        while i < end {
+            let b = t.byte(i)
+            if b == '\\' {
+                if i + 1 >= end {
+                    return .None
+                }
+                let esc = t.byte(i + 1)
+                if esc == '\r' || esc == '\n' {
+                    return .None
+                }
+                out.push(esc)
+                i += 2
+            } else {
+                if b == '\r' || b == '\n' {
+                    return .None
+                }
+                out.push(b)
+                i += 1
+            }
+        }
+        if out.is_empty() {
+            .None
+        } else {
+            let s = std.bytes.to_str(out.view_of()) catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(s)
+        }
+    } else {
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b <= 0x20 || b == 0x7F || b == '"' || b == ';' {
+                return .None
+            }
+        }
+        .Some(t.clone())
+    }
+}
+
+/// Extracts and validates the RFC 2046 `boundary` parameter from a `multipart/form-data` header.
+pub fn extract_boundary(content_type: str) -> Option<str> {
+    if !is_multipart_content_type(content_type) {
+        return .None
+    }
+    let parts = std.text.split(content_type, ";")
+    for i in 1..parts.len() {
+        let param = std.text.trim(parts[i])
+        let pair = std.text.split_once(param, "=") catch {
+            NotFound { .. } => continue,
+        }
+        if std.text.eq_ignore_ascii_case(std.text.trim(pair.before), "boundary") {
+            let .Some(b) = unquote_param(pair.after) else {
+                return .None
+            }
+            if b.is_empty() || b.len() > MAX_BOUNDARY_LEN {
+                return .None
+            }
+            for j in 0..b.len() {
+                let c = b.byte(j)
+                if c < 0x21 || c > 0x7E {
+                    return .None
+                }
+            }
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn match_bytes(hay: [u8], at: u64, needle: [u8]) -> bool {
+    if at > hay.len() || needle.len() > hay.len() - at {
+        return false
+    }
+    for i in 0..needle.len() {
+        if hay[at + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_bytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || from > hay.len() || needle.len() > hay.len() - from {
+        return .None
+    }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        if hay[i] == needle[0] && match_bytes(hay, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_lwsp(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && (data[i] == ' ' || data[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn find_next_boundary(data: [u8], from: u64, delim: [u8]) -> Option<(u64, u64, bool)> {
+    let pos = from
+    while pos < data.len() {
+        let .Some(hit) = find_bytes(data, pos, delim) else {
+            return .None
+        }
+        let after = hit + delim.len()
+        if after + 2 <= data.len() && data[after] == '-' && data[after + 1] == '-' {
+            let tail = skip_lwsp(data, after + 2)
+            let ok_end = tail == data.len()
+                || (tail + 2 <= data.len() && data[tail] == '\r' && data[tail + 1] == '\n')
+                || (tail < data.len() && data[tail] == '\n')
+            if ok_end {
+                return .Some((hit, tail, true))
+            }
+        }
+        let after_lwsp = skip_lwsp(data, after)
+        if after_lwsp + 2 <= data.len() && data[after_lwsp] == '\r' && data[after_lwsp + 1] == '\n' {
+            return .Some((hit, after_lwsp + 2, false))
+        }
+        pos = after
+    }
+    .None
+}
+
+priv fn parse_disposition_name(value: str) -> Option<str> {
+    let parts = std.text.split(value, ";")
+    if parts.is_empty() {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(std.text.trim(parts[0]), "form-data") {
+        return .None
+    }
+    for i in 1..parts.len() {
+        let p = std.text.trim(parts[i])
+        let pair = std.text.split_once(p, "=") catch {
+            NotFound { .. } => continue,
+        }
+        if std.text.eq_ignore_ascii_case(std.text.trim(pair.before), "name") {
+            return unquote_param(pair.after)
+        }
+    }
+    .None
+}
+
+priv fn parse_part_name(headers_raw: [u8]) -> Result<str, Error> {
+    if headers_raw.len() > MAX_PART_OVERHEAD_BYTES {
+        return .Err(.Unreadable { message: "multipart part headers too large" })
+    }
+    let text = std.bytes.to_str(headers_raw) catch {
+        std.Malformed { .. } => return .Err(.Unreadable { message: "multipart headers are not UTF-8" }),
+    }
+    let lines = std.text.split(text, "\r\n")
+    let found: Option<str> = .None
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.len() > MAX_HEADER_LINE_BYTES {
+            return .Err(.Unreadable { message: "multipart header line too long" })
+        }
+        if line.is_empty() {
+            continue
+        }
+        let pair = std.text.split_once(line, ":") catch {
+            NotFound { .. } => return .Err(.Unreadable { message: "malformed multipart header" }),
+        }
+        if std.text.eq_ignore_ascii_case(std.text.trim(pair.before), "content-disposition") {
+            if found is .Some(_) {
+                return .Err(.Unreadable { message: "duplicate Content-Disposition header" })
+            }
+            let .Some(name) = parse_disposition_name(pair.after) else {
+                return .Err(.Unreadable { message: "missing form-data field name" })
+            }
+            found = .Some(name)
+        }
+    }
+    match found {
+        .Some(name) => .Ok(name),
+        .None => .Err(.Unreadable { message: "missing Content-Disposition header" }),
+    }
+}
+
+priv fn set_text_field(mut fields: TextFields, name: str, move value: str) {
+    if name == "ref_id" {
+        fields.ref_id = move value
+    } else if name == "title" {
+        fields.title = move value
+    } else if name == "description" {
+        fields.description = move value
+    } else if name == "page_url" {
+        fields.page_url = .Some(move value)
+    } else if name == "stage" {
+        fields.stage = move value
+    }
+}
+
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    if end <= start || end > data.len() {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(end - start)
+    out.push_bytes(data[start..end])
+    out
+}
+
+/// Parses an RFC 7578 `multipart/form-data` ticket body with the SEC-19 gate.
+///
+/// Enforces:
+/// - Total form body `<= MAX_FORM_BYTES` (16 MiB).
+/// - Each non-image field `<= FIELD_LIMIT` (64 KiB) and combined text fields `<= MAX_TEXT_BYTES` (128 KiB).
+/// - All non-image fields must precede the first `images` part.
+/// - `gate(fields)` runs BEFORE any image part bytes are copied or retained.
+/// - At most `MAX_IMAGES` (4) `images` parts (blank parts count too).
+/// - Each image `<= MAX_IMAGE_BYTES` (10 MiB) and combined images `<= MAX_TOTAL_IMAGE_BYTES` (15 MiB).
+pub fn parse_gated(
+    content_type: str,
+    body: [u8],
+    gate: |TextFields| -> bool,
+) -> Result<Form, Error> {
+    if body.len() > MAX_FORM_BYTES {
+        return .Err(.TooLarge)
+    }
+    let .Some(boundary) = extract_boundary(content_type) else {
+        return .Err(.Unreadable { message: "missing or invalid multipart boundary" })
+    }
+    let open_str = "--$boundary"
+    let next_str = "\r\n--$boundary"
+    let open_bytes = std.bytes.of_str(open_str)
+    let next_bytes = std.bytes.of_str(next_str)
+    let open_v = open_bytes.view_of()
+    let next_v = next_bytes.view_of()
+
+    let start_pos: u64 = 0
+    if !match_bytes(body, 0, open_v) {
+        return .Err(.Unreadable { message: "multipart body does not start with boundary" })
+    }
+    let first_after = open_v.len()
+    if first_after + 2 <= body.len() && body[first_after] == '-' && body[first_after + 1] == '-' {
+        return .Ok(Form { fields: TextFields.empty(), images: [] })
+    }
+    let first_lwsp = skip_lwsp(body, first_after)
+    if first_lwsp + 2 > body.len() || body[first_lwsp] != '\r' || body[first_lwsp + 1] != '\n' {
+        return .Err(.Unreadable { message: "malformed opening multipart boundary" })
+    }
+    start_pos = first_lwsp + 2
+
+    let fields = TextFields.empty()
+    let images: Vec<Vec<u8>> = []
+    let text_bytes: u64 = 0
+    let image_parts: u64 = 0
+    let image_bytes: u64 = 0
+    let gated_ok = false
+    let header_sep = std.bytes.of_str("\r\n\r\n")
+    let sep_v = header_sep.view_of()
+
+    loop {
+        let .Some(hdr_end) = find_bytes(body, start_pos, sep_v) else {
+            return .Err(.Unreadable { message: "unterminated multipart part headers" })
+        }
+        let name = match parse_part_name(body[start_pos..hdr_end]) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        let part_start = hdr_end + 4
+        let .Some((part_end, next_pos, is_final)) = find_next_boundary(body, part_start, next_v) else {
+            return .Err(.Unreadable { message: "unterminated multipart part body" })
+        }
+        let part_len = part_end - part_start
+
+        if name != "images" {
+            if image_parts > 0 {
+                return .Err(.Images { message: "Send the images after every other field." })
+            }
+            if part_len > FIELD_LIMIT {
+                return .Err(.FieldTooLarge)
+            }
+            let next_text = std.u64.checked_add(text_bytes, part_len) catch {
+                std.Overflow { .. } => return .Err(.TooLarge),
+            }
+            if next_text > MAX_TEXT_BYTES {
+                return .Err(.TooLarge)
+            }
+            let value = std.bytes.to_str(body[part_start..part_end]) catch {
+                std.Malformed { .. } => return .Err(.Unreadable { message: "$name is not UTF-8 text" }),
+            }
+            text_bytes = next_text
+            set_text_field(mut fields, name, value)
+        } else {
+            image_parts = std.u64.saturating_add(image_parts, 1)
+            if image_parts > MAX_IMAGES {
+                return .Err(.Images { message: "A ticket takes up to 4 images." })
+            }
+            if !gated_ok {
+                if !gate(fields) {
+                    return .Err(.GateRefused)
+                }
+                gated_ok = true
+            }
+            if part_len > MAX_IMAGE_BYTES {
+                return .Err(.Images { message: "Each image must be 10 MB or less." })
+            }
+            if part_len > 0 {
+                let next_img = std.u64.checked_add(image_bytes, part_len) catch {
+                    std.Overflow { .. } => return .Err(.Images { message: "The images of a ticket must be 15 MB or less together." }),
+                }
+                if next_img > MAX_TOTAL_IMAGE_BYTES {
+                    return .Err(.Images { message: "The images of a ticket must be 15 MB or less together." })
+                }
+                image_bytes = next_img
+                images.push(copy_slice(body, part_start, part_end))
+            }
+        }
+
+        if is_final {
+            break
+        }
+        start_pos = next_pos
+    }
+
+    .Ok(Form { fields, images })
+}

@@ -1,0 +1,112 @@
+namespace arbo.core.rate_limit
+
+/// Result of checking or counting a key against a fixed-window limit.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Allow
+    Deny { retry_after_s: i64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct WindowEntry {
+    start: i64
+    count: u32
+    end_at: i64
+}
+
+/// Pure fixed-window rate limiter keyed by a caller-supplied SipHash key.
+pub struct Limiter {
+    priv by_key: std.SecureMap<str, WindowEntry>
+    priv swept_at: i64
+}
+
+priv fn window_bounds(now: i64, window_s: i64) -> (i64, i64, i64) {
+    let rem = std.i64.rem_floor(now, window_s)
+    let start = std.i64.saturating_sub(now, rem)
+    let end = std.i64.saturating_add(start, window_s)
+    let left = std.i64.saturating_sub(end, now)
+    let retry = if left > 1 { left } else { 1 }
+    (start, end, retry)
+}
+
+/// Creates an empty limiter using `key` for HashDoS-safe map hashing.
+pub fn Limiter.with_key(key: std.crypto.SipKey) -> Limiter {
+    Limiter {
+        by_key: std.SecureMap.with_key(key),
+        swept_at: std.i64.MIN,
+    }
+}
+
+/// Counts one hit for `key` in the `window_s`-second window containing `now`.
+/// A non-positive `window_s` is treated as disabled and returns `Allow` without trapping.
+pub fn Limiter.hit(mut l: Limiter, key: str, limit: u32, window_s: i64, now: i64) -> Verdict {
+    if window_s <= 0 {
+        return .Allow
+    }
+    if now > l.swept_at {
+        l.swept_at = now
+        l.by_key.retain { _, entry => entry.end_at > now }
+    }
+    let (start, end, retry) = window_bounds(now, window_s)
+    if l.by_key.index_of_str_opt(key) is .Some(idx) {
+        let existing = l.by_key.get_cloned_str(key) ?? WindowEntry { start, count: 0, end_at: end }
+        let cur = if existing.start == start { existing.count } else { 0 }
+        if cur >= limit {
+            if existing.start != start {
+                l.by_key.with_value_mut(idx) { mut v =>
+                    v.start = start
+                    v.count = 0
+                    v.end_at = end
+                }
+            }
+            return .Deny { retry_after_s: retry }
+        }
+        let next_count = std.u32.saturating_add(cur, 1)
+        l.by_key.with_value_mut(idx) { mut v =>
+            v.start = start
+            v.count = next_count
+            v.end_at = end
+        }
+        return .Allow
+    }
+    if limit == 0 {
+        return .Deny { retry_after_s: retry }
+    }
+    l.by_key.insert(key.clone(), WindowEntry { start, count: 1, end_at: end })
+    .Allow
+}
+
+/// Takes back one hit counted for `key` in the window containing `now`.
+/// Later windows and unknown keys are left untouched.
+pub fn Limiter.refund(mut l: Limiter, key: str, window_s: i64, now: i64) {
+    if window_s <= 0 {
+        return
+    }
+    let (start, _, _) = window_bounds(now, window_s)
+    if l.by_key.index_of_str_opt(key) is .Some(idx) {
+        l.by_key.with_value_mut(idx) { mut v =>
+            if v.start == start {
+                v.count = std.u32.saturating_sub(v.count, 1)
+            }
+        }
+    }
+}
+
+/// Checks whether `key` is already at or above `limit` in the current window without counting.
+pub fn Limiter.over(l: Limiter, key: str, limit: u32, window_s: i64, now: i64) -> Verdict {
+    if window_s <= 0 {
+        return .Allow
+    }
+    let (start, _, retry) = window_bounds(now, window_s)
+    if l.by_key.get_cloned_str(key) is .Some(entry) {
+        if entry.start == start && entry.count >= limit {
+            return .Deny { retry_after_s: retry }
+        }
+    }
+    .Allow
+}
+
+/// Number of active keys currently stored in the limiter.
+pub fn Limiter.len(l: Limiter) -> u64 {
+    l.by_key.len()
+}

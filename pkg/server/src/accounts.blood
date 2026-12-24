@@ -1,0 +1,1186 @@
+namespace arbo.server.accounts
+
+/// Session cookie name sent to browsers.
+pub const SESSION_COOKIE: str = "arbo_session"
+
+/// Session lifetime in seconds (14 days).
+pub const SESSION_TTL_S: i64 = 14 * 86_400
+
+/// Invite link lifetime in seconds (72 hours).
+pub const INVITE_TTL_S: i64 = 72 * 3_600
+
+/// Minimum password length in Unicode scalar values.
+pub const MIN_PASSWORD: u64 = arbo.server.accounts.password.MIN_PASSWORD
+
+/// Issuer label embedded in TOTP `otpauth://` URIs.
+pub const ISSUER: str = "ARBO"
+
+priv const WRONG_PASSWORDS: u32 = 10
+priv const WRONG_CODES: u32 = 10
+priv const PASSWORD_TRIES: u32 = 10
+priv const BUDGET_WINDOW_S: i64 = 900
+priv const CHALLENGE_TTL_S: i64 = 300
+priv const PENDING_TTL_S: i64 = 600
+priv const MAX_CHALLENGE_ATTEMPTS: i64 = 5
+priv const RECOVERY_CODES: u64 = 10
+
+/// Account role stored in `users.role`.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    SuperAdmin
+    Tl
+    Supervisor
+}
+
+/// Wire string value stored in `users.role`.
+pub fn Role.as_str(role: Role) -> str {
+    match role {
+        .SuperAdmin => "super_admin",
+        .Tl => "tl",
+        .Supervisor => "supervisor",
+    }
+}
+
+/// Parses a stored role string.
+pub fn Role.parse(s: str) -> Option<Role> {
+    if s == "super_admin" {
+        .Some(.SuperAdmin)
+    } else if s == "tl" {
+        .Some(.Tl)
+    } else if s == "supervisor" {
+        .Some(.Supervisor)
+    } else {
+        .None
+    }
+}
+
+/// Whether the role may mutate every project and admin setting.
+pub fn Role.is_admin(role: Role) -> bool {
+    role is .SuperAdmin
+}
+
+/// Whether the role sees every project and admin page.
+pub fn Role.sees_all(role: Role) -> bool {
+    role is .SuperAdmin | .Supervisor
+}
+
+/// Whether the role is strictly read-only.
+pub fn Role.is_read_only(role: Role) -> bool {
+    role is .Supervisor
+}
+
+/// Scope grant attached when a project API key authenticates a request.
+@derive(Eq, Show)
+pub struct KeyGrant {
+    pub project_id: i64
+    pub scope: str
+    pub key_name: str
+}
+
+/// Authenticated principal: either a signed-in user or a scoped project API key.
+@derive(Eq, Show)
+pub struct User {
+    pub id: i64
+    pub email: str
+    pub role: Role
+    pub key: Option<KeyGrant>
+}
+
+/// Builds the synthetic principal for a project API key (`id == 0` matches no user row).
+pub fn User.for_key(move grant: KeyGrant) -> User {
+    User {
+        id: 0,
+        email: "",
+        role: .Tl,
+        key: .Some(grant),
+    }
+}
+
+/// May change anything in every project and admin page.
+pub fn User.is_admin(u: User) -> bool {
+    u.key is .None && u.role.is_admin()
+}
+
+/// Sees every project and admin page (`super_admin` or `supervisor`).
+pub fn User.sees_all(u: User) -> bool {
+    u.key is .None && u.role.sees_all()
+}
+
+/// Owner of UI pins for this principal; `None` for project API keys.
+pub fn User.pin_owner(u: User) -> Option<i64> {
+    if u.key is .None { .Some(u.id) } else { .None }
+}
+
+/// Whether write routes must reject this principal with 403.
+pub fn User.is_read_only(u: User) -> bool {
+    match u.key {
+        .Some(k) => k.scope != "write",
+        .None => u.role.is_read_only(),
+    }
+}
+
+/// Domain view of a row from `users`.
+@derive(Eq, Show)
+pub struct UserRow {
+    pub id: i64
+    pub email: str
+    pub role: str
+    pub password_hash: Option<str>
+    pub disabled_at: Option<i64>
+    pub created_at: i64
+    pub two_factor: bool
+    pub avatar_at: Option<i64>
+}
+
+/// Result of a valid password check.
+@derive(Eq, Show)
+pub enum SignIn {
+    Session { token: str }
+    Code { challenge: str }
+}
+
+/// Current two-factor enrollment state for a user.
+@derive(Copy, Eq, Show)
+pub struct TwoFactorStatus {
+    pub on: bool
+    pub codes_left: i64
+}
+
+/// Pending two-factor setup payload returned to the user.
+@derive(Eq, Show)
+pub struct TwoFactorSetup {
+    pub secret: str
+    pub link: str
+    pub qr: str
+}
+
+/// Email and invite link returned when issuing a sign-in reset invite.
+@derive(Eq, Show)
+pub struct ReinviteResult {
+    pub email: str
+    pub link: str
+}
+
+/// Stored avatar MIME type and raw image bytes.
+@derive(Eq, Show)
+pub struct Avatar {
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// Domain errors across account lifecycle, admin actions, 2FA, and user settings.
+@derive(Eq, Show)
+pub enum Error {
+    EmailTaken
+    InvalidEmail
+    PasswordTooShort
+    BadCredentials
+    TooMany { retry_after_s: i64 }
+    InviteInvalid
+    NoSuchAdmin
+    NoSuchUser
+    Full
+    Yourself
+    NotFound
+    OwnsProjects
+    NotSuperAdmin
+    WrongCode
+    AlreadyOn
+    NotOn
+    NotPending
+    ChallengeGone
+    NoCurrent
+    WrongPassword
+    BadPicture { message: str }
+    Internal { message: str }
+}
+
+/// Human-readable error message matching Monita's contract copy.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .EmailTaken => "An account with this email already exists.",
+        .InvalidEmail => "Enter a valid email address.",
+        .PasswordTooShort => "Use at least 8 characters.",
+        .BadCredentials => "Wrong email or password.",
+        .TooMany { retry_after_s } => "Too many wrong tries for this account, so wait $retry_after_s seconds and try again.",
+        .InviteInvalid => "This link is invalid, expired or already used.",
+        .NoSuchAdmin => "No super admin has this email.",
+        .NoSuchUser => "No active user has this email.",
+        .Full => "This ARBO holds ${arbo.core.caps.USERS} accounts, its limit.",
+        .Yourself => "You cannot change your own account here.",
+        .NotFound => "No such user, or the change does not apply to them.",
+        .OwnsProjects => "This person owns projects, so give their projects to another owner first.",
+        .NotSuperAdmin => "Your account is no longer an active super admin.",
+        .WrongCode => "That code is wrong, so enter the one your authenticator app shows now or a recovery code.",
+        .AlreadyOn => "Two-factor sign-in is already on.",
+        .NotOn => "Two-factor sign-in is off.",
+        .NotPending => "This key expired or was replaced, so select Turn on to get a new one.",
+        .ChallengeGone => "This sign-in has expired, so sign in again.",
+        .NoCurrent => "Enter your current password.",
+        .WrongPassword => "This is not your current password.",
+        .BadPicture { message } => message.clone(),
+        .Internal { message } => message.clone(),
+    }
+}
+
+/// Returns whether cookies should carry the `Secure` attribute for `base_url`.
+pub fn is_secure_base_url(base_url: str) -> bool {
+    base_url.starts_with("https://")
+}
+
+/// Formats the `Set-Cookie` header value for an authenticated session token.
+pub fn session_cookie(raw: str, secure: bool) -> str {
+    let out = std.text.with_capacity(96 + raw.len())
+    out.push(SESSION_COOKIE)
+    out.push("=")
+    out.push(raw)
+    out.push("; Path=/; HttpOnly; SameSite=Lax; Max-Age=")
+    std.text.push_u64(mut out, SESSION_TTL_S.to_u64())
+    if secure {
+        out.push("; Secure")
+    }
+    out
+}
+
+/// Formats the `Set-Cookie` header value that expires `arbo_session`.
+pub fn clear_cookie() -> str {
+    "$SESSION_COOKIE=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+}
+
+/// Extracts a non-empty `arbo_session` cookie value from a `Cookie` header.
+pub fn session_token(cookie_header: Option<str>) -> Option<str> {
+    let .Some(header) = cookie_header else {
+        return .None
+    }
+    let prefix = "$SESSION_COOKIE="
+    let parts = std.text.split(header, ";")
+    for i in 0..parts.len() {
+        let trimmed = std.text.trim(parts[i])
+        if trimmed.starts_with(prefix) {
+            let val = trimmed[prefix.len()..trimmed.len()]
+            if !val.is_empty() {
+                return .Some(val.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Lenient lookup key for sign-in (trimmed, lowercased, <= 254 bytes, contains `@`).
+pub fn email_key(raw: str) -> Option<str> {
+    let key = std.text.lower(std.text.trim(raw))
+    if key.len() <= 254 && key.contains("@") {
+        .Some(key)
+    } else {
+        .None
+    }
+}
+
+priv fn is_atext(b: u8) -> bool {
+    std.text.is_ascii_alnum(b)
+        || b == '!'
+        || b == '#'
+        || b == '$'
+        || b == '%'
+        || b == '&'
+        || b == '\''
+        || b == '*'
+        || b == '+'
+        || b == '-'
+        || b == '/'
+        || b == '='
+        || b == '?'
+        || b == '^'
+        || b == '_'
+        || b == '`'
+        || b == '{'
+        || b == '|'
+        || b == '}'
+        || b == '~'
+}
+
+priv fn valid_local_part(local: str) -> bool {
+    if local.is_empty() || local.len() > 64 {
+        return false
+    }
+    let raw = std.bytes.of_str(local)
+    if raw[0] == '.' || raw[raw.len() - 1] == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else if is_atext(b) {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_domain(domain: str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with("[") {
+        return false
+    }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.contains("@") {
+        return false
+    }
+    let labels = std.text.split(domain, ".")
+    if labels.len() < 2 {
+        return false
+    }
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.is_empty() || label.len() > 63 {
+            return false
+        }
+        let raw = std.bytes.of_str(label)
+        if raw[0] == '-' || raw[raw.len() - 1] == '-' {
+            return false
+        }
+        for j in 0..raw.len() {
+            let b = raw[j]
+            if !std.text.is_ascii_alnum(b) && b != '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates and normalizes a new account email address to ASCII lowercase.
+pub fn normalize_email(raw: str) -> str fails { Error } {
+    let .Some(email) = email_key(raw) else {
+        fail .InvalidEmail
+    }
+    if !std.text.is_ascii(email) {
+        fail .InvalidEmail
+    }
+    let pair = std.text.split_once(email, "@") catch {
+        NotFound { .. } => fail .InvalidEmail
+    }
+    if !valid_local_part(pair.before) || !valid_domain(pair.after) {
+        fail .InvalidEmail
+    }
+    email
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Internal { message: "random entropy unavailable" }
+    }
+    if raw.len() != 16 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let bytes: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    arbo.core.token.token_from_entropy(bytes)
+}
+
+priv fn new_totp_secret() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(20) catch {
+        std.os.Errno { .. } => fail .Internal { message: "random entropy unavailable" }
+    }
+    if raw.len() != 20 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let bytes: [u8; 20] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
+        raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+    ]
+    arbo.core.totp.secret_from_entropy(bytes)
+}
+
+priv fn hash_pw(pw: str) -> str needs { std.sys.Random } fails { Error } {
+    arbo.server.accounts.password.hash_password(pw) catch {
+        arbo.server.accounts.password.Error.TooShort => fail .PasswordTooShort,
+        arbo.server.accounts.password.Error.HashFailed { message } => fail .Internal { message },
+    }
+}
+
+priv fn to_user_row(move raw: arbo.server.accounts.store.RawUserRow) -> UserRow {
+    UserRow {
+        id: raw.id,
+        email: raw.email,
+        role: raw.role,
+        password_hash: raw.password_hash,
+        disabled_at: raw.disabled_at,
+        created_at: raw.created_at,
+        two_factor: raw.two_factor != 0,
+        avatar_at: raw.avatar_at,
+    }
+}
+
+priv fn limiter_hit(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    limit: u32,
+    window_s: i64,
+    now: i64,
+) -> arbo.core.rate_limit.Verdict {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, arbo.core.rate_limit.Verdict>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| -> arbo.core.rate_limit.Verdict {
+            l.hit(key, limit, window_s, now)
+        },
+    )
+}
+
+priv fn limiter_over(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    limit: u32,
+    window_s: i64,
+    now: i64,
+) -> arbo.core.rate_limit.Verdict {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, arbo.core.rate_limit.Verdict>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| -> arbo.core.rate_limit.Verdict {
+            l.over(key, limit, window_s, now)
+        },
+    )
+}
+
+priv fn limiter_refund(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    window_s: i64,
+    now: i64,
+) {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, ()>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| {
+            l.refund(key, window_s, now)
+        },
+    )
+}
+
+priv fn queue_invite_email_tx(
+    mut tx: sql.Tx,
+    email: str,
+    link: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let body = "You are invited to ARBO.\n\nSet your password here:\n$link\n\nThe link works once and expires in 72 hours."
+    arbo.server.outbox.queue_email_tx(mut tx, email, "You are invited to ARBO", body, now)?
+}
+
+priv fn new_session(user_id: i64, now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let raw = random_token()?
+    let hash = arbo.core.token.hash(raw)
+    arbo.server.accounts.store.insert_session(user_id, hash, now + SESSION_TTL_S, now)?
+    raw
+}
+
+priv fn recovery_key(code: str) -> Option<str> {
+    let out = std.text.with_capacity(12)
+    let raw = std.bytes.of_str(code)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    if out.len() == 10 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn new_recovery_code() -> str needs { std.sys.Random } fails { Error } {
+    let raw = random_token()?
+    "${raw[0..5]}-${raw[5..10]}"
+}
+
+priv fn tf_budget_key(user_id: i64) -> str {
+    "2fa:$user_id"
+}
+
+priv fn tf_spent(limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>, user_id: i64, now: i64) -> Option<Error> {
+    match limiter_over(limiter, tf_budget_key(user_id), WRONG_CODES, BUDGET_WINDOW_S, now) {
+        .Deny { retry_after_s } => .Some(.TooMany { retry_after_s }),
+        .Allow => .None,
+    }
+}
+
+priv fn tf_count_wrong(limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>, user_id: i64, now: i64) {
+    let _ = limiter_hit(limiter, tf_budget_key(user_id), WRONG_CODES, BUDGET_WINDOW_S, now)
+}
+
+priv fn spend_code_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    code: str,
+    now: i64,
+) -> Result<bool, Error> needs { sql.Db } fails { sql.Error } {
+    let row = arbo.server.accounts.store.tf_secrets_tx(mut tx, user_id)?
+    let .Some(s) = row else {
+        return .Err(.NotOn)
+    }
+    let .Some(secret) = s.totp_secret else {
+        return .Err(.NotOn)
+    }
+    if arbo.core.totp.check(secret, code, now, s.totp_step) is .Some(step) {
+        arbo.server.accounts.store.tf_set_step_tx(mut tx, user_id, step)?
+        return .Ok(true)
+    }
+    if recovery_key(code) is .Some(key) {
+        let used = arbo.server.accounts.store.tf_use_recovery_tx(
+            mut tx,
+            user_id,
+            arbo.core.token.hash(key),
+            now,
+        )?
+        return .Ok(used)
+    }
+    .Ok(false)
+}
+
+/// Creates the first super admin account (CLI setup path).
+pub fn create_super_admin(
+    email_raw: str,
+    password: str,
+    now: i64,
+) -> User needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let email = normalize_email(email_raw)?
+    let hash = hash_pw(password)?
+    let res: Result<i64, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, Error> {
+        match arbo.server.accounts.store.insert_user_tx(mut tx, email, Role.as_str(.SuperAdmin), .Some(hash), now)? {
+            .Inserted { id } => .Ok(id),
+            .EmailTaken => .Err(.EmailTaken),
+            .Full => .Err(.Full),
+        }
+    })?
+    let id = match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    User {
+        id,
+        email,
+        role: .SuperAdmin,
+        key: .None,
+    }
+}
+
+/// CLI recovery path for a super admin: replaces password, clears sessions, and disables 2FA.
+pub fn reset_super_admin_password(
+    email_raw: str,
+    password: str,
+    now: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let .Some(email) = email_key(email_raw) else {
+        fail .NoSuchAdmin
+    }
+    let hash = hash_pw(password)?
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        match arbo.server.accounts.store.find_user_by_email_tx(mut tx, email)? {
+            .Some(u) => {
+                if u.role == "super_admin" {
+                    arbo.server.accounts.store.set_password_tx(mut tx, u.id, hash, now)?
+                    arbo.server.accounts.store.tf_clear_tx(mut tx, u.id)?
+                    .Ok(())
+                } else {
+                    .Err(.NoSuchAdmin)
+                }
+            }
+            .None => .Err(.NoSuchAdmin),
+        }
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Authenticates an email/password pair under the per-account `signin:{email}` budget.
+pub fn login(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    email_raw: str,
+    password: str,
+    now: i64,
+) -> SignIn needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let .Some(email) = email_key(email_raw) else {
+        fail .BadCredentials
+    }
+    let budget = "signin:$email"
+    if limiter_hit(limiter, budget, WRONG_PASSWORDS, BUDGET_WINDOW_S, now) is .Deny { retry_after_s } {
+        fail .TooMany { retry_after_s }
+    }
+    let user = arbo.server.accounts.store.find_user_by_email(email)?
+    let signed_in = match user {
+        .Some(u) => {
+            if u.disabled_at is .None {
+                match u.password_hash {
+                    .Some(stored) => arbo.server.accounts.password.verify_password(password, stored),
+                    .None => arbo.server.accounts.password.refuse_like_a_check(password),
+                }
+            } else {
+                arbo.server.accounts.password.refuse_like_a_check(password)
+            }
+        }
+        .None => arbo.server.accounts.password.refuse_like_a_check(password),
+    }
+    let .Some(u) = user else {
+        fail .BadCredentials
+    }
+    if !signed_in {
+        fail .BadCredentials
+    }
+    limiter_refund(limiter, budget, BUDGET_WINDOW_S, now)
+    if u.two_factor != 0 {
+        .Code { challenge: tf_challenge(u.id, now)? }
+    } else {
+        .Session { token: new_session(u.id, now)? }
+    }
+}
+
+/// Completes a two-factor sign-in challenge and returns the raw session token.
+pub fn login_code(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    challenge: str,
+    code: str,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let user_id = tf_finish(limiter, challenge, code, now)?
+    new_session(user_id, now)?
+}
+
+/// Deletes the session identified by `raw_token`.
+pub fn logout(raw_token: str) needs { sql.Db } fails { sql.Error } {
+    arbo.server.accounts.store.delete_session(arbo.core.token.hash(raw_token))?
+}
+
+/// Resolves an unexpired session cookie token to its active `User`.
+pub fn resolve_session_user(raw_token: str, now: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    if raw_token.is_empty() {
+        return .None
+    }
+    let row = arbo.server.accounts.store.find_session_user(arbo.core.token.hash(raw_token), now)?
+    let .Some(u) = row else {
+        return .None
+    }
+    let .Some(role) = Role.parse(u.role) else {
+        return .None
+    }
+    .Some(User {
+        id: u.id,
+        email: u.email,
+        role,
+        key: .None,
+    })
+}
+
+/// Creates a user with `role` and atomically queues their 72-hour invite email.
+pub fn invite(
+    base_url: str,
+    email_raw: str,
+    role: Role,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let email = normalize_email(email_raw)?
+    let raw = random_token()?
+    let link = "$base_url/invite/$raw"
+    let hash = arbo.core.token.hash(raw)
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        let user_id = match arbo.server.accounts.store.insert_user_tx(mut tx, email, Role.as_str(role), .None, now)? {
+            .Inserted { id } => id,
+            .EmailTaken => return .Err(.EmailTaken),
+            .Full => return .Err(.Full),
+        }
+        arbo.server.accounts.store.replace_invite_tx(mut tx, user_id, hash, now + INVITE_TTL_S, now)?
+        queue_invite_email_tx(mut tx, email, link, now)?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+    link
+}
+
+/// Creates a TL account and queues its invite email.
+pub fn invite_tl(
+    base_url: str,
+    email_raw: str,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    invite(base_url, email_raw, .Tl, now)?
+}
+
+priv fn reinvite_in_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    hash: str,
+    link: str,
+    now: i64,
+) -> Result<str, Error> needs { sql.Db } fails { sql.Error } {
+    let .Some(email) = arbo.server.accounts.store.active_email_tx(mut tx, user_id)? else {
+        return .Err(.NotFound)
+    }
+    arbo.server.accounts.store.replace_invite_tx(mut tx, user_id, hash, now + INVITE_TTL_S, now)?
+    arbo.server.accounts.store.tf_clear_tx(mut tx, user_id)?
+    queue_invite_email_tx(mut tx, email, link, now)?
+    .Ok(email)
+}
+
+/// Issues a new invite for an active user, invalidating old invites, password, sessions, and 2FA.
+pub fn reinvite(
+    base_url: str,
+    user_id: i64,
+    now: i64,
+) -> ReinviteResult needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let raw = random_token()?
+    let link = "$base_url/invite/$raw"
+    let hash = arbo.core.token.hash(raw)
+    let res: Result<str, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<str, Error> {
+        reinvite_in_tx(mut tx, user_id, hash, link, now)?
+    })?
+    match res {
+        .Ok(email) => ReinviteResult { email, link },
+        .Err(err) => fail err,
+    }
+}
+
+/// CLI fail-safe to reset sign-in for any active user by email.
+pub fn reset_sign_in_by_email(
+    base_url: str,
+    email_raw: str,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let .Some(email) = email_key(email_raw) else {
+        fail .NoSuchUser
+    }
+    let user = arbo.server.accounts.store.find_user_by_email(email)?
+    let .Some(u) = user else {
+        fail .NoSuchUser
+    }
+    if u.disabled_at is .Some(_) {
+        fail .NoSuchUser
+    }
+    let out = reinvite(base_url, u.id, now) catch {
+        Error.NotFound => fail .NoSuchUser,
+        err => fail err,
+    }
+    out.link
+}
+
+/// Returns whether `raw_token` refers to an unused, unexpired invite for an active user.
+pub fn invite_is_usable(raw_token: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = arbo.server.accounts.store.find_invite(arbo.core.token.hash(raw_token))?
+    match row {
+        .Some(inv) => inv.used_at is .None && inv.expires_at > now,
+        .None => false,
+    }
+}
+
+/// Consumes an invite token, sets the user's password, and creates a new session.
+pub fn accept_invite(
+    raw_token: str,
+    password: str,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    if !invite_is_usable(raw_token, now)? {
+        fail .InviteInvalid
+    }
+    let hash = hash_pw(password)?
+    let token_hash = arbo.core.token.hash(raw_token)
+    let res: Result<i64, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, Error> {
+        let .Some(inv) = arbo.server.accounts.store.find_invite_tx(mut tx, token_hash)? else {
+            return .Err(.InviteInvalid)
+        }
+        if inv.used_at is .Some(_) || inv.expires_at <= now {
+            return .Err(.InviteInvalid)
+        }
+        arbo.server.accounts.store.use_invite_tx(mut tx, inv.id, inv.user_id, hash, now)?
+        .Ok(inv.user_id)
+    })?
+    let user_id = match res {
+        .Ok(id) => id,
+        .Err(err) => fail err,
+    }
+    new_session(user_id, now)?
+}
+
+/// Lists up to `caps.USERS` accounts ordered by role descending then email.
+pub fn list_users() -> Vec<UserRow> needs { sql.Db } fails { sql.Error } {
+    let raw_rows = arbo.server.accounts.store.list_users()?
+    let out: Vec<UserRow> = Vec.with_capacity(raw_rows.len())
+    for i in 0..raw_rows.len() {
+        out.push(to_user_row(raw_rows[i].clone()))
+    }
+    out
+}
+
+/// Returns whether an active user signs in with `email`.
+pub fn email_is_active_user(email: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let normalized = std.text.lower(std.text.trim(email))
+    arbo.server.accounts.store.email_is_active_user(normalized)?
+}
+
+/// Returns the email address of `user_id` if the user exists and is not disabled.
+pub fn active_email(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    arbo.server.accounts.store.active_email(user_id)?
+}
+
+/// Returns whether `user_id` is an active tech lead.
+pub fn is_active_tl(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    arbo.server.accounts.store.active_tl_email(user_id)? is .Some(_)
+}
+
+/// Returns whether `user_id` may own projects (active TL or active super admin).
+pub fn can_own_projects(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if arbo.server.accounts.store.active_tl_email(user_id)? is .Some(_) {
+        return true
+    }
+    arbo.server.accounts.store.is_active_super_admin(user_id)?
+}
+
+/// Deletes up to `limit` expired rows each from sessions, invites, challenges, and pending 2FA secrets.
+pub fn purge_expired(now: i64, limit: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        arbo.server.accounts.store.purge_expired_tx(mut tx, now, limit)?
+    })?
+}
+
+priv fn ensure_not_self(actor: i64, user_id: i64) fails { Error } {
+    if actor == user_id {
+        fail .Yourself
+    }
+}
+
+/// Changes another active user's role; refuses self-changes, non-admin actors, and demoting project owners to supervisor.
+pub fn set_role(
+    actor: i64,
+    user_id: i64,
+    role: Role,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    ensure_not_self(actor, user_id)?
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if !arbo.server.accounts.store.is_active_super_admin_tx(mut tx, actor)? {
+            return .Err(.NotSuperAdmin)
+        }
+        if role is .Supervisor && arbo.server.accounts.store.user_owns_projects_tx(mut tx, user_id)? {
+            return .Err(.OwnsProjects)
+        }
+        let changed = arbo.server.accounts.store.set_role_tx(mut tx, user_id, Role.as_str(role), now)?
+        if changed { .Ok(()) } else { .Err(.NotFound) }
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Disables another active user, immediately deleting their sessions and invites.
+pub fn disable(
+    actor: i64,
+    user_id: i64,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    ensure_not_self(actor, user_id)?
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if !arbo.server.accounts.store.is_active_super_admin_tx(mut tx, actor)? {
+            return .Err(.NotSuperAdmin)
+        }
+        let changed = arbo.server.accounts.store.disable_user_tx(mut tx, user_id, now)?
+        if changed { .Ok(()) } else { .Err(.NotFound) }
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Re-enables a disabled user account.
+pub fn enable(user_id: i64, now: i64) needs { sql.Db } fails { sql.Error, Error } {
+    let changed = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        arbo.server.accounts.store.enable_user_tx(mut tx, user_id, now)?
+    })?
+    if !changed {
+        fail Error.NotFound
+    }
+}
+
+/// Turns off another active user's two-factor authentication.
+pub fn turn_off_two_factor(
+    actor: i64,
+    user_id: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    ensure_not_self(actor, user_id)?
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if !arbo.server.accounts.store.is_active_super_admin_tx(mut tx, actor)? {
+            return .Err(.NotSuperAdmin)
+        }
+        if arbo.server.accounts.store.active_email_tx(mut tx, user_id)? is .None {
+            return .Err(.NotFound)
+        }
+        arbo.server.accounts.store.tf_clear_tx(mut tx, user_id)?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Issues a sign-in reset invite for another active user as an active super admin.
+pub fn reset_sign_in(
+    base_url: str,
+    actor: i64,
+    user_id: i64,
+    now: i64,
+) -> ReinviteResult needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    ensure_not_self(actor, user_id)?
+    let raw = random_token()?
+    let link = "$base_url/invite/$raw"
+    let hash = arbo.core.token.hash(raw)
+    let res: Result<str, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<str, Error> {
+        if !arbo.server.accounts.store.is_active_super_admin_tx(mut tx, actor)? {
+            return .Err(.NotSuperAdmin)
+        }
+        reinvite_in_tx(mut tx, user_id, hash, link, now)?
+    })?
+    match res {
+        .Ok(email) => ReinviteResult { email, link },
+        .Err(err) => fail err,
+    }
+}
+
+/// Returns whether two-factor authentication is enabled and how many unused recovery codes remain.
+pub fn tf_status(user_id: i64) -> TwoFactorStatus needs { sql.Db } fails { sql.Error } {
+    let row = arbo.server.accounts.store.tf_secrets(user_id)?
+    let on = match row {
+        .Some(s) => s.totp_secret is .Some(_),
+        .None => false,
+    }
+    let codes_left = arbo.server.accounts.store.tf_codes_left(user_id)?
+    TwoFactorStatus { on, codes_left }
+}
+
+/// Starts or replaces a pending TOTP enrollment valid for 600 seconds.
+pub fn tf_start(
+    user_id: i64,
+    email: str,
+    now: i64,
+) -> TwoFactorSetup needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let secret = new_totp_secret()?
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if arbo.server.accounts.store.tf_secrets_tx(mut tx, user_id)? is .Some(s) {
+            if s.totp_secret is .Some(_) {
+                return .Err(.AlreadyOn)
+            }
+        }
+        arbo.server.accounts.store.tf_set_pending_tx(mut tx, user_id, secret, now + PENDING_TTL_S)?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+    let link = arbo.core.totp.otpauth_link(ISSUER, email, secret)
+    let qr = arbo.core.qr.svg(link) catch {
+        arbo.core.qr.Error { message } => fail Error.Internal { message },
+    }
+    TwoFactorSetup { secret, link, qr }
+}
+
+/// Confirms a pending TOTP enrollment with a valid 6-digit code and returns 10 one-time recovery codes.
+pub fn tf_confirm(
+    user_id: i64,
+    code: str,
+    now: i64,
+) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let codes: Vec<str> = Vec.with_capacity(RECOVERY_CODES)
+    let hashes: Vec<str> = Vec.with_capacity(RECOVERY_CODES)
+    for _ in 0..RECOVERY_CODES {
+        let rc = new_recovery_code()?
+        let key = recovery_key(rc) ?? ""
+        hashes.push(arbo.core.token.hash(key))
+        codes.push(rc)
+    }
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if arbo.server.accounts.store.tf_secrets_tx(mut tx, user_id)? is .Some(s) {
+            if s.totp_secret is .Some(_) {
+                return .Err(.AlreadyOn)
+            }
+        }
+        let .Some(pending) = arbo.server.accounts.store.tf_pending_tx(mut tx, user_id, now)? else {
+            return .Err(.NotPending)
+        }
+        let .Some(step) = arbo.core.totp.check(pending, code, now, .None) else {
+            return .Err(.WrongCode)
+        }
+        arbo.server.accounts.store.tf_enable_tx(mut tx, user_id, step, hashes.view_of())?
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+    codes
+}
+
+/// Turns off the signed-in user's own two-factor sign-in using a valid TOTP or recovery code.
+pub fn tf_turn_off(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    user_id: i64,
+    code: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if tf_spent(limiter, user_id, now) is .Some(err) {
+            return .Err(err)
+        }
+        match spend_code_tx(mut tx, user_id, code, now)? {
+            .Ok(true) => {
+                arbo.server.accounts.store.tf_clear_tx(mut tx, user_id)?
+                .Ok(())
+            }
+            .Ok(false) => {
+                tf_count_wrong(limiter, user_id, now)
+                .Err(.WrongCode)
+            }
+            .Err(err) => .Err(err.clone()),
+        }
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Issues a 300-second sign-in challenge token after password verification.
+pub fn tf_challenge(
+    user_id: i64,
+    now: i64,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let raw = random_token()?
+    arbo.server.accounts.store.tf_insert_challenge(arbo.core.token.hash(raw), user_id, now + CHALLENGE_TTL_S)?
+    raw
+}
+
+/// Verifies a code against a live sign-in challenge, enforcing both the 5-attempt cap and `2fa:{user}` budget.
+pub fn tf_finish(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    raw_challenge: str,
+    code: str,
+    now: i64,
+) -> i64 needs { sql.Db } fails { sql.Error, Error } {
+    let hash = arbo.core.token.hash(raw_challenge)
+    // Return Err values instead of failing so attempt increments and challenge deletes commit.
+    let res: Result<i64, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, Error> {
+        let .Some(ch) = arbo.server.accounts.store.tf_find_challenge_tx(mut tx, hash, now)? else {
+            return .Err(.ChallengeGone)
+        }
+        if tf_spent(limiter, ch.user_id, now) is .Some(err) {
+            return .Err(err)
+        }
+        match spend_code_tx(mut tx, ch.user_id, code, now)? {
+            .Ok(true) => {
+                arbo.server.accounts.store.tf_delete_challenge_tx(mut tx, hash)?
+                .Ok(ch.user_id)
+            }
+            .Ok(false) => {
+                tf_count_wrong(limiter, ch.user_id, now)
+                if ch.attempts + 1 >= MAX_CHALLENGE_ATTEMPTS {
+                    arbo.server.accounts.store.tf_delete_challenge_tx(mut tx, hash)?
+                    .Err(.ChallengeGone)
+                } else {
+                    arbo.server.accounts.store.tf_count_attempt_tx(mut tx, hash)?
+                    .Err(.WrongCode)
+                }
+            }
+            .Err(.NotOn) => {
+                arbo.server.accounts.store.tf_delete_challenge_tx(mut tx, hash)?
+                .Err(.ChallengeGone)
+            }
+            .Err(err) => .Err(err.clone()),
+        }
+    })?
+    match res {
+        .Ok(user_id) => user_id,
+        .Err(err) => fail err,
+    }
+}
+
+/// Verifies `current` against the user's stored password hash under the `password:{id}` budget.
+pub fn check_current_password(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    user_id: i64,
+    current: str,
+    now: i64,
+) -> str needs { sql.Db } fails { sql.Error, Error } {
+    if current.is_empty() {
+        fail .NoCurrent
+    }
+    if limiter_hit(limiter, "password:$user_id", PASSWORD_TRIES, BUDGET_WINDOW_S, now) is .Deny { retry_after_s } {
+        fail .TooMany { retry_after_s }
+    }
+    let .Some(stored) = arbo.server.accounts.store.password_hash(user_id)? else {
+        fail .WrongPassword
+    }
+    if !arbo.server.accounts.password.verify_password(current, stored) {
+        fail .WrongPassword
+    }
+    stored
+}
+
+/// Verifies `current`, replaces the password only if unchanged, and deletes all sessions except `session_raw`.
+pub fn change_password(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    user_id: i64,
+    session_raw: str,
+    current: str,
+    next_pw: str,
+    now: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let stored = check_current_password(limiter, user_id, current, now)?
+    if std.text.char_count(next_pw) < MIN_PASSWORD {
+        fail .PasswordTooShort
+    }
+    let hash = hash_pw(next_pw)?
+    let keep = arbo.core.token.hash(session_raw)
+    let changed = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        arbo.server.accounts.store.replace_password_tx(mut tx, user_id, stored, hash, keep, now)?
+    })?
+    if !changed {
+        fail .WrongPassword
+    }
+}
+
+/// Stores a validated PNG or WebP avatar for `user_id`, or removes it when `field` is blank.
+pub fn set_avatar(
+    user_id: i64,
+    field: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let parsed = arbo.server.image.parse(field) catch {
+        arbo.server.image.Error { message } => fail .BadPicture { message },
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        match parsed {
+            .Some(img) => arbo.server.accounts.store.set_avatar_tx(mut tx, user_id, img.mime, img.data, now)?,
+            .None => arbo.server.accounts.store.remove_avatar_tx(mut tx, user_id, now)?,
+        }
+    })?
+}
+
+/// Reads the stored avatar MIME type and raw bytes for `user_id`.
+pub fn avatar(user_id: i64) -> Option<Avatar> needs { sql.Db } fails { sql.Error } {
+    let row = arbo.server.accounts.store.avatar(user_id)?
+    match row {
+        .Some(a) => .Some(Avatar { mime: a.mime, data: a.data }),
+        .None => .None,
+    }
+}
+
+/// Returns the timestamp when `user_id`'s avatar last changed, or `None` without one.
+pub fn avatar_at(user_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    arbo.server.accounts.store.avatar_at(user_id)?
+}

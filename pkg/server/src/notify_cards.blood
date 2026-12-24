@@ -1,0 +1,348 @@
+namespace arbo.server.notify.cards
+
+/// Form payload accepted when creating or editing an alert card.
+@derive(Eq, Show)
+pub struct CardForm {
+    pub section: str
+    pub kind: str
+    pub name: str
+    pub critical: bool
+    pub warning: bool
+    pub new_tickets: bool
+    pub ticket_moves: bool
+    pub emails: str
+    pub url: str
+    pub key: str
+}
+
+priv fn default_name(kind: str) -> str {
+    if kind == "email" {
+        "Email"
+    } else if kind == "json" {
+        "Webhook"
+    } else if kind == "discord" {
+        "Discord"
+    } else if kind == "telegram" {
+        "Telegram"
+    } else if kind == "telegram_bot" {
+        "Global Telegram"
+    } else if kind == "ntfy" {
+        "ntfy"
+    } else {
+        "PagerDuty"
+    }
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses, normalizes, deduplicates, and caps a list of email addresses (`caps.EMAILS_PER_CARD`).
+pub fn email_list(raw: str) -> Result<Vec<str>, arbo.server.notify.format.AlertError> {
+    let parts = arbo.server.notify.store.split_emails(raw)
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let addr = parts[i]
+        let norm = arbo.server.accounts.normalize_email(addr) catch {
+            _ => return .Err(.BadEmail { address: addr.clone() }),
+        }
+        if !contains_str(out.view_of(), norm) {
+            out.push(norm)
+        }
+    }
+    if out.is_empty() {
+        return .Err(.NoEmails)
+    }
+    if out.len() > arbo.core.caps.EMAILS_PER_CARD {
+        return .Err(.TooManyEmails)
+    }
+    .Ok(out)
+}
+
+/// Validates a card form without hitting the database.
+pub fn check(f: CardForm) -> Result<arbo.server.notify.store.SavedCard, arbo.server.notify.format.AlertError> {
+    let kind = std.text.trim(f.kind)
+    if kind == "owner_email" {
+        return .Err(.Fixed)
+    }
+    if kind != "email" && !arbo.server.notify.format.is_format(kind) {
+        return .Err(.BadFormat)
+    }
+    let tickets = f.section == "tickets"
+    if tickets && kind == "pagerduty" {
+        return .Err(.TicketPagerDuty)
+    }
+    let trimmed_name = std.text.trim(f.name)
+    let name = if trimmed_name.is_empty() { default_name(kind) } else { trimmed_name }
+    if std.text.char_count(name) > 60 {
+        return .Err(.NoName)
+    }
+    let (critical, warning, new_tickets, ticket_moves) = if tickets {
+        (false, false, f.new_tickets, f.ticket_moves)
+    } else {
+        (f.critical, f.warning, false, false)
+    }
+    if !(critical || warning || new_tickets || ticket_moves) {
+        return .Err(if tickets { .NoEvent } else { .NoLevel })
+    }
+    let (emails, url, key): (Vec<str>, Option<str>, Option<str>) = if kind == "email" {
+        match email_list(f.emails) {
+            .Ok(list) => (list, .None, .None),
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let pair = match arbo.server.notify.format.check(kind, f.url, f.key) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let .Some(u) = pair.0 else {
+            return .Err(.BadWebhook)
+        }
+        ([], .Some(u), pair.1)
+    }
+    .Ok(arbo.server.notify.store.SavedCard {
+        kind,
+        name,
+        critical,
+        warning,
+        new_tickets,
+        ticket_moves,
+        emails,
+        url,
+        key,
+    })
+}
+
+priv fn checked(
+    project_id: i64,
+    f: CardForm,
+) -> Result<arbo.server.notify.store.SavedCard, arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    let saved = match check(f) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if saved.kind == "telegram_bot" {
+        if arbo.server.notify.telegram.bot_name()? is .None {
+            return .Err(.NoBot)
+        }
+        let chat = saved.key.clone() ?? ""
+        if !arbo.server.notify.telegram.chat_proved(project_id, chat)? {
+            return .Err(.UnprovedChat)
+        }
+    }
+    .Ok(saved)
+}
+
+/// Lists all alert cards belonging to `project_id`.
+pub fn list(project_id: i64) -> Vec<arbo.server.notify.store.AlertCard> needs { sql.Db } fails { sql.Error } {
+    arbo.server.notify.store.list(project_id)?
+}
+
+/// Creates a new custom alert card enforcing `caps.ALERT_CARDS` per section.
+pub fn create(
+    project_id: i64,
+    f: CardForm,
+) -> Result<i64, arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    let saved = match checked(project_id, f)? {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Result<i64, arbo.server.notify.format.AlertError> {
+        if arbo.server.notify.store.own_count_tx(mut tx, project_id, saved.incidents())? >= arbo.core.caps.ALERT_CARDS {
+            return .Err(.Full)
+        }
+        .Ok(arbo.server.notify.store.insert_tx(mut tx, project_id, saved)?)
+    })?
+}
+
+priv fn own_card_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> Result<arbo.server.notify.store.AlertCard, arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.notify.store.one_tx(mut tx, project_id, id)? {
+        .None => .Err(.NotFound),
+        .Some(card) => if card.fixed { .Err(.Fixed) } else { .Ok(card) },
+    }
+}
+
+/// Updates an existing custom alert card (owner cards and cross-section moves are rejected).
+pub fn update(
+    project_id: i64,
+    id: i64,
+    f: CardForm,
+) -> Result<(), arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    let saved = match checked(project_id, f)? {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Result<(), arbo.server.notify.format.AlertError> {
+        let card = match own_card_tx(mut tx, project_id, id)? {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        if (card.section == "incidents") != saved.incidents() {
+            return .Err(.NotFound)
+        }
+        let _ = arbo.server.notify.store.update_tx(mut tx, project_id, id, saved)?
+        .Ok(())
+    })?
+}
+
+/// Deletes a custom alert card (owner cards are protected).
+pub fn delete(
+    project_id: i64,
+    id: i64,
+) -> Result<(), arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Result<(), arbo.server.notify.format.AlertError> {
+        if own_card_tx(mut tx, project_id, id)? is .Err(e) {
+            return .Err(e)
+        }
+        let _ = arbo.server.notify.store.delete_tx(mut tx, project_id, id)?
+        .Ok(())
+    })?
+}
+
+/// Toggles `enabled` on any alert card (including owner cards).
+pub fn set_enabled(
+    project_id: i64,
+    id: i64,
+    on: bool,
+) -> Result<(), arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    let found = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        arbo.server.notify.store.set_enabled_tx(mut tx, project_id, id, on)?
+    })?
+    if found { .Ok(()) } else { .Err(.NotFound) }
+}
+
+/// Seeds the 5 fixed `owner_email` cards for a new project inside the caller's write tx.
+pub fn create_owner_cards_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    arbo.server.notify.store.create_owner_cards_tx(mut tx, project_id)?
+}
+
+priv fn queue_webhook_msg_tx(
+    mut tx: sql.Tx,
+    format: str,
+    url: str,
+    key: Option<str>,
+    slug: str,
+    msg: arbo.server.notify.compose.Composed,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let (target, body) = arbo.server.notify.format.webhook(format, url, key, slug, msg)
+    if format == "telegram_bot" {
+        arbo.server.outbox.queue_telegram_tx(mut tx, target, body, at)?
+    } else {
+        arbo.server.outbox.queue_webhook_tx(mut tx, target, body, at)?
+    }
+}
+
+/// Queues one alert to every enabled card listening to `what`, deduplicating email recipients.
+/// Returns `false` when no card listens.
+pub fn queue_alert_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    slug: str,
+    what: arbo.server.notify.store.Listen,
+    msg: arbo.server.notify.compose.Composed,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let cards = arbo.server.notify.store.listening_tx(mut tx, project_id, what)?
+    if cards.is_empty() {
+        return false
+    }
+    let emails: Vec<str> = []
+    for i in 0..cards.len() {
+        let card = cards[i].clone()
+        if card.kind == "owner_email" {
+            if arbo.server.projects.store.owner_email_tx(mut tx, project_id)? is .Some(owner) {
+                emails.push(owner)
+            }
+        } else if card.kind == "email" {
+            for j in 0..card.emails.len() {
+                emails.push(card.emails[j].clone())
+            }
+        } else if card.url is .Some(url) {
+            queue_webhook_msg_tx(mut tx, card.kind, url, card.key, slug, msg, at)?
+        }
+    }
+    emails.sort()
+    let prev = ""
+    let has_prev = false
+    for i in 0..emails.len() {
+        let addr = emails[i]
+        if !has_prev || addr != prev {
+            arbo.server.outbox.queue_email_tx(mut tx, addr, msg.subject, msg.text, at)?
+            prev = addr.clone()
+            has_prev = true
+        }
+    }
+    true
+}
+
+/// True when the project's daily ticket digest owner card is enabled.
+pub fn digest_on_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let cards = arbo.server.notify.store.listening_tx(mut tx, project_id, .Digest)?
+    !cards.is_empty()
+}
+
+/// Queues a test alert to one card (whether enabled or disabled). For PagerDuty, also queues an
+/// immediate resolve event with the same `dedup_key`. Returns recipient count.
+pub fn send_test(
+    project_id: i64,
+    id: i64,
+    base_url: str,
+    at: i64,
+) -> Result<u64, arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Result<u64, arbo.server.notify.format.AlertError> {
+        let card_opt = arbo.server.notify.store.one_tx(mut tx, project_id, id)?
+        let proj_opt = arbo.server.projects.store.name_slug_tx(mut tx, project_id)?
+        let (.Some(card), .Some(proj)) = (card_opt, proj_opt) else {
+            return .Err(.NotFound)
+        }
+        let msg = arbo.server.notify.compose.test_alert(arbo.server.notify.compose.TestAlert {
+            name: proj.name,
+            slug: proj.slug.clone(),
+            card_name: card.name,
+            base_url: base_url.clone(),
+            at,
+        })
+        if card.kind == "owner_email" {
+            match arbo.server.projects.store.owner_email_tx(mut tx, project_id)? {
+                .Some(owner) => {
+                    arbo.server.outbox.queue_email_tx(mut tx, owner, msg.subject, msg.text, at)?
+                    .Ok(1u64)
+                }
+                .None => .Ok(0u64),
+            }
+        } else if card.kind == "email" {
+            for i in 0..card.emails.len() {
+                arbo.server.outbox.queue_email_tx(mut tx, card.emails[i], msg.subject, msg.text, at)?
+            }
+            .Ok(card.emails.len())
+        } else if card.url is .Some(url) {
+            queue_webhook_msg_tx(mut tx, card.kind, url, card.key, proj.slug, msg, at)?
+            if card.kind == "pagerduty" {
+                let resolved_msg = arbo.server.notify.compose.Composed {
+                    resolves: true,
+                    ..msg
+                }
+                queue_webhook_msg_tx(mut tx, card.kind, url, card.key, proj.slug, resolved_msg, at)?
+            }
+            .Ok(1u64)
+        } else {
+            .Ok(0u64)
+        }
+    })?
+}

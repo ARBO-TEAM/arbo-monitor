@@ -1,0 +1,163 @@
+namespace arbo.server.checks.cert
+
+priv const TAG_SEQUENCE: u8 = 0x30
+priv const TAG_VERSION: u8 = 0xa0
+pub const TAG_UTC_TIME: u8 = 0x17
+pub const TAG_GENERALIZED_TIME: u8 = 0x18
+priv const SECS_PER_DAY: i64 = 86_400
+
+@derive(Copy, Eq, Show)
+priv struct Tlv {
+    tag: u8
+    start: u64
+    end: u64
+    next: u64
+}
+
+priv fn byte_at(b: [u8], idx: u64, limit: u64) -> Option<u8> {
+    if idx < limit && idx < b.len() {
+        .Some(b[idx])
+    } else {
+        .None
+    }
+}
+
+priv fn tlv(b: [u8], at: u64, limit: u64) -> Option<Tlv> {
+    let tag = byte_at(b, at, limit)?
+    let first = byte_at(b, at + 1, limit)?
+    let cursor = at + 2
+    let content_len: u64 = if first < 0x80 {
+        first.to_u64()
+    } else {
+        let count = (first & 0x7f).to_u64()
+        if count == 0 || count > 4 {
+            return .None
+        }
+        let avail = std.u64.saturating_sub(limit, cursor)
+        if avail < count {
+            return .None
+        }
+        let len: u64 = 0
+        for i in 0..count {
+            let x = byte_at(b, cursor + i, limit)?
+            len = (len << 8) | x.to_u64()
+        }
+        cursor = cursor + count
+        len
+    }
+    let avail = std.u64.saturating_sub(limit, cursor)
+    if avail < content_len {
+        return .None
+    }
+    let end = cursor + content_len
+    .Some(Tlv { tag, start: cursor, end, next: end })
+}
+
+priv fn parse_digits(b: [u8], start: u64, count: u64) -> Option<i64> {
+    let acc: i64 = 0
+    for i in 0..count {
+        let ch = byte_at(b, start + i, b.len())?
+        if !std.text.is_ascii_digit(ch) {
+            return .None
+        }
+        let d = (ch - '0').to_i64()
+        let mul = std.i64.checked_mul(acc, 10) catch {
+            std.Overflow { .. } => return .None,
+        }
+        acc = std.i64.checked_add(mul, d) catch {
+            std.Overflow { .. } => return .None,
+        }
+    }
+    .Some(acc)
+}
+
+/// Parses a DER `UTCTime` (`YYMMDDHHMMSSZ`, years 1950 to 2049) or `GeneralizedTime`
+/// (`YYYYMMDDHHMMSSZ`) value slice into Unix seconds.
+pub fn parse_time(tag: u8, bytes: [u8]) -> Option<i64> {
+    let len = bytes.len()
+    if len == 0 {
+        return .None
+    }
+    let last = byte_at(bytes, len - 1, len)?
+    if last != 'Z' {
+        return .None
+    }
+    let digits_len = len - 1
+    let (year, offset): (i64, u64) = if tag == TAG_UTC_TIME && digits_len == 12 {
+        let yy = parse_digits(bytes, 0, 2)?
+        let full = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        (full, 2)
+    } else if tag == TAG_GENERALIZED_TIME && digits_len == 14 {
+        (parse_digits(bytes, 0, 4)?, 4)
+    } else {
+        return .None
+    }
+    let mo = parse_digits(bytes, offset, 2)?
+    let d = parse_digits(bytes, offset + 2, 2)?
+    let h = parse_digits(bytes, offset + 4, 2)?
+    let mi = parse_digits(bytes, offset + 6, 2)?
+    let sec = parse_digits(bytes, offset + 8, 2)?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 60 {
+        return .None
+    }
+    let days = arbo.core.time.days_from_civil(year, mo.to_u32(), d.to_u32())
+    let (ry, rm, rd) = arbo.core.time.civil_from_days(days)
+    if ry != year || rm.to_i64() != mo || rd.to_i64() != d {
+        return .None
+    }
+    let day_secs = std.i64.checked_mul(days, SECS_PER_DAY) catch {
+        std.Overflow { .. } => return .None,
+    }
+    let tod = h * 3600 + mi * 60 + sec
+    let total = std.i64.checked_add(day_secs, tod) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(total)
+}
+
+/// Extracts `tbsCertificate.validity.notAfter` in Unix seconds from a DER-encoded X.509
+/// certificate, returning `None` for malformed or truncated DER.
+pub fn not_after(der: [u8]) -> Option<i64> {
+    let cert = tlv(der, 0, der.len())?
+    if cert.tag != TAG_SEQUENCE {
+        return .None
+    }
+    let tbs = tlv(der, cert.start, cert.end)?
+    if tbs.tag != TAG_SEQUENCE {
+        return .None
+    }
+    let first = tlv(der, tbs.start, tbs.end)?
+    let cur = if first.tag == TAG_VERSION { first.next } else { tbs.start }
+    // Skip serialNumber, signature, and issuer.
+    let after_serial = tlv(der, cur, tbs.end)?.next
+    let after_sig = tlv(der, after_serial, tbs.end)?.next
+    let after_issuer = tlv(der, after_sig, tbs.end)?.next
+    let validity = tlv(der, after_issuer, tbs.end)?
+    if validity.tag != TAG_SEQUENCE {
+        return .None
+    }
+    let not_before = tlv(der, validity.start, validity.end)?
+    let na = tlv(der, not_before.next, validity.end)?
+    if na.end > der.len() {
+        return .None
+    }
+    parse_time(na.tag, der[na.start..na.end])
+}
+
+/// True when `expires_at` is inside `warn_days` of `now` and no warning has already been sent
+/// for this exact certificate expiry.
+pub fn warning_due(
+    expires_at: i64,
+    now: i64,
+    warn_days: Option<i64>,
+    warned_for: Option<i64>,
+) -> bool {
+    let .Some(days) = warn_days else {
+        return false
+    }
+    if warned_for == .Some(expires_at) {
+        return false
+    }
+    let window = std.i64.saturating_mul(days, SECS_PER_DAY)
+    std.i64.saturating_sub(expires_at, now) <= window
+}

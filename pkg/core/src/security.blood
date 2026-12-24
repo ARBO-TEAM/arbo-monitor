@@ -1,0 +1,253 @@
+namespace arbo.core.security
+
+/// `style-src` allows inline styles because Radix positions popovers and dialogs with `style`.
+/// Scripts stay limited to ARBO's own files.
+pub const CSP: str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+priv fn is_ws_or_control(c: u32) -> bool {
+    if c <= 0x20 || (c >= 0x7F && c <= 0x9F) {
+        return true
+    }
+    if c == 0x00A0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 {
+        return true
+    }
+    c >= 0x2000 && c <= 0x200A
+}
+
+priv fn has_ws_or_control(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if is_ws_or_control(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    if std.text.get_view(s, 0, plen) is .Some(v) {
+        std.text.eq_ignore_ascii_case(v, prefix)
+    } else {
+        false
+    }
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let len = host.len()
+    if len >= 2 && host.byte(0) == '[' && host.byte(len - 1) == ']' {
+        if std.text.get_view(host, 1, len - 1) is .Some(v) {
+            let out = std.text.with_capacity(len - 2)
+            out.push(v)
+            return out
+        }
+    }
+    host.clone()
+}
+
+priv fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = std.sys.Ipv4Addr.octets(v4)
+            o[0] == 127
+        }
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+priv fn canonical_ip_text(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => std.sys.Ipv4Addr.text(v4)
+        .V6(v6) => {
+            let o = std.sys.Ipv6Addr.octets(v6)
+            let is_zero_prefix = for i in 0..10 {
+                if o[i] != 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if is_zero_prefix && o[10] == 0xFF && o[11] == 0xFF {
+                let v4_octets: [u8; 4] = [o[12], o[13], o[14], o[15]]
+                return std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_octets(v4_octets))
+            }
+            std.sys.Ipv6Addr.text(v6)
+        }
+    }
+}
+
+priv fn parse_ip_relaxed(raw: str) -> Option<std.sys.IpAddr> {
+    let trimmed = raw.trim()
+    let bare = strip_brackets(trimmed)
+    let ip = std.sys.IpAddr.parse(bare) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ip)
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
+        return true
+    }
+    if parse_ip_relaxed(host) is .Some(ip) {
+        return is_loopback_ip(ip)
+    }
+    false
+}
+
+priv fn effective_port(u: std.url.Url) -> Option<u16> {
+    if u.port is .Some(p) {
+        return .Some(p)
+    }
+    if u.scheme == "http" {
+        return .Some(80)
+    }
+    if u.scheme == "https" {
+        return .Some(443)
+    }
+    .None
+}
+
+/// True when `raw` is an `http://` or `https://` URL (<=2000 bytes) with a non-empty host
+/// and no whitespace or control characters that parsers would silently drop or repair.
+pub fn valid_http_url(raw: str) -> bool {
+    if raw.len() > 2000 {
+        return false
+    }
+    if !starts_with_ignore_ascii_case(raw, "http://") && !starts_with_ignore_ascii_case(raw, "https://") {
+        return false
+    }
+    if has_ws_or_control(raw) {
+        return false
+    }
+    let u = std.url.parse(raw) catch {
+        std.Malformed { .. } => return false
+    }
+    (u.scheme == "http" || u.scheme == "https") && !u.host.is_empty()
+}
+
+/// True when `raw` parses as a URL carrying a username or password.
+pub fn has_userinfo(raw: str) -> bool {
+    let u = std.url.parse(raw) catch {
+        std.Malformed { .. } => return false
+    }
+    !std.url.Url.username(u).is_empty() || !std.url.Url.password(u).is_empty() || !u.userinfo.is_empty()
+}
+
+/// True when `origin` matches `base_url` exactly, or when both are loopback origins sharing
+/// the same scheme and effective port.
+pub fn origin_ok(origin: Option<str>, base_url: str) -> bool {
+    let .Some(orig) = origin else {
+        return false
+    }
+    if orig == base_url {
+        return true
+    }
+    let o = std.url.parse(orig) catch {
+        std.Malformed { .. } => return false
+    }
+    let b = std.url.parse(base_url) catch {
+        std.Malformed { .. } => return false
+    }
+    is_loopback_host(o.host)
+        && is_loopback_host(b.host)
+        && o.scheme == b.scheme
+        && effective_port(o) == effective_port(b)
+}
+
+/// Human-readable reason a browser write was blocked by the Origin check.
+pub fn origin_blocked_message(origin: Option<str>, base_url: str) -> str {
+    if origin is .Some(o) {
+        "This page is at $o, but ARBO's address is $base_url. Open ARBO at its address, or set ARBO_BASE_URL to the address you use."
+    } else {
+        "Request blocked: wrong origin."
+    }
+}
+
+/// Paths whose JSON responses may carry secrets and must emit `Cache-Control: no-store`.
+pub fn is_private_api_path(path: str) -> bool {
+    (path.starts_with("/api/ui/") && !path.starts_with("/api/ui/public/"))
+        || path.starts_with("/api/v1/projects/")
+        || path == "/api/v1/ref-ids"
+}
+
+/// Machine endpoints authenticated with keys or tokens instead of browser Origin/CSRF checks.
+pub fn is_machine_csrf_exempt(path: str) -> bool {
+    path.starts_with("/api/v1/") || path.starts_with("/ping/") || path == "/admin/reset-state"
+}
+
+/// Public browser-callable API paths allowed to receive `Access-Control-Allow-Origin: *`.
+pub fn is_cors_browser_path(path: str) -> bool {
+    path.starts_with("/api/v1/public/") || path.starts_with("/api/v1/tickets")
+}
+
+/// True when `accept_header` lists `coding` without a `q=0` refusal.
+pub fn accepts_encoding(accept_header: str, coding: str) -> bool {
+    let parts = std.text.split(accept_header, ",")
+    for i in 0..parts.len() {
+        let params = std.text.split(parts[i], ";")
+        if params.is_empty() {
+            continue
+        }
+        let name = params[0].trim()
+        if !std.text.eq_ignore_ascii_case(name, coding) {
+            continue
+        }
+        let refused = for j in 1..params.len() {
+            let p = params[j].trim()
+            if starts_with_ignore_ascii_case(p, "q=") {
+                if std.text.get_view(p, 2, p.len()) is .Some(q_raw) {
+                    let q_buf = std.text.with_capacity(q_raw.len())
+                    q_buf.push(q_raw)
+                    let q_trim = q_buf.trim()
+                    let q_val = std.num.parse_f64(q_trim) catch {
+                        std.Malformed { .. } => -1.0
+                    }
+                    if q_val == 0.0 {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !refused {
+            return true
+        }
+    }
+    false
+}
+
+/// Anti-BREACH check: compress JSON only for same-origin/navigation fetches, or cookieless clients.
+pub fn gzip_same_origin_ok(sec_fetch_site: Option<str>, has_cookie: bool) -> bool {
+    if sec_fetch_site is .Some(v) {
+        v == "same-origin" || v == "none"
+    } else {
+        !has_cookie
+    }
+}
+
+/// Extracts caller IP: when `trust_proxy` is true, takes the right-most entry of the last
+/// `X-Forwarded-For` header line if valid; otherwise falls back to canonicalized `peer_ip`.
+pub fn client_ip_from_headers(xff_values: [str], peer_ip: Option<str>, trust_proxy: bool) -> Option<str> {
+    if trust_proxy && !xff_values.is_empty() {
+        let line = xff_values[xff_values.len() - 1]
+        let entry = (std.text.rsplit_once(line, ",") catch {
+            NotFound { .. } => std.text.Pair { before: "", after: line.clone() }
+        }).after
+        if parse_ip_relaxed(entry) is .Some(ip) {
+            return .Some(canonical_ip_text(ip))
+        }
+    }
+    if peer_ip is .Some(raw) {
+        if parse_ip_relaxed(raw) is .Some(ip) {
+            return .Some(canonical_ip_text(ip))
+        }
+    }
+    .None
+}

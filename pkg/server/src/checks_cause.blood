@@ -1,0 +1,145 @@
+namespace arbo.server.checks.cause
+
+/// Maximum bytes retained from a `/fail` ping body after leading whitespace.
+pub const KEEP_BYTES: u64 = 1024
+
+/// Streaming buffer keeping the first 1024 bytes of a `/fail` ping body after leading Unicode
+/// whitespace, cut on a UTF-8 character boundary.
+pub struct Cause {
+    priv kept: Vec<u8>
+    priv pending: Vec<u8>
+    priv started: bool
+}
+
+/// Creates an empty cause buffer.
+pub fn Cause.new() -> Cause {
+    Cause {
+        kept: Vec.with_capacity_u8(KEEP_BYTES),
+        pending: Vec.with_capacity_u8(4),
+        started: false,
+    }
+}
+
+/// True once the buffer has kept all `KEEP_BYTES`; remaining body chunks may be dropped unread.
+pub fn Cause.is_full(c: Cause) -> bool {
+    c.kept.len() >= KEEP_BYTES
+}
+
+priv fn push_slice_capped(mut dst: Vec<u8>, src: [u8]) {
+    let room = std.u64.saturating_sub(KEEP_BYTES, dst.len())
+    if room == 0 {
+        return
+    }
+    let take = if src.len() < room { src.len() } else { room }
+    if take > 0 {
+        dst.push_bytes(src[0..take])
+    }
+}
+
+priv fn valid_utf8_prefix_len(bytes: [u8]) -> u64 {
+    let res: Result<(), std.Malformed> = try {
+        std.bytes.validate_utf8(bytes)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(()) => bytes.len(),
+        .Err(std.Malformed { at }) => at,
+    }
+}
+
+priv fn is_cut_utf8_tail(bytes: [u8]) -> bool {
+    bytes.len() > 0 && bytes.len() <= 3 && std.bytes.utf8_safe_prefix_len(bytes, bytes.len()) == 0
+}
+
+priv fn trim_start_byte_offset(valid_bytes: [u8]) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= valid_bytes.len() {
+            break i
+        }
+        let dec = std.bytes.decode_utf8_at(valid_bytes, i) catch {
+            std.Malformed { .. } => break i,
+        }
+        if !std.text.is_whitespace(dec.c) {
+            break i
+        }
+        continue(i + dec.len)
+    }
+}
+
+priv fn trim_unicode(s: str) -> (u64, u64) {
+    let bytes: [u8] = s
+    let start = trim_start_byte_offset(bytes)
+    let end = loop (i: u64 = start, last_non_ws: u64 = start) {
+        if i >= bytes.len() {
+            break last_non_ws
+        }
+        let dec = std.bytes.decode_utf8_at(bytes, i) catch {
+            std.Malformed { .. } => break bytes.len(),
+        }
+        let next = i + dec.len
+        let keep = if std.text.is_whitespace(dec.c) { last_non_ws } else { next }
+        continue(next, keep)
+    }
+    (start, end)
+}
+
+/// Feeds one body chunk into the buffer. Leading Unicode whitespace split across chunk boundaries
+/// is held in `pending` until completed so it never consumes the 1024-byte budget.
+pub fn Cause.push(mut c: Cause, chunk: [u8]) {
+    if chunk.is_empty() || c.is_full() {
+        return
+    }
+    if !c.started {
+        let joined: Vec<u8> = Vec.with_capacity_u8(c.pending.len() + chunk.len())
+        if !c.pending.is_empty() {
+            joined.push_bytes(c.pending.view_of())
+            c.pending.clear()
+        }
+        joined.push_bytes(chunk)
+        let jv = joined.view_of()
+        let valid_len = valid_utf8_prefix_len(jv)
+        let skip = trim_start_byte_offset(jv[0..valid_len])
+        let rest = jv[skip..joined.len()]
+        if skip == valid_len && is_cut_utf8_tail(rest) {
+            c.pending.push_bytes(rest)
+            return
+        }
+        if rest.is_empty() {
+            return
+        }
+        c.started = true
+        push_slice_capped(mut c.kept, rest)
+        return
+    }
+    push_slice_capped(mut c.kept, chunk)
+}
+
+/// Finalizes the kept cause, dropping any trailing incomplete UTF-8 sequence instead of emitting
+/// `U+FFFD`, replacing invalid inner bytes with `U+FFFD`, and trimming surrounding whitespace.
+pub fn Cause.finish(move c: Cause) -> Option<str> {
+    if c.kept.is_empty() {
+        return .None
+    }
+    let raw = c.kept.view_of()
+    let safe_len = std.bytes.utf8_safe_prefix_len(raw, raw.len())
+    let text = std.text.from_utf8_lossy(raw[0..safe_len])
+    let (trim_start, trim_end) = trim_unicode(text)
+    let kept_len = std.u64.saturating_sub(trim_end, trim_start)
+    if kept_len == 0 {
+        return .None
+    }
+    let limit = if kept_len < KEEP_BYTES { kept_len } else { KEEP_BYTES }
+    let end = std.text.floor_char_boundary(text, trim_start + limit)
+    if end <= trim_start {
+        return .None
+    }
+    if std.text.get_view(text, trim_start, end) is .Some(v) {
+        let out = std.text.with_capacity(end - trim_start)
+        out.push(v)
+        .Some(out)
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,128 @@
+namespace arbo.server.middleware
+
+priv const GZIP_MIN_BYTES: u64 = 1024
+priv const GZIP_LEVEL: u8 = 6
+
+priv fn replace_response(mut res: http.Response, f: |move http.Response| -> http.Response) {
+    let prev = std.mem.replace(mut res, http.Response.empty(200))
+    res = f(move prev)
+}
+
+priv fn strip_header_line(move headers: str, name: str) -> str {
+    let n = headers.len()
+    if n == 0 {
+        return headers
+    }
+    let out = std.text.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let eol = http.line_end_of(headers, pos, n)
+        if eol == n {
+            break
+        }
+        let colon = http.colon_in(headers, pos, eol)
+        let matches = colon > pos && colon < eol && std.bytes.eq_ignore_ascii_case(headers, pos, colon, name)
+        if !matches {
+            out.push(headers[pos..eol + 2])
+        }
+        pos = eol + 2
+    }
+    out
+}
+
+/// Applies SEC-05 security headers and marks private API responses `no-store`.
+pub fn apply_security_headers(path: str, mut res: http.Response) {
+    let is_private = arbo.core.security.is_private_api_path(path)
+    replace_response(mut res, |move r: http.Response| -> http.Response {
+        let next = if is_private {
+            r.with_header("Cache-Control", "no-store")
+        } else {
+            r
+        }
+        // Uploaded images set a stricter CSP of their own, so never overwrite an existing one.
+        let with_csp = if next.header("Content-Security-Policy") is .None {
+            next.with_header("Content-Security-Policy", arbo.core.security.CSP)
+        } else {
+            next
+        }
+        with_csp
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "same-origin")
+    })
+}
+
+/// Enforces SEC-03 Origin CSRF protection on unsafe browser requests.
+pub fn check_origin(method: http.Method, path: str, origin: Option<str>, base_url: str) -> Option<http.Response> {
+    let safe = method is .Get | .Head | .Options
+    if safe || arbo.core.security.is_machine_csrf_exempt(path) {
+        return .None
+    }
+    if arbo.core.security.origin_ok(origin, base_url) {
+        return .None
+    }
+    let message = arbo.core.security.origin_blocked_message(origin, base_url)
+    if path.starts_with("/api/") {
+        .Some(arbo.server.ui.api_error(403, "forbidden", message))
+    } else {
+        .Some(http.Response.text(403, move message))
+    }
+}
+
+/// Enforces SEC-19 128 KiB request body limit outside `/ping/` and multipart ticket routes (16 MiB).
+pub fn check_body_limit(path: str, body_len: u64) -> Option<http.Response> {
+    if path.starts_with("/ping/") {
+        return .None
+    }
+    let limit = if arbo.server.multipart.is_multipart_ticket_path(path) {
+        arbo.server.multipart.MAX_FORM_BYTES
+    } else {
+        arbo.server.state.MAX_BODY_BYTES
+    }
+    if body_len <= limit {
+        return .None
+    }
+    .Some(arbo.server.ui.Error.into_response(.TooLarge))
+}
+
+/// Adds `Vary: accept-encoding` to unencoded JSON responses and gzips bodies >= 1 KiB when
+/// the client accepts gzip and passes the anti-BREACH same-origin check.
+pub fn maybe_gzip_json(
+    method: http.Method,
+    accept_encoding: Option<str>,
+    sec_fetch_site: Option<str>,
+    has_cookie: bool,
+    mut res: http.Response,
+) {
+    if !res.content_type.starts_with("application/json") {
+        return
+    }
+    if res.header("Content-Encoding") is .Some(_) {
+        return
+    }
+    replace_response(mut res, |move r: http.Response| -> http.Response {
+        r.with_added_header("Vary", "accept-encoding")
+    })
+    if method is .Head {
+        return
+    }
+    let .Some(ae) = accept_encoding else {
+        return
+    }
+    if !arbo.core.security.accepts_encoding(ae, "gzip") {
+        return
+    }
+    if !arbo.core.security.gzip_same_origin_ok(sec_fetch_site, has_cookie) {
+        return
+    }
+    let raw = res.body.as_bytes()
+    if raw.len() < GZIP_MIN_BYTES {
+        return
+    }
+    let compressed = std.compress.gzip.compress_level(raw, GZIP_LEVEL)
+    let stripped = strip_header_line(std.mem.replace(mut res.headers, ""), "content-length")
+    res.headers = move stripped
+    res.body = .Bytes(move compressed)
+    replace_response(mut res, |move r: http.Response| -> http.Response {
+        r.with_header("Content-Encoding", "gzip")
+    })
+}

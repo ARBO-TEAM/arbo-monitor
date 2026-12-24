@@ -1,0 +1,351 @@
+namespace arbo.server.changelog
+
+/// Ordered changelog section tags shown on a release.
+pub const TAGS: [str; 4] = ["Added", "Changed", "Fixed", "Removed"]
+priv const FIELDS: [str; 4] = ["added", "changed", "fixed", "removed"]
+priv const TITLE_MAX: u64 = 120
+priv const ITEMS_MAX: u64 = 30
+priv const ITEM_MAX: u64 = 500
+priv const VERSION_MAX: u64 = 40
+
+/// One kind of change and its non-empty lines.
+@derive(Eq, Show, std.Json)
+pub struct Section {
+    pub tag: str
+    pub items: Vec<str>
+}
+
+/// Full release record for team management and internal reads.
+@derive(Eq, Show, std.Json)
+pub struct Release {
+    pub id: i64
+    pub version: str
+    pub released_on: str
+    pub title: str
+    pub sections: Vec<Section>
+}
+
+/// Internal public index entry retaining `id` for keyset pagination.
+@derive(Eq, Show)
+pub struct ReleaseHead {
+    pub id: i64
+    pub version: str
+    pub title: str
+    pub released_on: str
+}
+
+/// Release creation/update form input (one change per line per section).
+@derive(Eq, Show)
+pub struct ReleaseInput {
+    pub version: str
+    pub released_on: str
+    pub title: str
+    pub added: str
+    pub changed: str
+    pub fixed: str
+    pub removed: str
+}
+
+/// Validation and write errors for project changelogs.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { fields: Vec<(str, str)> }
+    Taken
+    NotFound
+}
+
+/// Human-readable message for a changelog error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid { fields } => {
+            if fields.is_empty() {
+                "Fix the fields marked below."
+            } else {
+                fields[0].1.clone()
+            }
+        }
+        .Taken => "This project already has a release with this version.",
+        .NotFound => "This release does not exist.",
+    }
+}
+
+priv fn is_version_tail_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+/// `"latest"` is reserved for the public newest-release route.
+pub fn valid_version(v: str) -> bool {
+    if v == "latest" || v.is_empty() || v.len() > VERSION_MAX {
+        return false
+    }
+    if !std.text.is_ascii_alnum(v.byte(0)) {
+        return false
+    }
+    for i in 1..v.len() {
+        if !is_version_tail_byte(v.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a strict `YYYY-MM-DD` calendar date from `1970-01-01` to `9999-12-31`.
+pub fn valid_day(d: str) -> bool {
+    if d.len() != 10 || d.byte(4) != '-' || d.byte(7) != '-' {
+        return false
+    }
+    arbo.core.time.parse_day_at(d, 0) is .Some(_)
+}
+
+/// Strips surrounding whitespace and any leading `-` or `*` bullet markers.
+pub fn strip_line_bullets(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let start: u64 = 0
+    while start < trimmed.len() && (trimmed.byte(start) == '-' || trimmed.byte(start) == '*') {
+        start += 1
+    }
+    if start == 0 {
+        return trimmed
+    }
+    if start >= trimmed.len() {
+        return ""
+    }
+    let out = std.text.with_capacity(trimmed.len() - start)
+    out.push(trimmed[start..trimmed.len()])
+    std.text.trim(out)
+}
+
+priv fn parse_section_lines(raw: str) -> Vec<str> {
+    let lines = std.text.split(raw, "\n")
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let cleaned = strip_line_bullets(lines[i])
+        if !cleaned.is_empty() {
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+/// Validates `input` and returns normalized non-empty sections, or every failing field at once.
+pub fn validate(input: ReleaseInput) -> Result<Vec<Section>, Error> {
+    let bad: Vec<(str, str)> = []
+    if !valid_version(std.text.trim(input.version)) {
+        bad.push((
+            "version",
+            "Use 1 to 40 letters, digits, dots, dashes or underscores, starting with a letter or digit.",
+        ))
+    }
+    if !valid_day(std.text.trim(input.released_on)) {
+        bad.push(("released_on", "Pick the day of the release."))
+    }
+    let title_len = std.text.char_count(std.text.trim(input.title))
+    if title_len == 0 || title_len > TITLE_MAX {
+        bad.push(("title", "Enter a title of up to 120 characters."))
+    }
+    let boxes: [str; 4] = [input.added.clone(), input.changed.clone(), input.fixed.clone(), input.removed.clone()]
+    let sections: Vec<Section> = []
+    let section_bad = false
+    for i in 0..4u64 {
+        let items = parse_section_lines(boxes[i])
+        let too_long = for j in 0..items.len() {
+            if std.text.char_count(items[j]) > ITEM_MAX {
+                break true
+            }
+        } else {
+            false
+        }
+        if items.len() > ITEMS_MAX || too_long {
+            bad.push((FIELDS[i], "Use at most 30 lines of up to 500 characters."))
+            section_bad = true
+        }
+        if !items.is_empty() {
+            sections.push(Section {
+                tag: TAGS[i].clone(),
+                items,
+            })
+        }
+    }
+    if sections.is_empty() && !section_bad {
+        bad.push(("added", "Write at least one change in any of the four boxes."))
+    }
+    if bad.is_empty() {
+        .Ok(sections)
+    } else {
+        .Err(.Invalid { fields: bad })
+    }
+}
+
+priv fn from_raw_release(move r: arbo.server.changelog.store.RawReleaseRow) -> Release {
+    // Written exclusively by `create`/`update` from validated sections.
+    let sections = std.json.decode<Vec<Section>>(r.sections) catch {
+        std.json.Bad { .. } => [],
+    }
+    Release {
+        id: r.id,
+        version: r.version,
+        released_on: r.released_on,
+        title: r.title,
+        sections,
+    }
+}
+
+priv fn from_raw_head(move r: arbo.server.changelog.store.RawHeadRow) -> ReleaseHead {
+    ReleaseHead {
+        id: r.id,
+        version: r.version,
+        title: r.title,
+        released_on: r.released_on,
+    }
+}
+
+priv fn encode_sections(sections: [Section]) -> str {
+    let out = std.text.with_capacity(64)
+    out.push("[")
+    for i in 0..sections.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(std.json.encode(sections[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn write_row(project_id: i64, input: ReleaseInput, sections: [Section], at: i64) -> arbo.server.changelog.store.WriteRow {
+    arbo.server.changelog.store.WriteRow {
+        project_id,
+        version: std.text.trim(input.version),
+        released_on: std.text.trim(input.released_on),
+        title: std.text.trim(input.title),
+        sections_json: encode_sections(sections),
+        at,
+    }
+}
+
+/// One page of the team's release list matching `q` and its total matching count.
+pub fn page(
+    project_id: i64,
+    q: str,
+    sort: str,
+    page_num: i64,
+) -> (Vec<Release>, i64) needs { sql.Db } fails { sql.Error } {
+    let safe_page = if page_num < 1 { 1i64 } else { page_num }
+    let offset = std.i64.checked_mul(safe_page - 1, arbo.core.caps.CHANGELOG_PAGE) catch {
+        std.Overflow { .. } => std.i64.MAX,
+    }
+    let rows = arbo.server.changelog.store.page(project_id, q, sort, arbo.core.caps.CHANGELOG_PAGE, offset)?
+    let total = arbo.server.changelog.store.count(project_id, q)?
+    let out: Vec<Release> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(from_raw_release(rows[i].clone()))
+    }
+    (out, total)
+}
+
+/// Validates and inserts a new release inside `project_id`, returning its id.
+pub fn create(
+    project_id: i64,
+    input: ReleaseInput,
+    now: i64,
+) -> i64 needs { sql.Db } fails { sql.Error, Error } {
+    let sections = match validate(input) {
+        .Ok(s) => s,
+        .Err(err) => fail err,
+    }
+    let row = write_row(project_id, input, sections.view_of(), now)
+    let res: Result<i64, Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, Error> {
+        if arbo.server.changelog.store.find_version_tx(mut tx, project_id, row.version)? is .Some(_) {
+            return .Err(.Taken)
+        }
+        .Ok(arbo.server.changelog.store.insert_tx(mut tx, row)?)
+    })?
+    match res {
+        .Ok(id) => id,
+        .Err(err) => fail err,
+    }
+}
+
+/// Validates and updates release `id` scoped to `project_id`.
+pub fn update(
+    project_id: i64,
+    id: i64,
+    input: ReleaseInput,
+    now: i64,
+) needs { sql.Db } fails { sql.Error, Error } {
+    let sections = match validate(input) {
+        .Ok(s) => s,
+        .Err(err) => fail err,
+    }
+    let row = write_row(project_id, input, sections.view_of(), now)
+    let res: Result<(), Error> = sql.tx_write(|mut tx: sql.Tx| -> Result<(), Error> {
+        if arbo.server.changelog.store.find_version_tx(mut tx, project_id, row.version)? is .Some(other) {
+            if other != id {
+                return .Err(.Taken)
+            }
+        }
+        if !arbo.server.changelog.store.update_tx(mut tx, id, row)? {
+            return .Err(.NotFound)
+        }
+        .Ok(())
+    })?
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Deletes release `id` scoped to `project_id`.
+pub fn delete(project_id: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.changelog.store.delete_tx(mut tx, project_id, id)?
+    })?
+}
+
+/// One page of the public changelog index matching `q`, strictly older than `before`.
+pub fn index(
+    project_id: i64,
+    q: str,
+    before: Option<(str, i64)>,
+) -> Vec<ReleaseHead> needs { sql.Db } fails { sql.Error } {
+    let (day, id) = match before {
+        .Some(pair) => (pair.0.clone(), pair.1),
+        .None => ("9999-12-31", std.i64.MAX),
+    }
+    let rows = arbo.server.changelog.store.index(
+        project_id,
+        q,
+        day,
+        id,
+        arbo.core.caps.CHANGELOG_PAGE,
+    )?
+    let out: Vec<ReleaseHead> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(from_raw_head(rows[i].clone()))
+    }
+    out
+}
+
+/// Loads one release by version (or newest when `version` is `None`) with its newer and older neighbours.
+pub fn one(
+    project_id: i64,
+    version: Option<str>,
+) -> Option<(Release, Option<ReleaseHead>, Option<ReleaseHead>)> needs { sql.Db } fails { sql.Error } {
+    let found = match version {
+        .Some(v) => arbo.server.changelog.store.by_version(project_id, v)?,
+        .None => arbo.server.changelog.store.newest(project_id)?,
+    }
+    let .Some(raw) = found else {
+        return .None
+    }
+    let rel = from_raw_release(raw)
+    let (newer_raw, older_raw) = arbo.server.changelog.store.neighbours(project_id, rel.released_on, rel.id)?
+    let newer: Option<ReleaseHead> = match newer_raw {
+        .Some(h) => .Some(from_raw_head(h)),
+        .None => .None,
+    }
+    let older: Option<ReleaseHead> = match older_raw {
+        .Some(h) => .Some(from_raw_head(h)),
+        .None => .None,
+    }
+    .Some((rel, newer, older))
+}

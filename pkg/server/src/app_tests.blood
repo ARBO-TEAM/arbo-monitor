@@ -1,0 +1,338 @@
+namespace arbo.server.app
+
+priv fn test_config(env: arbo.core.config.Env, reset_token: Option<str>) -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env,
+        bind_host: "127.0.0.1",
+        bind_port: 7466,
+        base_url: "http://localhost:7466",
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@localhost>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: reset_token.clone(),
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn large_json(min_bytes: u64) -> str {
+    let out = std.text.with_capacity(min_bytes + 64)
+    out.push("{\"items\":[")
+    let first = true
+    while out.len() < min_bytes {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("\"arbo-monitor-status-entry\"")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn repeat_byte(n: u64, ch: str) -> str {
+    let out = std.text.with_capacity(n * ch.len())
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+test "healthz reports ok, pending outbox count, and 503 when scheduler lags" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.new(test_config(.Test, .None), test_sip_key())
+        let tick_slot = std.sync.Shared.share(state.last_tick)
+        defer std.sync.Shared.release_atomic<i64>(move tick_slot)
+        arbo.server.state.atomic_set_i64(tick_slot, 0)
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let r0 = http.Call.execute(http.ClientRequest.get("http://localhost:7466/healthz"))?
+            assert r0.status == 200
+            let b0 = r0.json<arbo.server.health.Body>()?
+            assert b0.status == "ok"
+            assert b0.db == "ok"
+            assert b0.scheduler_lag_s == 0
+            assert b0.outbox_pending == .Some(0)
+            assert b0.version == "0.1.0"
+            assert r0.header("vary") == .Some("accept-encoding")
+            assert r0.header("x-content-type-options") == .Some("nosniff")
+            assert r0.header("referrer-policy") == .Some("same-origin")
+            assert r0.header("content-security-policy") == .Some(arbo.core.security.CSP)
+
+            let _ = sql"INSERT INTO outbox (channel, recipient, body, next_attempt_at) VALUES (${"email"}, ${"a@example.com"}, ${"down"}, ${10i64})".exec()?
+            let _ = sql"INSERT INTO outbox (channel, recipient, body, next_attempt_at, sent_at) VALUES (${"email"}, ${"b@example.com"}, ${"ok"}, ${10i64}, ${12i64})".exec()?
+            let _ = sql"INSERT INTO outbox (channel, recipient, body, next_attempt_at, failed_at) VALUES (${"email"}, ${"c@example.com"}, ${"err"}, ${10i64}, ${12i64})".exec()?
+
+            let r1 = http.Call.execute(http.ClientRequest.get("http://localhost:7466/healthz"))?
+            assert r1.status == 200
+            let b1 = r1.json<arbo.server.health.Body>()?
+            assert b1.outbox_pending == .Some(1)
+
+            // Clock.Fixed reports wall() == 0, so last_tick == -31 gives lag == 31 (> 30).
+            arbo.server.state.atomic_set_i64(tick_slot, -31)
+            let r2 = http.Call.execute(http.ClientRequest.get("http://localhost:7466/healthz"))?
+            assert r2.status == 503
+            let b2 = r2.json<arbo.server.health.Body>()?
+            assert b2.status == "fail"
+            assert b2.db == "ok"
+            assert b2.scheduler_lag_s == 31
+            assert b2.outbox_pending == .Some(1)
+        }
+    }
+}
+
+test "security headers apply to all responses and private API gets no-store" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.new(test_config(.Test, .None), test_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let priv_res = http.Call.execute(http.ClientRequest.get("http://localhost:7466/api/ui/me"))?
+            assert priv_res.status == 401
+            assert priv_res.header("cache-control") == .Some("no-store")
+            assert priv_res.header("x-content-type-options") == .Some("nosniff")
+            assert priv_res.header("referrer-policy") == .Some("same-origin")
+            assert priv_res.header("content-security-policy") == .Some(arbo.core.security.CSP)
+
+            let pub_res = http.Call.execute(http.ClientRequest.get("http://localhost:7466/api/ui/public/demo/status"))?
+            assert pub_res.status == 404
+            assert pub_res.header("cache-control") == .None
+            assert pub_res.header("x-content-type-options") == .Some("nosniff")
+            assert pub_res.header("referrer-policy") == .Some("same-origin")
+            assert pub_res.header("content-security-policy") == .Some(arbo.core.security.CSP)
+        }
+    }
+
+    let custom_csp = http.Response.text(200, "img").with_header("Content-Security-Policy", "default-src 'none'")
+    arbo.server.middleware.apply_security_headers("/static/img.png", mut custom_csp)
+    assert custom_csp.header("content-security-policy") == .Some("default-src 'none'")
+    assert custom_csp.header("x-content-type-options") == .Some("nosniff")
+}
+
+test "CSRF origin check allows loopback alias and machine paths, rejects cross-origin" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.new(test_config(.Test, .Some("secret")), test_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let exact = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/api/ui/login")
+                    .with_header("Origin", "http://localhost:7466")
+            )?
+            assert exact.status == 422
+
+            let alias = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/api/ui/login")
+                    .with_header("Origin", "http://127.0.0.1:7466")
+            )?
+            assert alias.status == 422
+
+            let machine_api = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/api/v1/projects/demo/monitors")
+            )?
+            assert machine_api.status == 401
+
+            let machine_ping = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/ping/tok123")
+            )?
+            assert machine_ping.status == 404
+
+            let evil = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/api/ui/login")
+                    .with_header("Origin", "http://evil.example")
+            )?
+            assert evil.status == 403
+            let evil_body = std.bytes.to_str(evil.body.view_of())?
+            assert evil_body.contains("\"code\":\"forbidden\"")
+            assert evil_body.contains("http://evil.example")
+
+            let missing = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/login")
+            )?
+            assert missing.status == 403
+            assert std.bytes.to_str(missing.body.view_of())? == "Request blocked: wrong origin."
+        }
+    }
+}
+
+test "body limit rejects payloads over 128 KiB with 413 outside ping" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let state = arbo.server.state.AppState.new(test_config(.Test, .None), test_sip_key())
+        let oversized = repeat_byte(arbo.server.state.MAX_BODY_BYTES + 1, "a")
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let blocked = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/api/ui/login")
+                    .with_header("Origin", "http://localhost:7466")
+                    .with_text_body(oversized)
+            )?
+            assert blocked.status == 413
+            assert std.bytes.to_str(blocked.body.view_of())?.contains("\"code\":\"too_large\"")
+
+            let ping_ok = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/ping/tok123")
+                    .with_text_body(oversized)
+            )?
+            assert ping_ok.status == 404
+        }
+    }
+}
+
+test "anti-BREACH gzip compresses eligible JSON and skips risky requests" {
+    let payload = large_json(1500)
+
+    let same_origin = arbo.server.ui.data_json(200, payload)
+    arbo.server.middleware.maybe_gzip_json(.Get, .Some("gzip, deflate"), .Some("same-origin"), true, mut same_origin)
+    assert same_origin.header("content-encoding") == .Some("gzip")
+    assert same_origin.header("vary") == .Some("accept-encoding")
+    let inflated = std.compress.gzip.decompress(same_origin.body.as_bytes(), 1024 * 1024)?
+    let expected = arbo.server.ui.data_json(200, payload).body.as_bytes()
+    assert std.bytes.eq(inflated.view_of(), expected)
+
+    let cross_site = arbo.server.ui.data_json(200, payload)
+    arbo.server.middleware.maybe_gzip_json(.Get, .Some("gzip"), .Some("cross-site"), true, mut cross_site)
+    assert cross_site.header("content-encoding") == .None
+    assert cross_site.header("vary") == .Some("accept-encoding")
+
+    let old_cookied = arbo.server.ui.data_json(200, payload)
+    arbo.server.middleware.maybe_gzip_json(.Get, .Some("gzip"), .None, true, mut old_cookied)
+    assert old_cookied.header("content-encoding") == .None
+    assert old_cookied.header("vary") == .Some("accept-encoding")
+
+    let cookieless = arbo.server.ui.data_json(200, payload)
+    arbo.server.middleware.maybe_gzip_json(.Get, .Some("gzip"), .None, false, mut cookieless)
+    assert cookieless.header("content-encoding") == .Some("gzip")
+
+    let head_res = arbo.server.ui.data_json(200, payload)
+    arbo.server.middleware.maybe_gzip_json(.Head, .Some("gzip"), .Some("same-origin"), false, mut head_res)
+    assert head_res.header("content-encoding") == .None
+    assert head_res.header("vary") == .Some("accept-encoding")
+
+    let small_res = arbo.server.ui.data_json(200, "{\"ok\":true}")
+    arbo.server.middleware.maybe_gzip_json(.Get, .Some("gzip"), .Some("same-origin"), false, mut small_res)
+    assert small_res.header("content-encoding") == .None
+    assert small_res.header("vary") == .Some("accept-encoding")
+}
+
+test "reset-state is absent in prod, checks token and seed, and wipes tables in test" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let prod_state = arbo.server.state.AppState.new(test_config(.Prod, .Some("tok-prod")), test_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move prod_state), http.Call.Loopback } {
+            let res = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/admin/reset-state")
+                    .with_header("x-reset-token", "tok-prod")
+                    .with_header("Content-Type", "application/json")
+                    .with_text_body("{\"seed\":\"dev\"}")
+            )?
+            assert res.status == 404
+        }
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let _ = sql"INSERT INTO users (email, role) VALUES (${"temp@example.com"}, ${"tl"})".exec()?
+        let _ = sql"INSERT INTO outbox (channel, recipient, body, next_attempt_at) VALUES (${"email"}, ${"x@example.com"}, ${"hi"}, ${1i64})".exec()?
+
+        let state = arbo.server.state.AppState.new(test_config(.Test, .Some("tok-test")), test_sip_key())
+        let mon_slot = std.sync.Shared.share(state.next_monitor_at)
+        let hb_slot = std.sync.Shared.share(state.next_heartbeat_at)
+        let out_slot = std.sync.Shared.share(state.next_outbox_at)
+        defer std.sync.Shared.release_atomic<i64>(move mon_slot)
+        defer std.sync.Shared.release_atomic<i64>(move hb_slot)
+        defer std.sync.Shared.release_atomic<i64>(move out_slot)
+        arbo.server.state.atomic_set_i64(mon_slot, 100)
+        arbo.server.state.atomic_set_i64(hb_slot, 200)
+        arbo.server.state.atomic_set_i64(out_slot, 300)
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let no_tok = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/admin/reset-state")
+                    .with_header("Content-Type", "application/json")
+                    .with_text_body("{\"seed\":\"dev\"}")
+            )?
+            assert no_tok.status == 401
+            assert std.bytes.to_str(no_tok.body.view_of())?.contains("\"code\":\"unauthorized\"")
+
+            let bad_tok = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/admin/reset-state")
+                    .with_header("x-reset-token", "wrong")
+                    .with_header("Content-Type", "application/json")
+                    .with_text_body("{\"seed\":\"dev\"}")
+            )?
+            assert bad_tok.status == 401
+
+            let bad_seed = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/admin/reset-state")
+                    .with_header("x-reset-token", "tok-test")
+                    .with_header("Content-Type", "application/json")
+                    .with_text_body("{\"seed\":\"unknown\"}")
+            )?
+            assert bad_seed.status == 400
+            assert std.bytes.to_str(bad_seed.body.view_of())?.contains("\"code\":\"invalid_request\"")
+
+            let ok = http.Call.execute(
+                http.ClientRequest.post("http://localhost:7466/admin/reset-state")
+                    .with_header("x-reset-token", "tok-test")
+                    .with_header("Content-Type", "application/json")
+                    .with_text_body("{\"seed\":\"dev\"}")
+            )?
+            assert ok.status == 204
+            assert sql"SELECT count(*) FROM users".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+            assert arbo.server.settings.get("check_concurrency")? == 50
+            assert arbo.server.state.atomic_get_i64(mon_slot) == std.i64.MAX
+            assert arbo.server.state.atomic_get_i64(hb_slot) == std.i64.MAX
+            assert arbo.server.state.atomic_get_i64(out_slot) == std.i64.MAX
+        }
+    }
+}
+
+test "ui helpers format envelopes, public cache, and rate limit responses" {
+    let err422 = arbo.server.ui.Error.into_response(.Invalid {
+        message: "Bad fields",
+        fields: [("email", "Invalid email")],
+    })
+    assert err422.status == 422
+    let text422 = std.bytes.to_str(err422.body.as_bytes())?
+    assert text422.contains("\"code\":\"validation_failed\"")
+    assert text422.contains("\"fields\":{\"email\":\"Invalid email\"}")
+
+    let err401 = arbo.server.ui.Error.into_response(.Unauthorized)
+    assert err401.status == 401
+    let text401 = std.bytes.to_str(err401.body.as_bytes())?
+    assert text401.contains("\"code\":\"unauthorized\"")
+    assert !text401.contains("\"fields\"")
+
+    let cached_ok = arbo.server.ui.public_cache(http.Response.text(200, "ok"))
+    assert cached_ok.header("cache-control") == .Some("public, max-age=30")
+    let uncached_err = arbo.server.ui.public_cache(http.Response.text(500, "boom"))
+    assert uncached_err.header("cache-control") == .None
+
+    let rl_public = arbo.server.ui.too_many("/api/v1/public/demo/status", 5)
+    assert rl_public.status == 429
+    assert rl_public.header("retry-after") == .Some("5")
+    assert rl_public.header("access-control-allow-origin") == .Some("*")
+    assert std.bytes.to_str(rl_public.body.as_bytes())?.contains("\"code\":\"rate_limited\"")
+
+    let rl_backend = arbo.server.ui.too_many("/api/v1/ref-ids", 0)
+    assert rl_backend.status == 429
+    assert rl_backend.header("retry-after") == .Some("1")
+    assert rl_backend.header("access-control-allow-origin") == .None
+
+    let rl_plain = arbo.server.ui.too_many("/login", 9)
+    assert rl_plain.status == 429
+    assert rl_plain.content_type == "text/plain"
+    assert rl_plain.header("retry-after") == .Some("9")
+    assert std.bytes.to_str(rl_plain.body.as_bytes())? == "Too many requests, so retry in 9 s."
+}

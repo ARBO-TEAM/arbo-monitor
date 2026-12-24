@@ -1,0 +1,407 @@
+namespace arbo.server.reports.postmortem
+
+/// Maximum character count allowed in any single post-mortem section.
+pub const SECTION_MAX: u64 = 2_000
+
+/// Post-mortem lifecycle state machine.
+@derive(Copy, Eq, Show)
+pub enum State {
+    None
+    Draft
+    Published
+}
+
+/// Wire state label stored in `postmortems.state` and returned in JSON.
+pub fn State.as_str(s: State) -> str {
+    match s {
+        .None => "none",
+        .Draft => "draft",
+        .Published => "published",
+    }
+}
+
+/// Action requested against a post-mortem.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Save
+    Publish
+    Edit
+    Discard
+}
+
+/// Eight Google-style post-mortem narrative sections.
+@derive(Eq, Show, std.Json)
+pub struct Text {
+    pub summary: str
+    pub impact: str
+    pub root_cause: str
+    pub trigger: str
+    pub resolution: str
+    pub detection: str
+    pub action_items: str
+    pub lessons: str
+}
+
+/// Empty post-mortem text with all sections blank.
+pub fn Text.empty() -> Text {
+    Text {
+        summary: "",
+        impact: "",
+        root_cause: "",
+        trigger: "",
+        resolution: "",
+        detection: "",
+        action_items: "",
+        lessons: "",
+    }
+}
+
+/// Returns `(field_name, heading_label, text)` tuples in reading order.
+pub fn Text.sections(t: Text) -> [(str, str, str); 8] {
+    [
+        ("summary", "Summary", t.summary.clone()),
+        ("impact", "Impact", t.impact.clone()),
+        ("root_cause", "Root cause", t.root_cause.clone()),
+        ("trigger", "Trigger", t.trigger.clone()),
+        ("resolution", "Resolution", t.resolution.clone()),
+        ("detection", "Detection", t.detection.clone()),
+        ("action_items", "Action items", t.action_items.clone()),
+        ("lessons", "Lessons learned", t.lessons.clone()),
+    ]
+}
+
+/// Trims leading and trailing whitespace from every section.
+pub fn Text.trimmed(t: Text) -> Text {
+    Text {
+        summary: std.text.trim(t.summary),
+        impact: std.text.trim(t.impact),
+        root_cause: std.text.trim(t.root_cause),
+        trigger: std.text.trim(t.trigger),
+        resolution: std.text.trim(t.resolution),
+        detection: std.text.trim(t.detection),
+        action_items: std.text.trim(t.action_items),
+        lessons: std.text.trim(t.lessons),
+    }
+}
+
+/// Domain errors returned by post-mortem state transitions and validation.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { fields: Vec<(str, str)> }
+    IncidentOpen
+    NotAllowed { message: str }
+    NotFound
+    Emails { error: arbo.server.notify.format.AlertError }
+}
+
+/// Incident resolution state checked by the post-mortem transition table.
+@derive(Copy, Eq, Show)
+pub enum IncidentStatus {
+    Open
+    Resolved
+}
+
+/// Whether the post-mortem was ever published before (published records cannot be deleted).
+@derive(Copy, Eq, Show)
+pub enum History {
+    NeverPublished
+    WasPublished
+}
+
+/// Pure state transition table for post-mortems.
+pub fn next(from: State, action: Action, status: IncidentStatus, history: History) -> Result<State, Error> {
+    if status is .Open {
+        return .Err(.IncidentOpen)
+    }
+    match (from, action) {
+        (.Draft, .Discard) => {
+            if history is .WasPublished {
+                .Err(.NotAllowed { message: "This post-mortem was published, so it cannot be deleted." })
+            } else {
+                .Ok(.None)
+            }
+        }
+        (.None, .Save) | (.Draft, .Save) => .Ok(.Draft),
+        (.None, .Publish) | (.Draft, .Publish) => .Ok(.Published),
+        (.Published, .Edit) => .Ok(.Draft),
+        (.Published, .Save) | (.Published, .Publish) => {
+            .Err(.NotAllowed { message: "This post-mortem is published, so select Edit before you change it." })
+        }
+        (.Published, .Discard) => {
+            .Err(.NotAllowed { message: "A published post-mortem cannot be deleted." })
+        }
+        (.None, .Edit) | (.None, .Discard) => {
+            .Err(.NotAllowed { message: "This incident has no post-mortem yet." })
+        }
+        (.Draft, .Edit) => {
+            .Err(.NotAllowed { message: "This post-mortem is already a draft." })
+        }
+    }
+}
+
+priv fn has_field(bad: [(str, str)], field: str) -> bool {
+    for i in 0..bad.len() {
+        if bad[i].0 == field {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates section length caps and required fields (`summary`, `root_cause`, `resolution`) on publish.
+pub fn check(t: Text, action: Action) -> Result<(), Error> {
+    let bad: Vec<(str, str)> = []
+    let sections = t.sections()
+    for i in 0..sections.len() {
+        let sec = sections[i]
+        if std.text.char_count(sec.2) > SECTION_MAX {
+            bad.push((sec.0.clone(), "${sec.1} needs at most 2 000 characters."))
+        }
+    }
+    if action is .Publish {
+        for i in 0..sections.len() {
+            let sec = sections[i]
+            let field = sec.0
+            let needed = field == "summary" || field == "root_cause" || field == "resolution"
+            if needed && std.text.trim(sec.2).is_empty() && !has_field(bad.view_of(), field) {
+                bad.push((field.clone(), "Write the ${std.text.lower(sec.1)} before you publish."))
+            }
+        }
+    }
+    if bad.is_empty() {
+        .Ok(())
+    } else {
+        .Err(.Invalid { fields: bad })
+    }
+}
+
+/// Flat JSON view matching Monita's post-mortem endpoint shape.
+@derive(Eq, Show, std.Json)
+pub struct View {
+    pub state: str
+    pub summary: str
+    pub impact: str
+    pub root_cause: str
+    pub trigger: str
+    pub resolution: str
+    pub detection: str
+    pub action_items: str
+    pub lessons: str
+    pub updated_by: Option<str>
+    pub updated_at: Option<i64>
+    pub published_at: Option<i64>
+    pub recipients: u64
+}
+
+/// Outcome returned when a post-mortem transition commits.
+@derive(Eq, Show, std.Json)
+pub struct Outcome {
+    pub state: str
+    pub emailed: u64
+}
+
+/// Project post-mortem email list view.
+@derive(Eq, Show, std.Json)
+pub struct Recipients {
+    pub enabled: bool
+    pub emails: Vec<str>
+}
+
+priv fn state_from_str(raw: str) -> State {
+    if raw == "published" { .Published } else { .Draft }
+}
+
+priv fn text_from_row(row: arbo.server.reports.store.PostmortemRow) -> Text {
+    Text {
+        summary: row.summary.clone(),
+        impact: row.impact.clone(),
+        root_cause: row.root_cause.clone(),
+        trigger: row.trigger_cause.clone(),
+        resolution: row.resolution.clone(),
+        detection: row.detection.clone(),
+        action_items: row.action_items.clone(),
+        lessons: row.lessons.clone(),
+    }
+}
+
+priv fn join_lines(items: [str]) -> str {
+    let out = std.text.with_capacity(items.len() * 24)
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Reads a post-mortem view (returning state `"none"` when none exists yet).
+pub fn view(project_id: i64, incident_id: i64) -> View needs { sql.Db } fails { sql.Error } {
+    let row = arbo.server.reports.store.pm_one(project_id, incident_id)?
+    let (on, emails_raw) = arbo.server.reports.store.recipients(project_id)?
+    let count = if on { arbo.server.notify.store.split_emails(emails_raw).len() } else { 0u64 }
+    match row {
+        .Some(r) => {
+            let t = text_from_row(r)
+            View {
+                state: r.state.clone(),
+                summary: t.summary,
+                impact: t.impact,
+                root_cause: t.root_cause,
+                trigger: t.trigger,
+                resolution: t.resolution,
+                detection: t.detection,
+                action_items: t.action_items,
+                lessons: t.lessons,
+                updated_by: .Some(r.updated_by.clone()),
+                updated_at: .Some(r.updated_at),
+                published_at: r.published_at,
+                recipients: count,
+            }
+        }
+        .None => View {
+            state: State.as_str(.None),
+            summary: "",
+            impact: "",
+            root_cause: "",
+            trigger: "",
+            resolution: "",
+            detection: "",
+            action_items: "",
+            lessons: "",
+            updated_by: .None,
+            updated_at: .None,
+            published_at: .None,
+            recipients: count,
+        },
+    }
+}
+
+/// Returns `(text, is_draft)` for embedding into `incident_pdf`.
+pub fn for_report(project_id: i64, incident_id: i64) -> Option<(Text, bool)> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.reports.store.pm_one(project_id, incident_id)? {
+        .Some(r) => .Some((text_from_row(r), r.state != "published")),
+        .None => .None,
+    }
+}
+
+/// Applies one post-mortem state transition, rendering and queueing the PDF email atomically on publish.
+pub fn apply(
+    project: arbo.server.projects.Project,
+    incident_id: i64,
+    action: Action,
+    raw_text: Text,
+    by: str,
+    now: i64,
+    off: i64,
+) -> Result<Outcome, Error> needs { sql.Db } fails { sql.Error } {
+    let text = raw_text.trimmed()
+    if action is .Save | .Publish {
+        if check(text, action) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let .Some(found) = arbo.server.incidents.find(project.id, incident_id)? else {
+        return .Err(.NotFound)
+    }
+    let incident = found.0
+    let status: IncidentStatus = if incident.resolved_at is .Some(_) { .Resolved } else { .Open }
+    let before = arbo.server.reports.store.pm_one(project.id, incident_id)?
+    let from_state: State = match before {
+        .Some(r) => state_from_str(r.state),
+        .None => .None,
+    }
+    let history: History = match before {
+        .Some(r) => if r.published_at is .Some(_) { .WasPublished } else { .NeverPublished },
+        .None => .NeverPublished,
+    }
+    if next(from_state, action, status, history) is .Err(e) {
+        return .Err(e)
+    }
+    let pdf_opt: Option<arbo.server.outbox.Pdf> = if action is .Publish {
+        let .Some(bytes) = arbo.server.reports.incident_pdf_with(
+            project,
+            incident_id,
+            .Some((text.clone(), false)),
+            now,
+            off,
+        )? else {
+            return .Err(.NotFound)
+        }
+        .Some(arbo.server.outbox.Pdf {
+            name: "${project.slug}-inc-$incident_id-postmortem.pdf",
+            bytes,
+        })
+    } else {
+        .None
+    }
+    let subject_tag = if history is .WasPublished { " updated" } else { "" }
+    let subject = "Post-mortem$subject_tag: INC-$incident_id ${incident.title}"
+    sql.tx_write(|mut tx: sql.Tx| -> Result<Outcome, Error> {
+        let cur_opt = arbo.server.reports.store.pm_one_tx(mut tx, project.id, incident_id)?
+        let cur_from: State = match cur_opt {
+            .Some(r) => state_from_str(r.state),
+            .None => .None,
+        }
+        let cur_history: History = match cur_opt {
+            .Some(r) => if r.published_at is .Some(_) { .WasPublished } else { .NeverPublished },
+            .None => .NeverPublished,
+        }
+        let to_state = match next(cur_from, action, status, cur_history) {
+            .Ok(st) => st,
+            .Err(e) => return .Err(e),
+        }
+        let to_str = State.as_str(to_state)
+        match action {
+            .Save | .Publish => {
+                arbo.server.reports.store.pm_save_tx(mut tx, project.id, incident_id, to_str, text, by, now)?
+            }
+            .Edit => {
+                arbo.server.reports.store.pm_set_state_tx(mut tx, incident_id, to_str, by, now)?
+            }
+            .Discard => {
+                arbo.server.reports.store.pm_delete_tx(mut tx, incident_id)?
+            }
+        }
+        let emailed: u64 = 0
+        if pdf_opt is .Some(pdf) {
+            let (on, emails_raw) = arbo.server.reports.store.recipients_tx(mut tx, project.id)?
+            if on {
+                let body = "The post-mortem of INC-$incident_id, ${incident.title}, in ${project.name}, is attached as a PDF.\n\nYou get this email because your address is on the project's post-mortem list, under Settings, Reports. Ask the project's tech lead to remove it."
+                let list = arbo.server.notify.store.split_emails(emails_raw)
+                for i in 0..list.len() {
+                    arbo.server.outbox.queue_email_with_pdf_tx(mut tx, list[i], subject, body, pdf, now)?
+                    emailed = std.u64.saturating_add(emailed, 1)
+                }
+            }
+        }
+        .Ok(Outcome { state: to_str, emailed })
+    })?
+}
+
+/// Reads the project's post-mortem recipient list.
+pub fn recipients(project_id: i64) -> Recipients needs { sql.Db } fails { sql.Error } {
+    let (enabled, raw) = arbo.server.reports.store.recipients(project_id)?
+    Recipients {
+        enabled,
+        emails: arbo.server.notify.store.split_emails(raw),
+    }
+}
+
+/// Saves the project's post-mortem recipient list using alert-card address validation rules.
+pub fn save_recipients(
+    project_id: i64,
+    enabled: bool,
+    emails_raw: str,
+) -> Result<(), Error> needs { sql.Db } fails { sql.Error } {
+    let list: Vec<str> = match arbo.server.notify.cards.email_list(emails_raw) {
+        .Ok(v) => v,
+        .Err(.NoEmails) => if !enabled { [] } else { return .Err(.Emails { error: .NoEmails }) },
+        .Err(error) => return .Err(.Emails { error }),
+    }
+    let joined = join_lines(list.view_of())
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.reports.store.save_recipients_tx(mut tx, project_id, enabled, joined)?
+    })?
+    .Ok(())
+}

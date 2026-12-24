@@ -1,0 +1,198 @@
+namespace arbo.server.notify
+
+/// Seeds the 5 default `owner_email` alert cards for a new project inside the caller's write tx.
+pub fn create_alerts_tx(mut tx: sql.Tx, project_id: i64) needs { sql.Db } fails { sql.Error } {
+    arbo.server.notify.cards.create_owner_cards_tx(mut tx, project_id)?
+}
+
+/// Deletes up to `limit` finished outbox rows older than `cutoff`; returns count removed.
+pub fn purge_delivered(cutoff: i64, limit: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        arbo.server.outbox.purge_delivered_tx(mut tx, cutoff, limit)?
+    })?
+}
+
+priv fn event_project_id(ev: arbo.server.incidents.Event) -> i64 {
+    match ev {
+        .Opened { project_id, .. } => project_id,
+        .Resolved { project_id, .. } => project_id,
+        .Down { project_id, .. } => project_id,
+        .Up { project_id, .. } => project_id,
+    }
+}
+
+/// Queues alerts for one incident lifecycle event inside the caller's write tx so state changes
+/// and outbox rows commit atomically. Returns `true` when at least one card matched.
+pub fn send_tx(
+    mut tx: sql.Tx,
+    ev: arbo.server.incidents.Event,
+    base_url: str,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let project_id = event_project_id(ev)
+    let .Some(proj) = arbo.server.projects.store.name_slug_tx(mut tx, project_id)? else {
+        return false
+    }
+    let (severity, msg) = arbo.server.notify.compose.compose(ev, proj.name, proj.slug, base_url, now)
+    let what: arbo.server.notify.store.Listen = if severity == "critical" {
+        .Critical
+    } else {
+        .Warning
+    }
+    arbo.server.notify.cards.queue_alert_tx(mut tx, project_id, proj.slug, what, msg, now)?
+}
+
+/// Queues a certificate-expiry warning to warning cards inside `tx`. Opens no incident.
+pub fn send_cert_warning_tx(
+    mut tx: sql.Tx,
+    w: arbo.server.notify.compose.CertWarning,
+    base_url: str,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(proj) = arbo.server.projects.store.name_slug_tx(mut tx, w.project_id)? else {
+        return false
+    }
+    let msg = arbo.server.notify.compose.cert_warning(w, proj.name, proj.slug, base_url, now)
+    arbo.server.notify.cards.queue_alert_tx(mut tx, w.project_id, proj.slug, .Warning, msg, now)?
+}
+
+priv fn ticket_stage_label(value: str) -> str {
+    if value == "triage" {
+        "Triage"
+    } else if value == "backlog" {
+        "Backlog"
+    } else if value == "in_progress" {
+        "In progress"
+    } else if value == "done" {
+        "Done"
+    } else if value == "fixed" {
+        "Fixed"
+    } else if value == "wont_fix" {
+        "Won't fix"
+    } else if value == "duplicate" {
+        "Duplicate"
+    } else {
+        value.clone()
+    }
+}
+
+/// Queues alerts for a newly submitted reporter ticket to enabled `new_tickets` cards inside `tx`.
+pub fn send_ticket_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    number: i64,
+    title: str,
+    base_url: str,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(proj) = arbo.server.projects.store.name_slug_tx(mut tx, project_id)? else {
+        return false
+    }
+    let link = "$base_url/projects/${proj.slug}/tickets/$number"
+    let heading = "#$number $title"
+    let safe_title = arbo.server.notify.compose.chat_safe(title)
+    let json_text = "[TICKET] ${proj.name} #$number: $safe_title"
+    let json_body = arbo.server.notify.compose.ticket_json(proj.name, proj.slug, number, title, base_url, now)
+    let msg = arbo.server.notify.compose.Composed {
+        subject: "[TICKET] ${proj.name} / $heading",
+        text: "$heading\n\nOpen the ticket: $link\n",
+        json_body,
+        json_text,
+        severity: "warning",
+        link,
+        dedup: "ticket",
+        resolves: false,
+        card: arbo.server.notify.compose.Card {
+            tone: .Info,
+            label: "New ticket",
+            title: heading,
+            project: proj.name.clone(),
+            facts: [],
+            link_label: "Open the ticket",
+        },
+    }
+    arbo.server.notify.cards.queue_alert_tx(mut tx, project_id, proj.slug, .NewTickets, msg, now)?
+}
+
+/// Queues alerts for a ticket column move to enabled `ticket_moves` cards inside `tx`.
+/// Returns `false` without queuing when `m.from == m.to`.
+pub fn send_ticket_moved_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    m: arbo.server.notify.compose.MovedTicket,
+    base_url: str,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if m.from == m.to {
+        return false
+    }
+    let .Some(proj) = arbo.server.projects.store.name_slug_tx(mut tx, project_id)? else {
+        return false
+    }
+    let link = "$base_url/projects/${proj.slug}/tickets/${m.number}"
+    let from_lbl = ticket_stage_label(m.from)
+    let to_lbl = match m.close_reason {
+        .Some(r) => "${ticket_stage_label(m.to)} (${ticket_stage_label(r)})",
+        .None => ticket_stage_label(m.to),
+    }
+    let safe_title = arbo.server.notify.compose.chat_safe(m.title)
+    let json_text = "[TICKET] ${proj.name} #${m.number} moved from $from_lbl to $to_lbl: $safe_title"
+    let json_body = arbo.server.notify.compose.ticket_moved_json(proj.name, proj.slug, m, base_url, now)
+    let heading = "#${m.number} ${m.title}"
+    let msg = arbo.server.notify.compose.Composed {
+        subject: "[TICKET] ${proj.name} / #${m.number} moved to $to_lbl",
+        text: "$heading\nFrom: $from_lbl\nTo: $to_lbl\n\nOpen the ticket: $link\n",
+        json_body,
+        json_text,
+        severity: "warning",
+        link,
+        dedup: "ticket",
+        resolves: false,
+        card: arbo.server.notify.compose.Card {
+            tone: .Info,
+            label: "Ticket moved",
+            title: heading,
+            project: proj.name.clone(),
+            facts: [("From", from_lbl), ("To", to_lbl)],
+            link_label: "Open the ticket",
+        },
+    }
+    arbo.server.notify.cards.queue_alert_tx(mut tx, project_id, proj.slug, .TicketMoves, msg, now)?
+}
+
+/// Lowers `state.next_outbox_at` atomically when `at` is sooner than the cached timestamp.
+pub fn bump_outbox_due(state: arbo.server.state.AppState, at: i64) {
+    std.sync.Shared.with<std.sync.Atomic<i64>, ()>(state.next_outbox_at, |a: std.sync.Atomic<i64>| {
+        loop (cur: i64 = std.sync.Atomic.load(a, .Acquire)) {
+            if at >= cur {
+                break
+            }
+            let (prev, ok) = std.sync.Atomic.compare_exchange(a, cur, at, .AcqRel, .Acquire)
+            if ok {
+                break
+            }
+            continue(prev)
+        }
+    })
+}
+
+/// Recomputes `state.next_outbox_at` from SQLite (`i64.MAX` when the queue is empty).
+pub fn refresh_outbox_due(state: arbo.server.state.AppState) needs { sql.Db } fails { sql.Error } {
+    let next = arbo.server.outbox.min_next_outbox_at()? ?? std.i64.MAX
+    arbo.server.state.atomic_set_i64(state.next_outbox_at, next)
+}
+
+/// Email delivery summary since `since` for the System page.
+pub fn email_health(since: i64) -> arbo.server.outbox.EmailHealth needs { sql.Db } fails { sql.Error } {
+    arbo.server.outbox.email_health(since)?
+}
+
+/// Pending outbox row count for `/healthz`.
+pub fn pending_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    arbo.server.outbox.pending_count()?
+}
+
+/// True when any pending outbox row is due at or before `at`.
+pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    arbo.server.outbox.any_due(at)?
+}

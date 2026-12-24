@@ -1,0 +1,1323 @@
+namespace arbo.server.checks.store
+
+/// Width of one pre-aggregated bucket row in `check_slots` and `ping_slots`, in seconds.
+pub const SLOT_S: i64 = 900
+
+/// Raw `monitors` row joined with its newest local `check_results` row.
+@derive(sql.Row)
+pub struct RawMonitorRow {
+    pub id: i64
+    pub project_id: i64
+    pub name: str
+    pub url: str
+    pub interval_s: i64
+    pub timeout_ms: i64
+    pub expected_status: str
+    pub keyword: Option<str>
+    pub skip_tls_verify: i64
+    pub severity: str
+    pub is_public: i64
+    pub next_check_at: i64
+    pub last_checked_at: Option<i64>
+    pub last_ok: Option<i64>
+    pub last_status_code: Option<i64>
+    pub last_latency_ms: Option<i64>
+    pub last_error: Option<str>
+    pub created_at: i64
+    pub last_id: Option<i64>
+    pub alert: i64
+    pub auto_incident: i64
+    pub method: str
+    pub headers: Option<str>
+    pub body: Option<str>
+    pub fails_to_open: i64
+    pub auth_kind: str
+    pub auth_secret_id: Option<i64>
+    pub auth_user: Option<str>
+    pub auth_header: Option<str>
+    pub kind: str
+    pub expected_address: Option<str>
+    pub cert_warn_days: Option<i64>
+    pub cert_expires_at: Option<i64>
+    pub cert_warned_for: Option<i64>
+    pub quorum: i64
+    pub located: i64
+    pub paused_at: Option<i64>
+}
+
+/// Raw `heartbeats` row projection.
+@derive(sql.Row)
+pub struct RawHeartbeatRow {
+    pub id: i64
+    pub project_id: i64
+    pub name: str
+    pub token: str
+    pub period_s: i64
+    pub grace_s: i64
+    pub severity: str
+    pub is_public: i64
+    pub last_ping_at: Option<i64>
+    pub deadline_at: Option<i64>
+    pub created_at: i64
+    pub alert: i64
+    pub auto_incident: i64
+    pub paused_at: Option<i64>
+}
+
+/// Raw `check_results` listing row joined with optional location name.
+@derive(sql.Row)
+pub struct RawCheckRow {
+    pub id: i64
+    pub checked_at: i64
+    pub ok: i64
+    pub status_code: Option<i64>
+    pub latency_ms: Option<i64>
+    pub error: Option<str>
+    pub place: Option<str>
+}
+
+/// Raw `pings` listing row.
+@derive(sql.Row)
+pub struct RawPingRow {
+    pub id: i64
+    pub received_at: i64
+    pub kind: str
+    pub source_ip: Option<str>
+    pub cause: Option<str>
+}
+
+/// Newest ping projection joined with its heartbeat id.
+@derive(sql.Row)
+pub struct RawLastPingRow {
+    pub heartbeat_id: i64
+    pub kind: str
+    pub cause: Option<str>
+    pub received_at: i64
+}
+
+/// Aggregated chart bucket row returned by slot and raw bucket queries.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RawBucketRow {
+    pub b: i64
+    pub total: i64
+    pub good: i64
+    pub avg_ms: Option<i64>
+}
+
+/// Daily rollup row from `daily_summaries`.
+@derive(Eq, Show, sql.Row)
+pub struct RawDailyRow {
+    pub day: str
+    pub checks_total: i64
+    pub checks_ok: i64
+    pub avg_latency_ms: Option<i64>
+}
+
+/// Lightweight due monitor projection used for fair-share picking without window CTEs.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RawDueRow {
+    pub id: i64
+    pub project_id: i64
+}
+
+/// Per-monitor aggregated bucket row returned for a project's 24-hour sparklines.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RawProjectBucketRow {
+    pub monitor_id: i64
+    pub b: i64
+    pub total: i64
+    pub good: i64
+    pub avg_ms: Option<i64>
+}
+
+/// Single-day aggregated monitor check counts from `check_slots`.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RawCheckCountsRow {
+    pub total: i64
+    pub good: i64
+    pub avg_ms: Option<i64>
+}
+
+/// Single-day aggregated heartbeat ping counts from `ping_slots`.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RawPingCountsRow {
+    pub total: i64
+    pub good: i64
+}
+
+/// Single-column integer row helper avoiding `query_col` (Blood 0.0.22 quirk).
+@derive(Copy, sql.Row)
+pub struct RawIdRow {
+    pub id: i64
+}
+
+/// Single-column text row helper for `heartbeats.held_cause`.
+@derive(sql.Row)
+priv struct RawCauseRow {
+    held_cause: str
+}
+
+/// Source id and display name projection.
+@derive(Eq, Show, sql.Row)
+pub struct RawSourceNameRow {
+    pub id: i64
+    pub name: str
+}
+
+/// Bound values needed to insert a new `heartbeats` row without adjacent swappable strings.
+@derive(Eq, Show)
+pub struct NewHeartbeatRow {
+    pub project_id: i64
+    pub name: str
+    pub token: str
+    pub period_s: i64
+    pub grace_s: i64
+    pub severity: str
+    pub is_public: bool
+    pub alert: bool
+    pub auto_incident: bool
+    pub deadline_at: i64
+}
+
+/// Bound values needed to insert a `pings` row without adjacent swappable strings.
+@derive(Eq, Show)
+pub struct NewPingRow {
+    pub heartbeat_id: i64
+    pub received_at: i64
+    pub kind_str: str
+    pub source_ip: Option<str>
+    pub cause: Option<str>
+    pub in_window: bool
+}
+
+priv fn flag_i64(on: bool) -> i64 {
+    if on { 1 } else { 0 }
+}
+
+priv fn trim_opt(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(v) => {
+            let t = std.text.trim(v)
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn set_monitor_switches_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    m: arbo.server.checks.input.MonitorInput,
+) needs { sql.Db } fails { sql.Error } {
+    let auth_kind = m.effective_auth_kind()
+    let method = m.effective_method()
+    let headers_opt: Option<str> = {
+        let t = std.text.trim(m.headers)
+        if t.is_empty() { .None } else { .Some(t) }
+    }
+    let body_opt: Option<str> = match m.body {
+        .Some(b) => {
+            if !b.is_empty() && (method == "POST" || method == "PUT") { .Some(b.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+    let secret_id_opt: Option<i64> = if auth_kind != "none" { m.auth_secret_id } else { .None }
+    let auth_user_opt: Option<str> = if auth_kind == "basic" { trim_opt(m.auth_user) } else { .None }
+    let auth_header_opt: Option<str> = if auth_kind == "header" { trim_opt(m.auth_header) } else { .None }
+    let alert_i = flag_i64(m.alert)
+    let auto_i = flag_i64(m.auto_incident)
+    let fails_i = m.fails_to_open
+    let kind = m.effective_kind()
+    let exp_addr = m.expected_address.clone()
+    let cert_warn = m.cert_warn_days
+    let quorum = if m.quorum < 1 { 1i64 } else { m.quorum }
+    let _ = tx.exec(sql"""
+        UPDATE monitors
+        SET alert = $alert_i, auto_incident = $auto_i, method = $method,
+            headers = $headers_opt, body = $body_opt, fails_to_open = $fails_i,
+            auth_kind = $auth_kind, auth_secret_id = $secret_id_opt,
+            auth_user = $auth_user_opt, auth_header = $auth_header_opt,
+            kind = $kind, expected_address = $exp_addr,
+            cert_warn_days = $cert_warn, quorum = $quorum
+        WHERE id = $id
+    """)?
+}
+
+/// Inserts a monitor row inside `tx` and returns its new id.
+pub fn insert_monitor_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    m: arbo.server.checks.input.MonitorInput,
+    next_check_at: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = std.text.trim(m.name)
+    let url = std.text.trim(m.url)
+    let expected_status = m.expected_status.replace(" ", "")
+    let skip_tls = flag_i64(m.skip_tls_verify)
+    let is_pub = flag_i64(m.is_public)
+    let interval_s = m.interval_s
+    let timeout_ms = m.timeout_ms
+    let keyword = m.keyword
+    let severity = m.severity
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO monitors (
+            project_id, name, url, interval_s, timeout_ms, expected_status,
+            keyword, skip_tls_verify, severity, is_public, next_check_at
+        )
+        VALUES (
+            $project_id, $name, $url, $interval_s, $timeout_ms, $expected_status,
+            $keyword, $skip_tls, $severity, $is_pub, $next_check_at
+        )
+        RETURNING id
+    """)?
+    set_monitor_switches_tx(mut tx, id, m)?
+    id
+}
+
+/// Updates an existing monitor inside `tx`, resetting `next_check_at` only when `interval_s` changes.
+pub fn update_monitor_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    m: arbo.server.checks.input.MonitorInput,
+    next_check_at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = std.text.trim(m.name)
+    let url = std.text.trim(m.url)
+    let expected_status = m.expected_status.replace(" ", "")
+    let skip_tls = flag_i64(m.skip_tls_verify)
+    let is_pub = flag_i64(m.is_public)
+    let interval_s = m.interval_s
+    let timeout_ms = m.timeout_ms
+    let keyword = m.keyword
+    let severity = m.severity
+    let changed = tx.exec(sql"""
+        UPDATE monitors
+        SET name = $name, url = $url,
+            next_check_at = CASE WHEN interval_s = $interval_s THEN next_check_at ELSE $next_check_at END,
+            interval_s = $interval_s, timeout_ms = $timeout_ms, expected_status = $expected_status,
+            keyword = $keyword, skip_tls_verify = $skip_tls, severity = $severity,
+            is_public = $is_pub, updated_at = unixepoch()
+        WHERE id = $id AND project_id = $project_id
+    """)?
+    if changed > 0 {
+        set_monitor_switches_tx(mut tx, id, m)?
+    }
+    changed > 0
+}
+
+/// Records the latest observed certificate `notAfter` and updates `cert_warned_for` when alerted.
+pub fn set_cert_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    expires_at: i64,
+    warned: bool,
+) needs { sql.Db } fails { sql.Error } {
+    let warned_i = flag_i64(warned)
+    let _ = tx.exec(sql"""
+        UPDATE monitors
+        SET cert_expires_at = $expires_at,
+            cert_warned_for = CASE WHEN $warned_i = 1 THEN $expires_at ELSE cert_warned_for END
+        WHERE id = $id
+    """)?
+}
+
+/// Deletes a monitor belonging to `project_id`.
+pub fn delete_monitor_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM monitors WHERE id = $id AND project_id = $project_id")?
+}
+
+/// Lists up to `caps.MONITORS_PER_PROJECT` monitors in `project_id`, ordered by name.
+pub fn list_monitors(project_id: i64) -> Vec<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.MONITORS_PER_PROJECT
+    sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        WHERE m.project_id = $project_id
+        ORDER BY m.name LIMIT $limit
+    """.query_as<RawMonitorRow>()?
+}
+
+/// Lists monitors inside `tx` (used during project deletion cleanup).
+pub fn list_monitors_tx(mut tx: sql.Tx, project_id: i64) -> Vec<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.MONITORS_PER_PROJECT
+    tx.query_as<RawMonitorRow>(sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        WHERE m.project_id = $project_id
+        ORDER BY m.name LIMIT $limit
+    """)?
+}
+
+/// Loads one monitor scoped to `project_id`.
+pub fn find_monitor(project_id: i64, id: i64) -> Option<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        WHERE m.project_id = $project_id AND m.id = $id
+    """.query_opt<RawMonitorRow>()?
+}
+
+/// Loads one monitor scoped to `project_id` inside `tx`.
+pub fn find_monitor_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> Option<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawMonitorRow>(sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        WHERE m.project_id = $project_id AND m.id = $id
+    """)?
+}
+
+/// Counts monitors in `project_id`.
+pub fn count_monitors(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM monitors WHERE project_id = $project_id".scalar<i64>()?
+}
+
+/// Counts monitors in `project_id` inside `tx`.
+pub fn count_monitors_tx(mut tx: sql.Tx, project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM monitors WHERE project_id = $project_id")?
+}
+
+/// Pauses a monitor, or resumes it with `next_check_at = at`.
+pub fn set_monitor_paused_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    paused: bool,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if paused {
+        let _ = tx.exec(sql"UPDATE monitors SET paused_at = $at WHERE id = $id")?
+    } else {
+        let _ = tx.exec(sql"UPDATE monitors SET paused_at = NULL, next_check_at = $at WHERE id = $id")?
+    }
+}
+
+/// True when the monitor still exists and is not paused.
+pub fn checks_now_tx(mut tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM monitors WHERE id = $id AND paused_at IS NULL")? == 1
+}
+
+/// Lowest `next_check_at` among unpaused monitors, or `None` when none are active.
+pub fn min_next_monitor_at() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT min(next_check_at) FROM monitors WHERE paused_at IS NULL".scalar_opt<i64>()?
+}
+
+/// Lowest `deadline_at` among unpaused heartbeats with an active deadline.
+pub fn min_next_heartbeat_at() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT min(deadline_at) FROM heartbeats WHERE paused_at IS NULL AND deadline_at IS NOT NULL".scalar_opt<i64>()?
+}
+
+/// Read-only probe answering whether any unpaused monitor is due at or before `at`.
+pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT EXISTS (SELECT 1 FROM monitors WHERE next_check_at <= $at AND paused_at IS NULL)".scalar<i64>()? == 1
+}
+
+/// Selects up to `limit` due monitors in one SQL read using `arbo.core.scheduler_pick`
+/// for fair-share ordering across projects without N+1 row lookups or window CTEs.
+pub fn due(at: i64, limit: u64) -> Vec<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
+    if limit == 0 {
+        return []
+    }
+    let rows = sql"""
+        SELECT m.id, m.project_id, m.name, m.url, m.interval_s, m.timeout_ms, m.expected_status,
+               m.keyword, m.skip_tls_verify, m.severity, m.is_public, m.next_check_at,
+               c.checked_at AS last_checked_at, c.ok AS last_ok, c.status_code AS last_status_code,
+               c.latency_ms AS last_latency_ms, c.error AS last_error, m.created_at,
+               c.id AS last_id, m.alert, m.auto_incident, m.method, m.headers, m.body,
+               m.fails_to_open, m.auth_kind, m.auth_secret_id, m.auth_user, m.auth_header,
+               m.kind, m.expected_address, m.cert_warn_days, m.cert_expires_at, m.cert_warned_for,
+               m.quorum,
+               (SELECT count(*) FROM monitor_locations WHERE monitor_id = m.id) AS located,
+               m.paused_at
+        FROM monitors m
+        LEFT JOIN check_results c ON c.id = (
+            SELECT id FROM check_results
+            WHERE monitor_id = m.id AND location_id IS NULL
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        )
+        WHERE m.next_check_at <= $at AND m.paused_at IS NULL
+        ORDER BY m.next_check_at, m.id
+    """.query_as<RawMonitorRow>()?
+    if rows.is_empty() {
+        return []
+    }
+    let items: Vec<arbo.core.scheduler_pick.DueItem> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        items.push(arbo.core.scheduler_pick.DueItem {
+            id: rows[i].id,
+            project_id: rows[i].project_id,
+        })
+    }
+    let held: std.Map<i64, u64> = std.Map.new()
+    let picked = arbo.core.scheduler_pick.pick(items.view_of(), held, limit, limit)
+    let out: Vec<RawMonitorRow> = Vec.with_capacity(picked.len())
+    for i in 0..picked.len() {
+        if rows.get_cloned(picked[i]) is .Some(row) {
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// Advances `next_check_at` by one `interval_s` for each claimed `(id, interval_s)`.
+pub fn claim_tx(mut tx: sql.Tx, at: i64, picked: [(i64, i64)]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..picked.len() {
+        let entry = picked[i]
+        let next = std.i64.saturating_add(at, entry.1)
+        let id = entry.0
+        let _ = tx.exec(sql"UPDATE monitors SET next_check_at = $next WHERE id = $id")?
+    }
+}
+
+/// Inserts a row into `check_results` (trigger `check_slots_add` updates `check_slots` when `location_id IS NULL`).
+pub fn insert_check_tx(
+    mut tx: sql.Tx,
+    monitor_id: i64,
+    location_id: Option<i64>,
+    r: arbo.server.checks.probe.CheckResult,
+    in_window: bool,
+) needs { sql.Db } fails { sql.Error } {
+    let ok_i = flag_i64(r.ok)
+    let status_i: Option<i64> = match r.status_code {
+        .Some(c) => .Some(c.to_i64()),
+        .None => .None,
+    }
+    let latency = r.latency_ms
+    let err = r.error
+    let checked_at = r.checked_at
+    let win_i = flag_i64(in_window)
+    let _ = tx.exec(sql"""
+        INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms, error, location_id, in_window)
+        VALUES ($monitor_id, $checked_at, $ok_i, $status_i, $latency, $err, $location_id, $win_i)
+    """)?
+}
+
+/// Lists checks of `monitor_id` from `since` onward, newest first, strictly older than `(before_at, before_id)`.
+pub fn recent_checks(
+    monitor_id: i64,
+    since: i64,
+    before_at: i64,
+    before_id: i64,
+    limit: i64,
+) -> Vec<RawCheckRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT r.id, r.checked_at, r.ok, r.status_code, r.latency_ms, r.error, l.name AS place
+        FROM check_results r
+        LEFT JOIN locations l ON l.id = r.location_id
+        WHERE r.monitor_id = $monitor_id AND r.checked_at >= $since
+          AND (r.checked_at < $before_at OR (r.checked_at = $before_at AND r.id < $before_id))
+        ORDER BY r.checked_at DESC, r.id DESC LIMIT $limit
+    """.query_as<RawCheckRow>()?
+}
+
+/// Counts monitors in `project_id` authenticating with `secret_id`.
+pub fn secret_users_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    secret_id: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM monitors WHERE project_id = $project_id AND auth_secret_id = $secret_id
+    """)?
+}
+
+/// Inserts a heartbeat row inside `tx` and returns its new id.
+pub fn insert_heartbeat_tx(mut tx: sql.Tx, row: NewHeartbeatRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = std.text.trim(row.name)
+    let is_pub = flag_i64(row.is_public)
+    let alert_i = flag_i64(row.alert)
+    let auto_i = flag_i64(row.auto_incident)
+    let project_id = row.project_id
+    let token = row.token
+    let period_s = row.period_s
+    let grace_s = row.grace_s
+    let severity = row.severity
+    let deadline_at = row.deadline_at
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO heartbeats (project_id, name, token, period_s, grace_s, severity, is_public, deadline_at)
+        VALUES ($project_id, $name, $token, $period_s, $grace_s, $severity, $is_pub, $deadline_at)
+        RETURNING id
+    """)?
+    let _ = tx.exec(sql"""
+        UPDATE heartbeats SET alert = $alert_i, auto_incident = $auto_i WHERE id = $id
+    """)?
+    id
+}
+
+/// Updates a heartbeat inside `tx`, recomputing any active deadline from `coalesce(last_ping_at, created_at)`.
+pub fn update_heartbeat_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    input: arbo.server.checks.input.HeartbeatInput,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = std.text.trim(input.name)
+    let period_s = input.period_s
+    let grace_s = input.grace_s
+    let severity = input.severity
+    let is_pub = flag_i64(input.is_public)
+    let alert_i = flag_i64(input.alert)
+    let auto_i = flag_i64(input.auto_incident)
+    let changed = tx.exec(sql"""
+        UPDATE heartbeats
+        SET name = $name, period_s = $period_s, grace_s = $grace_s, severity = $severity,
+            is_public = $is_pub,
+            deadline_at = CASE WHEN deadline_at IS NULL THEN NULL ELSE coalesce(last_ping_at, created_at) + $period_s + $grace_s END,
+            updated_at = unixepoch()
+        WHERE id = $id AND project_id = $project_id
+    """)?
+    if changed > 0 {
+        let _ = tx.exec(sql"""
+            UPDATE heartbeats SET alert = $alert_i, auto_incident = $auto_i WHERE id = $id
+        """)?
+    }
+    changed > 0
+}
+
+/// Deletes a heartbeat scoped to `project_id`.
+pub fn delete_heartbeat_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM heartbeats WHERE id = $id AND project_id = $project_id")?
+}
+
+/// Counts heartbeats in `project_id`.
+pub fn count_heartbeats(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM heartbeats WHERE project_id = $project_id".scalar<i64>()?
+}
+
+/// Counts heartbeats in `project_id` inside `tx`.
+pub fn count_heartbeats_tx(mut tx: sql.Tx, project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM heartbeats WHERE project_id = $project_id")?
+}
+
+/// Lists up to `caps.HEARTBEATS_PER_PROJECT` heartbeats in `project_id`, ordered by name.
+pub fn list_heartbeats(project_id: i64) -> Vec<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.HEARTBEATS_PER_PROJECT
+    sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.project_id = $project_id ORDER BY h.name LIMIT $limit
+    """.query_as<RawHeartbeatRow>()?
+}
+
+/// Lists heartbeats inside `tx` (used during project deletion cleanup).
+pub fn list_heartbeats_tx(mut tx: sql.Tx, project_id: i64) -> Vec<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.HEARTBEATS_PER_PROJECT
+    tx.query_as<RawHeartbeatRow>(sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.project_id = $project_id ORDER BY h.name LIMIT $limit
+    """)?
+}
+
+/// Loads one heartbeat scoped to `project_id`.
+pub fn find_heartbeat(project_id: i64, id: i64) -> Option<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.project_id = $project_id AND h.id = $id
+    """.query_opt<RawHeartbeatRow>()?
+}
+
+/// Loads one heartbeat scoped to `project_id` inside `tx`.
+pub fn find_heartbeat_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> Option<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawHeartbeatRow>(sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.project_id = $project_id AND h.id = $id
+    """)?
+}
+
+/// Looks up a heartbeat by its unique ping token.
+pub fn find_heartbeat_by_token(token: str) -> Option<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.token = $token
+    """.query_opt<RawHeartbeatRow>()?
+}
+
+/// Looks up a heartbeat by its unique ping token inside `tx`.
+pub fn find_heartbeat_by_token_tx(mut tx: sql.Tx, token: str) -> Option<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawHeartbeatRow>(sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h WHERE h.token = $token
+    """)?
+}
+
+/// Newest ping (of either kind) for each heartbeat in `project_id`.
+pub fn last_pings(project_id: i64) -> Vec<RawLastPingRow> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.HEARTBEATS_PER_PROJECT
+    sql"""
+        SELECT h.id AS heartbeat_id, p.kind, p.cause, p.received_at
+        FROM heartbeats h
+        JOIN pings p ON p.id = (
+            SELECT id FROM pings WHERE heartbeat_id = h.id ORDER BY received_at DESC, id DESC LIMIT 1
+        )
+        WHERE h.project_id = $project_id LIMIT $limit
+    """.query_as<RawLastPingRow>()?
+}
+
+/// Lists pings of `heartbeat_id` from `since` onward, newest first, strictly older than `(before_at, before_id)`.
+pub fn recent_pings(
+    heartbeat_id: i64,
+    since: i64,
+    before_at: i64,
+    before_id: i64,
+    limit: i64,
+) -> Vec<RawPingRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, received_at, kind, source_ip, cause FROM pings
+        WHERE heartbeat_id = $heartbeat_id AND received_at >= $since
+          AND (received_at < $before_at OR (received_at = $before_at AND id < $before_id))
+        ORDER BY received_at DESC, id DESC LIMIT $limit
+    """.query_as<RawPingRow>()?
+}
+
+/// Inserts a ping row; an `ok` ping also advances `last_ping_at`, `deadline_at`, and clears `held_cause`.
+pub fn insert_ping_tx(mut tx: sql.Tx, row: NewPingRow) needs { sql.Db } fails { sql.Error } {
+    let hb_id = row.heartbeat_id
+    let received_at = row.received_at
+    let kind_str = row.kind_str
+    let source_ip = row.source_ip
+    let cause = row.cause
+    let win_i = flag_i64(row.in_window)
+    let _ = tx.exec(sql"""
+        INSERT INTO pings (heartbeat_id, received_at, kind, source_ip, cause, in_window)
+        VALUES ($hb_id, $received_at, $kind_str, $source_ip, $cause, $win_i)
+    """)?
+    if kind_str == "ok" {
+        let _ = tx.exec(sql"""
+            UPDATE heartbeats
+            SET last_ping_at = $received_at,
+                deadline_at = $received_at + period_s + grace_s,
+                held_cause = NULL
+            WHERE id = $hb_id
+        """)?
+    }
+}
+
+/// Pauses a heartbeat, or resumes it with a fresh deadline from `at`.
+pub fn set_heartbeat_paused_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    paused: bool,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if paused {
+        let _ = tx.exec(sql"UPDATE heartbeats SET paused_at = $at WHERE id = $id")?
+        return
+    }
+    let _ = tx.exec(sql"UPDATE heartbeats SET paused_at = NULL WHERE id = $id")?
+    rearm_tx(mut tx, id, at)?
+}
+
+/// Sets a fresh deadline from `at` without recording a ping.
+pub fn rearm_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE heartbeats SET deadline_at = $at + period_s + grace_s, held_cause = NULL WHERE id = $id
+    """)?
+}
+
+/// Schedules an overdue check again at `at` without altering `held_cause`.
+pub fn hold_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE heartbeats SET deadline_at = $at WHERE id = $id")?
+}
+
+/// Stores a failure reported during a maintenance window so the sweep raises it at `at`.
+pub fn hold_failure_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    at: i64,
+    cause: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE heartbeats SET deadline_at = $at, held_cause = $cause
+        WHERE id = $id AND deadline_at IS NOT NULL
+    """)?
+}
+
+/// Returns and clears any held failure cause for `id`.
+pub fn take_held_cause_tx(mut tx: sql.Tx, id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = tx.query_opt<RawCauseRow>(sql"""
+        SELECT held_cause FROM heartbeats WHERE id = $id AND held_cause IS NOT NULL
+    """)?
+    if found is .Some(row) {
+        let _ = tx.exec(sql"UPDATE heartbeats SET held_cause = NULL WHERE id = $id")?
+        .Some(row.held_cause)
+    } else {
+        .None
+    }
+}
+
+/// Read-only probe answering whether any unpaused heartbeat is past its deadline.
+pub fn any_missed(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT EXISTS (SELECT 1 FROM heartbeats WHERE deadline_at <= $at AND paused_at IS NULL)
+    """.scalar<i64>()? == 1
+}
+
+/// Returns up to `limit` overdue unpaused heartbeats (oldest deadline first) and clears their deadlines.
+pub fn take_missed_tx(
+    mut tx: sql.Tx,
+    at: i64,
+    limit: i64,
+) -> Vec<RawHeartbeatRow> needs { sql.Db } fails { sql.Error } {
+    let missed = tx.query_as<RawHeartbeatRow>(sql"""
+        SELECT h.id, h.project_id, h.name, h.token, h.period_s, h.grace_s, h.severity, h.is_public,
+               h.last_ping_at, h.deadline_at, h.created_at, h.alert, h.auto_incident, h.paused_at
+        FROM heartbeats h
+        WHERE h.deadline_at <= $at AND h.paused_at IS NULL
+        ORDER BY h.deadline_at, h.id LIMIT $limit
+    """)?
+    for i in 0..missed.len() {
+        let hb_id = missed[i].id
+        let _ = tx.exec(sql"UPDATE heartbeats SET deadline_at = NULL WHERE id = $hb_id")?
+    }
+    missed
+}
+
+/// Deletes `daily_summaries` rows for one source inside `tx` (no foreign key exists).
+pub fn delete_summaries_tx(
+    mut tx: sql.Tx,
+    source_kind: str,
+    source_id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        DELETE FROM daily_summaries WHERE source_kind = $source_kind AND source_id = $source_id
+    """)?
+}
+
+/// Checks whether a user has pinned a monitor or heartbeat.
+pub fn pin_has_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    is_monitor: bool,
+    source_id: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if is_monitor {
+        tx.scalar_opt<i64>(sql"""
+            SELECT 1 FROM monitor_pins WHERE user_id = $user_id AND monitor_id = $source_id LIMIT 1
+        """)? is .Some(_)
+    } else {
+        tx.scalar_opt<i64>(sql"""
+            SELECT 1 FROM heartbeat_pins WHERE user_id = $user_id AND heartbeat_id = $source_id LIMIT 1
+        """)? is .Some(_)
+    }
+}
+
+/// Counts a user's pinned monitors or heartbeats inside `project_id`.
+pub fn pin_count_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    project_id: i64,
+    is_monitor: bool,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    if is_monitor {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM monitor_pins p
+            JOIN monitors m ON m.id = p.monitor_id
+            WHERE p.user_id = $user_id AND m.project_id = $project_id
+        """)?
+    } else {
+        tx.scalar<i64>(sql"""
+            SELECT count(*) FROM heartbeat_pins p
+            JOIN heartbeats h ON h.id = p.heartbeat_id
+            WHERE p.user_id = $user_id AND h.project_id = $project_id
+        """)?
+    }
+}
+
+/// Adds a monitor or heartbeat pin idempotently.
+pub fn pin_add_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    is_monitor: bool,
+    source_id: i64,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if is_monitor {
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO monitor_pins (user_id, monitor_id, pinned_at)
+            VALUES ($user_id, $source_id, $at)
+        """)?
+    } else {
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO heartbeat_pins (user_id, heartbeat_id, pinned_at)
+            VALUES ($user_id, $source_id, $at)
+        """)?
+    }
+}
+
+/// Removes a monitor or heartbeat pin.
+pub fn pin_remove_tx(
+    mut tx: sql.Tx,
+    user_id: i64,
+    is_monitor: bool,
+    source_id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if is_monitor {
+        let _ = tx.exec(sql"DELETE FROM monitor_pins WHERE user_id = $user_id AND monitor_id = $source_id")?
+    } else {
+        let _ = tx.exec(sql"DELETE FROM heartbeat_pins WHERE user_id = $user_id AND heartbeat_id = $source_id")?
+    }
+}
+
+/// Lists pinned monitor or heartbeat ids for `user_id` within `project_id`, capped at `caps.PINS`.
+pub fn pin_ids(
+    user_id: i64,
+    project_id: i64,
+    is_monitor: bool,
+) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let limit = arbo.core.caps.PINS
+    let rows = if is_monitor {
+        sql"""
+            SELECT p.monitor_id AS id FROM monitor_pins p
+            JOIN monitors m ON m.id = p.monitor_id
+            WHERE p.user_id = $user_id AND m.project_id = $project_id
+            ORDER BY p.pinned_at, p.monitor_id LIMIT $limit
+        """.query_as<RawIdRow>()?
+    } else {
+        sql"""
+            SELECT p.heartbeat_id AS id FROM heartbeat_pins p
+            JOIN heartbeats h ON h.id = p.heartbeat_id
+            WHERE p.user_id = $user_id AND h.project_id = $project_id
+            ORDER BY p.pinned_at, p.heartbeat_id LIMIT $limit
+        """.query_as<RawIdRow>()?
+    }
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+/// Lists paused (or all) monitor and heartbeat ids inside `project_id`.
+pub fn paused_monitor_ids(project_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id FROM monitors WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
+    """.query_as<RawIdRow>()?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+/// Lists paused heartbeat ids inside `project_id`.
+pub fn paused_heartbeat_ids(project_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id FROM heartbeats WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
+    """.query_as<RawIdRow>()?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+/// Lists monitor `(id, name)` pairs inside `project_id` inside `tx`.
+pub fn monitor_names_tx(mut tx: sql.Tx, project_id: i64) -> Vec<RawSourceNameRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<RawSourceNameRow>(sql"""
+        SELECT id, name FROM monitors WHERE project_id = $project_id ORDER BY id
+    """)?
+}
+
+/// Lists heartbeat `(id, name)` pairs inside `project_id` inside `tx`.
+pub fn heartbeat_names_tx(mut tx: sql.Tx, project_id: i64) -> Vec<RawSourceNameRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<RawSourceNameRow>(sql"""
+        SELECT id, name FROM heartbeats WHERE project_id = $project_id ORDER BY id
+    """)?
+}
+
+/// Raw row projection for public monitors and heartbeats joined in display order.
+@derive(sql.Row)
+pub struct RawPublicItemRow {
+    pub kind: str
+    pub id: i64
+    pub name: str
+    pub created_at: i64
+    pub seen: i64
+    pub ord: i64
+}
+
+/// Lists unpaused public monitors and heartbeats for `project_id`, monitors first, ordered by name.
+pub fn public_items(project_id: i64) -> Vec<RawPublicItemRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SOURCES_PER_PROJECT
+    sql"""
+        SELECT 'monitor' AS kind, m.id, m.name, m.created_at,
+               EXISTS (SELECT 1 FROM check_results WHERE monitor_id = m.id) AS seen,
+               0 AS ord
+        FROM monitors m
+        WHERE m.project_id = $project_id AND m.is_public = 1 AND m.paused_at IS NULL
+        UNION ALL
+        SELECT 'heartbeat' AS kind, h.id, h.name, h.created_at,
+               (h.last_ping_at IS NOT NULL) AS seen,
+               1 AS ord
+        FROM heartbeats h
+        WHERE h.project_id = $project_id AND h.is_public = 1 AND h.paused_at IS NULL
+        ORDER BY ord, name
+        LIMIT $cap
+    """.query_as<RawPublicItemRow>()?
+}
+
+priv fn int_csv(ids: [i64]) -> str {
+    let out = std.text.with_capacity(ids.len() * 6)
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        std.text.push_i64(mut out, ids[i])
+    }
+    out
+}
+
+/// Returns distinct project ids owning any of `ids` for monitors (`is_monitor`) or heartbeats.
+pub fn projects_of_kind(is_monitor: bool, ids: [i64]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(ids)
+    let rows = if is_monitor {
+        sql"SELECT DISTINCT project_id AS id FROM monitors WHERE id IN (${sql.unsafe_raw(csv)})".query_as<RawIdRow>()?
+    } else {
+        sql"SELECT DISTINCT project_id AS id FROM heartbeats WHERE id IN (${sql.unsafe_raw(csv)})".query_as<RawIdRow>()?
+    }
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+/// Whether `source_id` has alerts enabled inside `tx`. Missing rows default to `true`.
+pub fn alert_on_tx(
+    mut tx: sql.Tx,
+    is_monitor: bool,
+    source_id: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = if is_monitor {
+        tx.scalar_opt<i64>(sql"SELECT alert FROM monitors WHERE id = $source_id")?
+    } else {
+        tx.scalar_opt<i64>(sql"SELECT alert FROM heartbeats WHERE id = $source_id")?
+    }
+    match found {
+        .Some(v) => v != 0,
+        .None => true,
+    }
+}
+
+priv fn on_slots(from: i64, step: i64) -> bool {
+    step > 0 && (from % SLOT_S) == 0 && (step % SLOT_S) == 0
+}
+
+/// Reads monitor buckets directly from `check_slots` (caller must align `from` and `step` to `SLOT_S`).
+pub fn check_buckets_from_slots(
+    monitor_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    let until = std.i64.saturating_add(from, std.i64.saturating_mul(step, buckets))
+    let from_slot = from / SLOT_S
+    let until_slot = until / SLOT_S
+    sql"""
+        SELECT (slot * 900 - $from) / $step AS b,
+               sum(total) AS total,
+               sum(good) AS good,
+               CASE WHEN sum(timed) > 0 THEN sum(ms_sum) / sum(timed) END AS avg_ms
+        FROM check_slots
+        WHERE monitor_id = $monitor_id AND slot >= $from_slot AND slot < $until_slot
+        GROUP BY b ORDER BY b LIMIT $buckets
+    """.query_as<RawBucketRow>()?
+}
+
+/// Reads monitor buckets directly from raw `check_results`, excluding remote `location_id` rows.
+pub fn check_buckets_from_raw(
+    monitor_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    let until = std.i64.saturating_add(from, std.i64.saturating_mul(step, buckets))
+    sql"""
+        SELECT (checked_at - $from) / $step AS b,
+               count(*) AS total,
+               sum(ok OR in_window) AS good,
+               CAST(avg(latency_ms) AS INTEGER) AS avg_ms
+        FROM check_results
+        WHERE monitor_id = $monitor_id AND location_id IS NULL
+          AND checked_at >= $from AND checked_at < $until
+        GROUP BY b ORDER BY b LIMIT $buckets
+    """.query_as<RawBucketRow>()?
+}
+
+/// Reads monitor check buckets using `check_slots` when aligned to `SLOT_S`, else raw rows.
+pub fn check_buckets(
+    monitor_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    if on_slots(from, step) {
+        check_buckets_from_slots(monitor_id, from, step, buckets)?
+    } else {
+        check_buckets_from_raw(monitor_id, from, step, buckets)?
+    }
+}
+
+/// Reads heartbeat buckets directly from `ping_slots` (caller must align `from` and `step` to `SLOT_S`).
+pub fn ping_buckets_from_slots(
+    heartbeat_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    let until = std.i64.saturating_add(from, std.i64.saturating_mul(step, buckets))
+    let from_slot = from / SLOT_S
+    let until_slot = until / SLOT_S
+    sql"""
+        SELECT (slot * 900 - $from) / $step AS b,
+               sum(total) AS total,
+               sum(good) AS good,
+               NULL AS avg_ms
+        FROM ping_slots
+        WHERE heartbeat_id = $heartbeat_id AND slot >= $from_slot AND slot < $until_slot
+        GROUP BY b ORDER BY b LIMIT $buckets
+    """.query_as<RawBucketRow>()?
+}
+
+/// Reads heartbeat buckets directly from raw `pings`.
+pub fn ping_buckets_from_raw(
+    heartbeat_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    let until = std.i64.saturating_add(from, std.i64.saturating_mul(step, buckets))
+    sql"""
+        SELECT (received_at - $from) / $step AS b,
+               count(*) AS total,
+               sum(kind = 'ok' OR in_window) AS good,
+               NULL AS avg_ms
+        FROM pings
+        WHERE heartbeat_id = $heartbeat_id
+          AND received_at >= $from AND received_at < $until
+        GROUP BY b ORDER BY b LIMIT $buckets
+    """.query_as<RawBucketRow>()?
+}
+
+/// Reads heartbeat ping buckets using `ping_slots` when aligned to `SLOT_S`, else raw rows.
+pub fn ping_buckets(
+    heartbeat_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawBucketRow> needs { sql.Db } fails { sql.Error } {
+    if on_slots(from, step) {
+        ping_buckets_from_slots(heartbeat_id, from, step, buckets)?
+    } else {
+        ping_buckets_from_raw(heartbeat_id, from, step, buckets)?
+    }
+}
+
+/// Reads rolled-up daily summary rows starting at `first_day` (`YYYY-MM-DD`).
+pub fn daily_buckets(
+    source_kind: str,
+    source_id: i64,
+    first_day: str,
+    days: i64,
+) -> Vec<RawDailyRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT day, checks_total, checks_ok, avg_latency_ms
+        FROM daily_summaries
+        WHERE source_kind = $source_kind AND source_id = $source_id AND day >= $first_day
+        ORDER BY day LIMIT $days
+    """.query_as<RawDailyRow>()?
+}
+
+/// Reads aggregated `check_slots` buckets for every monitor in `project_id` in one query.
+pub fn project_check_buckets(
+    project_id: i64,
+    from: i64,
+    step: i64,
+    buckets: i64,
+) -> Vec<RawProjectBucketRow> needs { sql.Db } fails { sql.Error } {
+    let until = std.i64.saturating_add(from, std.i64.saturating_mul(step, buckets))
+    let from_slot = from / SLOT_S
+    let until_slot = until / SLOT_S
+    sql"""
+        SELECT s.monitor_id,
+               (s.slot * 900 - $from) / $step AS b,
+               sum(s.total) AS total,
+               sum(s.good) AS good,
+               CASE WHEN sum(s.timed) > 0 THEN sum(s.ms_sum) / sum(s.timed) END AS avg_ms
+        FROM check_slots s
+        JOIN monitors m ON m.id = s.monitor_id
+        WHERE m.project_id = $project_id AND s.slot >= $from_slot AND s.slot < $until_slot
+        GROUP BY s.monitor_id, b
+        ORDER BY s.monitor_id, b
+    """.query_as<RawProjectBucketRow>()?
+}
+
+/// Returns up to `limit` monitor or heartbeat ids strictly greater than `after_id`.
+pub fn source_ids(
+    is_monitor: bool,
+    after_id: i64,
+    limit: i64,
+) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = if is_monitor {
+        sql"SELECT id FROM monitors WHERE id > $after_id ORDER BY id LIMIT $limit".query_as<RawIdRow>()?
+    } else {
+        sql"SELECT id FROM heartbeats WHERE id > $after_id ORDER BY id LIMIT $limit".query_as<RawIdRow>()?
+    }
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+/// Totals `(total, good, avg_latency_ms)` of a monitor's checks for the UTC day starting at `day`.
+pub fn check_counts_for_day(monitor_id: i64, day: i64) -> RawCheckCountsRow needs { sql.Db } fails { sql.Error } {
+    let from_slot = day / SLOT_S
+    let until_slot = std.i64.saturating_add(day, 86_400) / SLOT_S
+    let row = sql"""
+        SELECT coalesce(sum(total), 0) AS total,
+               coalesce(sum(good), 0) AS good,
+               CASE WHEN sum(timed) > 0 THEN sum(ms_sum) / sum(timed) END AS avg_ms
+        FROM check_slots
+        WHERE monitor_id = $monitor_id AND slot >= $from_slot AND slot < $until_slot
+    """.query_opt<RawCheckCountsRow>()?
+    row ?? RawCheckCountsRow { total: 0, good: 0, avg_ms: .None }
+}
+
+/// Totals `(total, good)` of a heartbeat's pings for the UTC day starting at `day`.
+pub fn ping_counts_for_day(heartbeat_id: i64, day: i64) -> RawPingCountsRow needs { sql.Db } fails { sql.Error } {
+    let from_slot = day / SLOT_S
+    let until_slot = std.i64.saturating_add(day, 86_400) / SLOT_S
+    let row = sql"""
+        SELECT coalesce(sum(total), 0) AS total,
+               coalesce(sum(good), 0) AS good
+        FROM ping_slots
+        WHERE heartbeat_id = $heartbeat_id AND slot >= $from_slot AND slot < $until_slot
+    """.query_opt<RawPingCountsRow>()?
+    row ?? RawPingCountsRow { total: 0, good: 0 }
+}
+
+/// Upserts one rolled-up row into `daily_summaries`.
+pub fn upsert_summary_tx(
+    mut tx: sql.Tx,
+    source_kind: str,
+    source_id: i64,
+    day_label: str,
+    total: i64,
+    ok: i64,
+    downtime_s: i64,
+    avg_latency_ms: Option<i64>,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO daily_summaries (source_kind, source_id, day, checks_total, checks_ok, downtime_s, avg_latency_ms)
+        VALUES ($source_kind, $source_id, $day_label, $total, $ok, $downtime_s, $avg_latency_ms)
+        ON CONFLICT (source_kind, source_id, day) DO UPDATE SET
+            checks_total = excluded.checks_total,
+            checks_ok = excluded.checks_ok,
+            downtime_s = excluded.downtime_s,
+            avg_latency_ms = excluded.avg_latency_ms
+    """)?
+}
+
+/// Deletes up to 5000 raw check results, pings, and 15-minute slot rows older than `raw_cutoff`.
+pub fn sweep_chunk_tx(mut tx: sql.Tx, raw_cutoff: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let slot_cutoff = raw_cutoff / SLOT_S
+    let results = tx.exec(sql"""
+        DELETE FROM check_results
+        WHERE rowid IN (SELECT rowid FROM check_results WHERE checked_at < $raw_cutoff LIMIT 5000)
+    """)?
+    let pings = tx.exec(sql"""
+        DELETE FROM pings
+        WHERE rowid IN (SELECT rowid FROM pings WHERE received_at < $raw_cutoff LIMIT 5000)
+    """)?
+    let cslots = tx.exec(sql"""
+        DELETE FROM check_slots
+        WHERE rowid IN (SELECT rowid FROM check_slots WHERE slot < $slot_cutoff LIMIT 5000)
+    """)?
+    let pslots = tx.exec(sql"""
+        DELETE FROM ping_slots
+        WHERE rowid IN (SELECT rowid FROM ping_slots WHERE slot < $slot_cutoff LIMIT 5000)
+    """)?
+    let sum1 = std.i64.saturating_add(results, pings)
+    let sum2 = std.i64.saturating_add(cslots, pslots)
+    std.i64.saturating_add(sum1, sum2)
+}

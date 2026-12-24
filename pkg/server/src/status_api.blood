@@ -1,0 +1,245 @@
+namespace arbo.server.status.api
+
+priv const R_PUBLIC_PROJECT: u32 = 600
+priv const R_PUBLIC_STATUS: u32 = 601
+priv const R_PUBLIC_HISTORY: u32 = 602
+priv const R_PUBLIC_INCIDENTS: u32 = 603
+priv const R_PUBLIC_UPTIME: u32 = 604
+priv const R_V1_PUBLIC_STATUS: u32 = 605
+
+priv const DAYS: u64 = 90
+
+@derive(std.Json)
+priv struct PublicProjectView {
+    name: str
+    slug: str
+    pages: arbo.server.projects.PublicPages
+    languages: Vec<str>
+    utc_offset_min: i64
+    homepage_url: Option<str>
+    icon_url: Option<str>
+}
+
+@derive(Show, std.Json)
+priv struct StatusPageView {
+    status: arbo.server.status.View
+    recent: Vec<arbo.server.status.IncidentView>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HistoryPageView {
+    project: arbo.server.status.ProjectRef
+    incidents: Vec<arbo.server.status.IncidentView>
+    older: Option<str>
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "status operation failed" })
+}
+
+priv fn parse_opt_i64(raw: Option<str>) -> Option<i64> {
+    let .Some(s) = raw else {
+        return .None
+    }
+    let val = std.num.parse_i64(std.text.trim(s)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(val)
+}
+
+priv fn parse_before_cursor(raw: Option<str>) -> Option<(i64, i64)> {
+    let .Some(s) = raw else {
+        return .None
+    }
+    let pair = std.text.split_once(s, ".") catch {
+        NotFound { .. } => return .None,
+    }
+    let t = std.num.parse_i64(pair.before) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let id = std.num.parse_i64(pair.after) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some((t, id))
+}
+
+priv fn handle_public_project(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(p) = arbo.server.projects.find_public(slug)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let off = arbo.server.settings.utc_offset()?
+    let languages: Vec<str> = if p.indonesian { ["en", "id"] } else { ["en"] }
+    let view = PublicProjectView {
+        name: p.name.clone(),
+        slug: p.slug.clone(),
+        pages: p.pages,
+        languages,
+        utc_offset_min: off,
+        homepage_url: p.homepage_url.clone(),
+        icon_url: arbo.server.projects.public_icon_url(p),
+    }
+    arbo.server.ui.data_json(200, std.json.encode(view))
+}
+
+priv fn handle_public_status(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(d) = arbo.server.status.page(slug, now)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let body = StatusPageView {
+        status: arbo.server.status.to_status_view(d.status),
+        recent: arbo.server.status.to_incident_views(d.recent.view_of()),
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(body)))
+}
+
+priv fn handle_public_history(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let cursor = parse_before_cursor(arbo.server.ui.query_param(req, "before"))
+    let .Some((project, incidents)) = arbo.server.status.history_page(slug, cursor, now)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let older: Option<str> = if incidents.len().to_i64() == arbo.core.caps.PUBLIC_HISTORY_PAGE {
+        let last = incidents[incidents.len() - 1]
+        .Some("${last.started_at}.${last.id}")
+    } else {
+        .None
+    }
+    let body = HistoryPageView {
+        project,
+        incidents: arbo.server.status.to_incident_views(incidents.view_of()),
+        older,
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(body)))
+}
+
+priv fn handle_public_incidents(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let to = parse_opt_i64(arbo.server.ui.query_param(req, "to"))
+    let .Some(page) = arbo.server.status.uptime.by_month(slug, to, now)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(page)))
+}
+
+priv fn handle_public_uptime(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let kind_opt = arbo.server.ui.query_param(req, "kind")
+    let id_opt = arbo.server.ui.query_param(req, "id")
+    let pick: Option<(arbo.core.incidents.SourceKind, i64)> = match (kind_opt, id_opt) {
+        (.None, .None) => .None,
+        (.Some(kind_s), .Some(id_s)) => {
+            let .Some(kind) = arbo.server.incidents.parse_source_kind(kind_s) else {
+                return arbo.server.ui.Error.into_response(.NotFound)
+            }
+            let id = std.num.parse_i64(id_s) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return arbo.server.ui.Error.into_response(.NotFound),
+            }
+            .Some((kind, id))
+        }
+        _ => return arbo.server.ui.Error.into_response(.NotFound),
+    }
+    let to = parse_opt_i64(arbo.server.ui.query_param(req, "to"))
+    let .Some(page) = arbo.server.status.uptime.calendar(slug, pick, to, now)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(page)))
+}
+
+priv fn handle_v1_public_status(req: http.Request, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return arbo.server.ui.api_error(404, "not_found", "No status page with this slug.")
+            .with_header("Access-Control-Allow-Origin", "*")
+    }
+    let days: u64 = match arbo.server.ui.query_param(req, "days") {
+        .None => DAYS,
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return arbo.server.ui.api_error(400, "invalid_request", "days must be a whole number from 1 to 90.")
+                        .with_header("Access-Control-Allow-Origin", "*")
+                }
+            }
+            if parsed < 1 || parsed > DAYS {
+                return arbo.server.ui.api_error(400, "invalid_request", "days must be a whole number from 1 to 90.")
+                    .with_header("Access-Control-Allow-Origin", "*")
+            }
+            parsed
+        }
+    }
+    let res = match arbo.server.status.load(slug, days, now)? {
+        .Some(s) => arbo.server.ui.public_cache(
+            arbo.server.ui.data_json(200, std.json.encode(arbo.server.status.to_status_view(s))),
+        ),
+        .None => arbo.server.ui.api_error(404, "not_found", "No status page with this slug."),
+    }
+    res.with_header("Access-Control-Allow-Origin", "*")
+}
+
+/// Registers public status, history, incidents, uptime, and v1 status JSON routes (`600..605`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/public/{slug}", R_PUBLIC_PROJECT)?
+    b.add(.Get, "/api/ui/public/{slug}/status", R_PUBLIC_STATUS)?
+    b.add(.Get, "/api/ui/public/{slug}/history", R_PUBLIC_HISTORY)?
+    b.add(.Get, "/api/ui/public/{slug}/incidents", R_PUBLIC_INCIDENTS)?
+    b.add(.Get, "/api/ui/public/{slug}/uptime", R_PUBLIC_UPTIME)?
+    b.add(.Get, "/api/v1/public/status/{slug}", R_V1_PUBLIC_STATUS)?
+}
+
+priv fn dispatch_inner(rid: u32, req: http.Request, now: i64) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_PUBLIC_PROJECT {
+        .Some(handle_public_project(req)?)
+    } else if rid == R_PUBLIC_STATUS {
+        .Some(handle_public_status(req, now)?)
+    } else if rid == R_PUBLIC_HISTORY {
+        .Some(handle_public_history(req, now)?)
+    } else if rid == R_PUBLIC_INCIDENTS {
+        .Some(handle_public_incidents(req, now)?)
+    } else if rid == R_PUBLIC_UPTIME {
+        .Some(handle_public_uptime(req, now)?)
+    } else if rid == R_V1_PUBLIC_STATUS {
+        .Some(handle_v1_public_status(req, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched public status route ids, returning `None` for other routes.
+pub fn dispatch(rid: u32, req: http.Request, now: i64) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => {
+                let err_res = if rid == R_V1_PUBLIC_STATUS {
+                    arbo.server.ui.api_error(500, "internal", "Unexpected failure.")
+                        .with_header("Access-Control-Allow-Origin", "*")
+                } else {
+                    internal_err()
+                }
+                .Some(err_res)
+            }
+    }
+}

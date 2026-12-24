@@ -1,0 +1,54 @@
+namespace arbo.server.image
+
+priv const PNG_1X1: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+test "png and webp are accepted with mime and blank input returns none" {
+    assert parse("   ")? == .None
+
+    let png_input = "data:image/png;base64,$PNG_1X1"
+    let .Some(png) = parse(png_input)? else {
+        assert false
+        return
+    }
+    assert png.mime == "image/png"
+    assert png.data.len() == 70
+
+    let webp_raw: [u8; 16] = [
+        'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00,
+        'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
+    ]
+    let webp_b64 = std.enc.base64_str(webp_raw, .Standard)
+    let .Some(webp) = parse(webp_b64)? else {
+        assert false
+        return
+    }
+    assert webp.mime == "image/webp"
+    assert webp.data.len() == 16
+}
+
+test "svg, jpeg, bad base64, and oversized images are refused" {
+    let svg_raw = std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    let svg_b64 = std.enc.base64_str(svg_raw.view_of(), .Standard)
+    let svg_res: Result<Option<Image>, Error> = try { .Ok(parse(svg_b64)?) } catch { err => .Err(err) }
+    assert svg_res is .Err(_)
+
+    let jpeg_raw: [u8; 12] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01]
+    let jpeg_b64 = std.enc.base64_str(jpeg_raw, .Standard)
+    let jpeg_res: Result<Option<Image>, Error> = try { .Ok(parse(jpeg_b64)?) } catch { err => .Err(err) }
+    assert jpeg_res is .Err(_)
+
+    let bad_b64: Result<Option<Image>, Error> = try { .Ok(parse("not base64!")?) } catch { err => .Err(err) }
+    assert bad_b64 is .Err(_)
+
+    let big: Vec<u8> = Vec.with_capacity(MAX_BYTES + 1)
+    let header: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..header.len() {
+        big.push(header[i])
+    }
+    while big.len() < MAX_BYTES + 1 {
+        big.push(0u8)
+    }
+    let big_b64 = std.enc.base64_str(big.view_of(), .Standard)
+    let big_res: Result<Option<Image>, Error> = try { .Ok(parse(big_b64)?) } catch { err => .Err(err) }
+    assert big_res is .Err(_)
+}

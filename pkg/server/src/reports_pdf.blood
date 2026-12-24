@@ -1,0 +1,632 @@
+namespace arbo.server.reports.pdf
+
+priv const MARGIN: f32 = 48.0
+priv const BOTTOM: f32 = 786.0
+priv const TEXT_W: f32 = 499.0
+
+priv const INK: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.11, g: 0.12, b: 0.13 }
+priv const MUTED: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.40, g: 0.42, b: 0.45 }
+priv const RULE: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.85, g: 0.86, b: 0.87 }
+priv const UP: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.137, g: 0.471, b: 0.306 }
+priv const PARTIAL: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.949, g: 0.788, b: 0.298 }
+priv const DOWN: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.824, g: 0.271, b: 0.271 }
+priv const NONE_BAR: arbo.core.pdf.Rgb = arbo.core.pdf.Rgb { r: 0.85, g: 0.86, b: 0.87 }
+
+/// Table column descriptor for `Sheet.table`.
+@derive(Eq, Show)
+pub struct Col {
+    pub head: str
+    pub share: f32
+    pub wraps: bool
+    pub right: bool
+}
+
+/// Left-aligned truncating table column.
+pub fn Col.left(head: str, share: f32) -> Col {
+    Col { head: head.clone(), share, wraps: false, right: false }
+}
+
+/// Right-aligned truncating table column.
+pub fn Col.right(head: str, share: f32) -> Col {
+    Col { head: head.clone(), share, wraps: false, right: true }
+}
+
+/// Left-aligned wrapping table column.
+pub fn Col.wrapping(head: str, share: f32) -> Col {
+    Col { head: head.clone(), share, wraps: true, right: false }
+}
+
+/// A4 report layout cursor over `arbo.core.pdf.Pdf` with page breaks, repeated headers, and footers.
+pub struct Sheet {
+    priv pdf: arbo.core.pdf.Pdf
+    priv y: f32
+    priv footer: str
+}
+
+/// Starts a new A4 report sheet with viewer title and repeating page footer.
+pub fn Sheet.new(title: str, footer: str) -> Sheet {
+    Sheet {
+        pdf: arbo.core.pdf.Pdf.new(title),
+        y: MARGIN,
+        footer: footer.clone(),
+    }
+}
+
+priv fn Sheet.room(mut s: Sheet, h: f32) {
+    if s.y + h > BOTTOM {
+        s.pdf.new_page()
+        s.y = MARGIN
+    }
+}
+
+/// Draws a wrapped 20 pt bold report title.
+pub fn Sheet.title(mut s: Sheet, text: str) {
+    let lines = arbo.core.pdf.wrap(text, .Bold, 20.0, TEXT_W)
+    for i in 0..lines.len() {
+        s.room(26.0)
+        s.y = s.y + 24.0
+        s.pdf.text(MARGIN, s.y, 20.0, .Bold, INK, lines[i])
+    }
+    s.y = s.y + 6.0
+}
+
+/// Draws muted 9.5 pt explanatory copy wrapped to the column width.
+pub fn Sheet.note(mut s: Sheet, text: str) {
+    let lines = arbo.core.pdf.wrap(text, .Regular, 9.5, TEXT_W)
+    for i in 0..lines.len() {
+        s.room(14.0)
+        s.y = s.y + 13.0
+        s.pdf.text(MARGIN, s.y, 9.5, .Regular, MUTED, lines[i])
+    }
+}
+
+/// Draws ink 10 pt paragraph text wrapped to the column width.
+pub fn Sheet.para(mut s: Sheet, text: str) {
+    let lines = arbo.core.pdf.wrap(text, .Regular, 10.0, TEXT_W)
+    for i in 0..lines.len() {
+        s.room(15.0)
+        s.y = s.y + 14.0
+        s.pdf.text(MARGIN, s.y, 10.0, .Regular, INK, lines[i])
+    }
+}
+
+/// Draws a section heading kept together with content beneath it.
+pub fn Sheet.heading(mut s: Sheet, text: str) {
+    s.room(60.0)
+    s.y = s.y + 28.0
+    s.pdf.text(MARGIN, s.y, 13.0, .Bold, INK, text)
+    s.y = s.y + 4.0
+}
+
+/// Draws a bold subheading wrapped to the column width.
+pub fn Sheet.subheading(mut s: Sheet, text: str) {
+    let lines = arbo.core.pdf.wrap(text, .Bold, 10.5, TEXT_W)
+    s.room(16.0 * lines.len().to_f32() + 30.0)
+    s.y = s.y + 8.0
+    for i in 0..lines.len() {
+        s.y = s.y + 14.0
+        s.pdf.text(MARGIN, s.y, 10.5, .Bold, INK, lines[i])
+    }
+}
+
+/// Draws one vertical bar per day across the page width with first and last labels underneath.
+pub fn Sheet.bars(mut s: Sheet, colours: [arbo.core.pdf.Rgb], first: str, last: str) {
+    let h: f32 = 28.0
+    s.room(h + 30.0)
+    s.y = s.y + 10.0
+    let count = if colours.is_empty() { 1.0 } else { colours.len().to_f32() }
+    let step = TEXT_W / count
+    let raw_gap = step * 0.2
+    let gap = if raw_gap < 2.0 { raw_gap } else { 2.0 }
+    for i in 0..colours.len() {
+        s.pdf.rect(MARGIN + i.to_f32() * step, s.y, step - gap, h, colours[i])
+    }
+    s.y = s.y + h + 12.0
+    s.pdf.text(MARGIN, s.y, 8.5, .Regular, MUTED, first)
+    let w = arbo.core.pdf.width(last, .Regular, 8.5)
+    s.pdf.text(MARGIN + TEXT_W - w, s.y, 8.5, .Regular, MUTED, last)
+}
+
+/// Draws up to four KPI figures side by side.
+pub fn Sheet.figures(mut s: Sheet, items: [(str, str)]) {
+    s.room(52.0)
+    let count = if items.is_empty() { 1.0 } else { items.len().to_f32() }
+    let w = TEXT_W / count
+    for i in 0..items.len() {
+        let pair = items[i]
+        let x = MARGIN + i.to_f32() * w
+        let v = arbo.core.pdf.fit(pair.1, .Bold, 18.0, w - 8.0)
+        s.pdf.text(x, s.y + 28.0, 18.0, .Bold, INK, v)
+        let l = arbo.core.pdf.fit(pair.0, .Regular, 9.0, w - 8.0)
+        s.pdf.text(x, s.y + 42.0, 9.0, .Regular, MUTED, l)
+    }
+    s.y = s.y + 50.0
+}
+
+/// Draws label/value fact rows, flowing long values across page breaks.
+pub fn Sheet.facts(mut s: Sheet, items: [(str, str)]) {
+    let label_w: f32 = 110.0
+    for i in 0..items.len() {
+        let pair = items[i]
+        let lines = arbo.core.pdf.wrap(pair.1, .Regular, 10.0, TEXT_W - label_w)
+        let keep = if lines.len() < 3 { lines.len() } else { 3 }
+        s.room(15.0 * keep.to_f32())
+        s.y = s.y + 15.0
+        s.pdf.text(MARGIN, s.y, 10.0, .Regular, MUTED, pair.0)
+        for j in 0..lines.len() {
+            if j > 0 {
+                s.room(14.0)
+                s.y = s.y + 14.0
+            }
+            s.pdf.text(MARGIN + label_w, s.y, 10.0, .Regular, INK, lines[j])
+        }
+    }
+}
+
+priv fn draw_table_header(mut s: Sheet, cols: [Col], widths: [f32]) {
+    let size: f32 = 9.0
+    let pad: f32 = 6.0
+    s.y = s.y + 16.0
+    let x = MARGIN
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let w = widths[i]
+        let at = if c.right {
+            x + w - 2.0 * pad - arbo.core.pdf.width(c.head, .Bold, size)
+        } else {
+            x
+        }
+        s.pdf.text(at, s.y, size, .Bold, MUTED, c.head)
+        x = x + w
+    }
+    s.y = s.y + 5.0
+    s.pdf.hline(MARGIN, s.y, TEXT_W, 0.75, MUTED)
+}
+
+/// Draws a ruled table whose header repeats after page breaks and splits tall rows line-by-line.
+pub fn Sheet.table(mut s: Sheet, cols: [Col], rows: [Vec<str>]) {
+    let size: f32 = 9.0
+    let line_h: f32 = 12.0
+    let pad: f32 = 6.0
+    let widths: Vec<f32> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        widths.push(cols[i].share * TEXT_W)
+    }
+    s.room(21.0 + line_h + pad)
+    draw_table_header(mut s, cols, widths.view_of())
+
+    for r in 0..rows.len() {
+        let row = rows[r]
+        let cells: Vec<Vec<str>> = Vec.with_capacity(cols.len())
+        let max_lines: u64 = 1
+        for ci in 0..cols.len() {
+            let c = cols[ci]
+            let w = widths[ci]
+            let text = if ci < row.len() { row[ci] } else { "" }
+            let wrapped: Vec<str> = if c.wraps {
+                arbo.core.pdf.wrap(text, .Regular, size, w - pad)
+            } else {
+                let single: Vec<str> = [arbo.core.pdf.fit(text, .Regular, size, w - pad)]
+                single
+            }
+            if wrapped.len() > max_lines {
+                max_lines = wrapped.len()
+            }
+            cells.push(wrapped)
+        }
+        let first_lines = if max_lines < 2 { max_lines } else { 2 }
+        if s.y + first_lines.to_f32() * line_h + pad > BOTTOM {
+            s.pdf.new_page()
+            s.y = MARGIN
+            draw_table_header(mut s, cols, widths.view_of())
+        }
+        for li in 0..max_lines {
+            if s.y + line_h > BOTTOM {
+                s.pdf.new_page()
+                s.y = MARGIN
+                draw_table_header(mut s, cols, widths.view_of())
+            }
+            s.y = s.y + line_h
+            let x = MARGIN
+            for ci in 0..cols.len() {
+                let c = cols[ci]
+                let w = widths[ci]
+                let cell = cells[ci]
+                if li < cell.len() {
+                    let line = cell[li]
+                    let at = if c.right {
+                        x + w - 2.0 * pad - arbo.core.pdf.width(line, .Regular, size)
+                    } else {
+                        x
+                    }
+                    s.pdf.text(at, s.y, size, .Regular, INK, line)
+                }
+                x = x + w
+            }
+        }
+        s.y = s.y + pad
+        s.pdf.hline(MARGIN, s.y, TEXT_W, 0.5, RULE)
+    }
+}
+
+/// Stamps footers and `Page i of N` on every page and serializes the PDF bytes.
+pub fn Sheet.finish(move s: Sheet) -> Vec<u8> {
+    let Sheet { pdf, y: _, footer } = move s
+    let n = pdf.page_count()
+    for i in 0..n {
+        pdf.select(i)
+        let page = "   Page ${i + 1} of $n"
+        let room = TEXT_W - arbo.core.pdf.width(page, .Regular, 8.0)
+        let foot = "${arbo.core.pdf.fit(footer, .Regular, 8.0, room)}$page"
+        pdf.text(MARGIN, arbo.core.pdf.PAGE_H - 30.0, 8.0, .Regular, MUTED, foot)
+    }
+    pdf.finish()
+}
+
+priv fn fmt_pct(p: Option<f64>) -> str {
+    let .Some(val) = p else {
+        return "No data"
+    }
+    let clamped = if val < 0.0 {
+        0.0
+    } else if val > 100.0 {
+        100.0
+    } else {
+        val
+    }
+    let scaled = std.f64.round(clamped * 100.0).to_i64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac < 10 {
+        "$whole.0$frac%"
+    } else {
+        "$whole.$frac%"
+    }
+}
+
+priv fn title_case(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(s.len())
+    let first = s.byte(0)
+    if first >= 'a' && first <= 'z' {
+        out.push_byte(first - 32)
+    } else if first < 128 {
+        out.push_byte(first)
+    } else {
+        return s.clone()
+    }
+    if s.len() > 1 {
+        out.push(s[1..s.len()])
+    }
+    out
+}
+
+priv fn count_word(n: u64, noun: str) -> str {
+    if n == 1 {
+        "1 $noun"
+    } else {
+        "$n ${noun}s"
+    }
+}
+
+priv fn incident_state_label(i: arbo.server.reports.IncidentLine) -> str {
+    match (i.excluded, i.resolved_at) {
+        (.Some(ex), _) => if ex == "planned" { "Planned work" } else { "False alarm" },
+        (.None, .None) => "Open",
+        (.None, .Some(_)) => "Resolved",
+    }
+}
+
+priv fn day_tone(d: arbo.server.reports.DayLine) -> arbo.core.pdf.Rgb {
+    match d.availability {
+        .None => NONE_BAR,
+        .Some(a) => {
+            if d.downtime_s == 0 {
+                UP
+            } else if a >= 99.0 {
+                PARTIAL
+            } else {
+                DOWN
+            }
+        }
+    }
+}
+
+priv fn author_label(u: arbo.server.incidents.StatusUpdateRow) -> str {
+    match (u.author_email, u.author_key) {
+        (.Some(email), _) => email.clone(),
+        (.None, .Some(key)) => "API key $key",
+        (.None, .None) => "ARBO",
+    }
+}
+
+priv fn class_label(i: arbo.server.incidents.IncidentRow, off: i64) -> str {
+    let base: str = match i.excluded {
+        .Some(ex) => if ex == "planned" { "Planned work" } else { "False alarm" },
+        .None => return "Counted in availability",
+    }
+    match (i.excluded_by, i.excluded_at) {
+        (.Some(who), .Some(at)) => "$base, marked by $who on ${arbo.core.time.local(at, off)}",
+        _ => base,
+    }
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = std.text.with_capacity(items.len() * 12)
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Renders a project summary report as PDF bytes.
+/// By construction, `Summary` carries no monitor URLs, headers, request bodies, or secrets.
+pub fn summary_render(s: arbo.server.reports.Summary) -> Vec<u8> {
+    let first = arbo.core.time.day_at(s.range.from, s.off)
+    let last = arbo.core.time.day_at(std.i64.saturating_sub(s.range.to, 1), s.off)
+    let zone = arbo.core.time.zone(s.off)
+    let sheet = Sheet.new(
+        "${s.project} report, $first to $last",
+        "${s.project}, $first to $last",
+    )
+    sheet.title("${s.project} report")
+    sheet.note(
+        "This report covers $first to $last, and its times are in $zone. ARBO made it on ${arbo.core.time.stamp(s.now, s.off)}.",
+    )
+
+    let capped = s.incidents.len().to_i64() >= arbo.core.caps.PROJECT_INCIDENTS
+    let outages: u64 = 0
+    let total_down: i64 = 0
+    for i in 0..s.incidents.len() {
+        if s.incidents[i].outage() {
+            outages = std.u64.saturating_add(outages, 1)
+        }
+    }
+    for i in 0..s.sources.len() {
+        total_down = std.i64.saturating_add(total_down, s.sources[i].downtime_s)
+    }
+    let mttr_text = match arbo.server.reports.mean_repair(s.sources.view_of()) {
+        .Some(v) => arbo.core.time.duration(v),
+        .None => "None",
+    }
+    sheet.figures([
+        ("Availability", fmt_pct(arbo.server.reports.overall(s.sources.view_of()))),
+        ("Downtime", arbo.core.time.duration(total_down)),
+        ("Outages", if capped { "$outages or more" } else { std.text.show(outages) }),
+        ("Mean time to resolve", mttr_text),
+    ])
+
+    if !s.days.is_empty() {
+        sheet.heading("Availability by day")
+        let colours: Vec<arbo.core.pdf.Rgb> = Vec.with_capacity(s.days.len())
+        for i in 0..s.days.len() {
+            colours.push(day_tone(s.days[i]))
+        }
+        sheet.bars(colours.view_of(), first, last)
+        sheet.note(
+            "Each bar is one day. Green had no downtime, yellow was down for less than 1% of the day, red for more, and grey had no monitor or heartbeat yet.",
+        )
+    }
+
+    sheet.heading("Monitors and heartbeats")
+    if s.sources.is_empty() {
+        sheet.para("This project has no monitors or heartbeats.")
+    } else {
+        let rows: Vec<Vec<str>> = Vec.with_capacity(s.sources.len())
+        for i in 0..s.sources.len() {
+            let x = s.sources[i]
+            let mttr = match x.mttr_s {
+                .Some(v) => arbo.core.time.duration(v),
+                .None => "None",
+            }
+            let mtbf = match x.mtbf_s() {
+                .Some(v) => arbo.core.time.duration(v),
+                .None => "None",
+            }
+            rows.push([
+                x.name.clone(),
+                title_case(arbo.server.incidents.source_kind_str(x.kind)),
+                fmt_pct(x.availability),
+                arbo.core.time.duration(x.downtime_s),
+                std.text.show(x.incidents),
+                mttr,
+                mtbf,
+            ])
+        }
+        sheet.table(
+            [
+                Col.wrapping("Name", 0.25),
+                Col.left("Kind", 0.12),
+                Col.right("Availability", 0.14),
+                Col.right("Downtime", 0.12),
+                Col.right("Outages", 0.11),
+                Col.right("MTTR", 0.13),
+                Col.right("MTBF", 0.13),
+            ],
+            rows.view_of(),
+        )
+        sheet.note(
+            "MTTR is the mean time to repair, the mean length of an outage. MTBF is the mean time between failures, the time up divided by the outages.",
+        )
+    }
+
+    sheet.heading("Maintenance")
+    if s.windows.is_empty() {
+        sheet.para("No maintenance window overlapped this period.")
+    } else {
+        let held = arbo.server.reports.maintenance_s(s.windows.view_of(), s.range)
+        let span_s = std.i64.saturating_sub(s.range.to, s.range.from)
+        let denom = if span_s < 1 { 1i64 } else { span_s }
+        let share = 100.0 * std.i64.to_f64(held) / std.i64.to_f64(denom)
+        let more = s.windows_total > s.windows.len().to_i64()
+        let prefix = if more { "at least " } else { "" }
+        let tail = if more { ", and the table shows the first ${s.windows.len()}" } else { "" }
+        let wcount = if s.windows_total < 0 { 0u64 } else { s.windows_total.to_u64() }
+        sheet.para(
+            "Planned maintenance took $prefix${arbo.core.time.duration(held)}, ${fmt_pct(.Some(share))} of the period, in ${count_word(wcount, "window")}$tail.",
+        )
+        let wrows: Vec<Vec<str>> = Vec.with_capacity(s.windows.len())
+        for i in 0..s.windows.len() {
+            let w = s.windows[i]
+            wrows.push([
+                arbo.core.time.local(w.starts_at, s.off),
+                arbo.core.time.local(w.ends_at, s.off),
+                w.title.clone(),
+            ])
+        }
+        sheet.table(
+            [
+                Col.left("Starts", 0.22),
+                Col.left("Ends", 0.22),
+                Col.wrapping("Title", 0.56),
+            ],
+            wrows.view_of(),
+        )
+    }
+
+    sheet.heading("Incidents")
+    if s.incidents.is_empty() {
+        sheet.para("No incident was open in this period.")
+        return sheet.finish()
+    }
+    let critical: u64 = 0
+    for i in 0..s.incidents.len() {
+        if s.incidents[i].severity == "critical" {
+            critical = std.u64.saturating_add(critical, 1)
+        }
+    }
+    let warn_count = std.u64.saturating_sub(s.incidents.len(), critical)
+    let verb = if s.incidents.len() == 1 { "was" } else { "were" }
+    let at_least = if capped { "At least " } else { "" }
+    sheet.para(
+        "$at_least${count_word(s.incidents.len(), "incident")} $verb open in this period: $critical critical and $warn_count warning.",
+    )
+    let shown_cap = arbo.core.caps.REPORT_INCIDENTS.to_u64()
+    let shown = if s.incidents.len() < shown_cap { s.incidents.len() } else { shown_cap }
+    if s.incidents.len() > shown_cap {
+        sheet.note("The report shows the $shown_cap longest, longest first.")
+    }
+    for idx in 0..shown {
+        let inc = s.incidents[idx]
+        let end = inc.resolved_at ?? s.now
+        sheet.subheading("INC-${inc.id}: ${inc.title}")
+        let facts: Vec<(str, str)> = [
+            ("Alert level", "${title_case(inc.severity)}, ${std.text.lower(incident_state_label(inc))}"),
+            (
+                "When",
+                "${arbo.core.time.local(inc.started_at, s.off)} to ${match inc.resolved_at { .Some(t) => arbo.core.time.local(t, s.off), .None => "now" }}, ${arbo.core.time.duration(std.i64.saturating_sub(end, inc.started_at))}",
+            ),
+            (
+                "Affects",
+                if inc.items.is_empty() { "No monitor or heartbeat" } else { join_strs(inc.items.view_of(), ", ") },
+            ),
+        ]
+        if inc.cause is .Some(c) && !std.text.trim(c).is_empty() {
+            facts.push(("Cause", c.clone()))
+        }
+        if inc.latest is .Some(u) {
+            facts.push((
+                "Latest update",
+                "${title_case(u.0)}, ${arbo.core.time.local(u.2, s.off)}: ${u.1}",
+            ))
+        }
+        sheet.facts(facts.view_of())
+    }
+    sheet.finish()
+}
+
+/// Renders one incident report (with optional draft or published post-mortem) as PDF bytes.
+pub fn incident_render(
+    r: arbo.server.reports.IncidentReport,
+    postmortem: Option<(arbo.server.reports.postmortem.Text, bool)>,
+) -> Vec<u8> {
+    let inc = r.incident
+    let name = "INC-${inc.id}"
+    let sheet = Sheet.new("$name: ${inc.title}", "${r.project}, $name")
+    sheet.title("$name: ${inc.title}")
+    sheet.note(
+        "This incident belongs to ${r.project}, and the report's times are in ${arbo.core.time.zone(r.off)}. ARBO made it on ${arbo.core.time.stamp(r.now, r.off)}.",
+    )
+    let end = inc.resolved_at ?? r.now
+    sheet.heading("Summary")
+    sheet.facts([
+        ("Alert level", if inc.severity == "critical" { "Critical" } else { "Warning" }),
+        ("Opened by", if inc.origin == "auto" { "ARBO, after failed checks" } else { "A tech lead" }),
+        ("Started", arbo.core.time.local(inc.started_at, r.off)),
+        ("Resolved", match inc.resolved_at { .Some(t) => arbo.core.time.local(t, r.off), .None => "Still open" }),
+        (if inc.resolved_at is .Some(_) { "Duration" } else { "Open for" }, arbo.core.time.duration(std.i64.saturating_sub(end, inc.started_at))),
+        ("Class", class_label(inc, r.off)),
+    ])
+
+    if postmortem is .Some(pm) {
+        let heading = if pm.1 { "Post-mortem (draft)" } else { "Post-mortem" }
+        sheet.heading(heading)
+        let sections = pm.0.sections()
+        for si in 0..sections.len() {
+            let sec = sections[si]
+            if std.text.trim(sec.2).is_empty() {
+                continue
+            }
+            sheet.subheading(sec.1)
+            sheet.para(sec.2)
+        }
+    }
+
+    sheet.heading("Affected systems")
+    if r.items.is_empty() {
+        sheet.para("This incident names no monitor or heartbeat.")
+    }
+    for i in 0..r.items.len() {
+        sheet.para(r.items[i])
+    }
+
+    if inc.cause is .Some(c) && !std.text.trim(c).is_empty() {
+        sheet.heading("Cause ARBO recorded")
+        sheet.para(c)
+    }
+
+    sheet.heading("Updates")
+    if r.updates.is_empty() {
+        sheet.para("Nobody has posted an update yet.")
+    } else {
+        // Order updates oldest first so the table reads chronologically.
+        let ordered: Vec<arbo.server.incidents.StatusUpdateRow> = Vec.with_capacity(r.updates.len())
+        for i in 0..r.updates.len() {
+            ordered.push(r.updates[i].clone())
+        }
+        ordered.sort_by(|a: arbo.server.incidents.StatusUpdateRow, b: arbo.server.incidents.StatusUpdateRow| -> std.Ordering {
+            if a.created_at < b.created_at {
+                .Less
+            } else if a.created_at > b.created_at {
+                .Greater
+            } else {
+                .Equal
+            }
+        })
+        let urows: Vec<Vec<str>> = Vec.with_capacity(ordered.len())
+        for i in 0..ordered.len() {
+            let u = ordered[i]
+            urows.push([
+                arbo.core.time.local(u.created_at, r.off),
+                title_case(u.label),
+                author_label(u),
+                u.message.clone(),
+            ])
+        }
+        sheet.table(
+            [
+                Col.left("Time", 0.19),
+                Col.left("Label", 0.14),
+                Col.wrapping("By", 0.20),
+                Col.wrapping("Message", 0.47),
+            ],
+            urows.view_of(),
+        )
+    }
+    sheet.finish()
+}

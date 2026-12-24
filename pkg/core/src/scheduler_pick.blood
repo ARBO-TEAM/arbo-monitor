@@ -1,0 +1,61 @@
+namespace arbo.core.scheduler_pick
+
+/// A due monitor check awaiting a scheduler slot.
+@derive(Copy, Eq, Show)
+pub struct DueItem {
+    pub id: i64
+    pub project_id: i64
+}
+
+/// Chooses which indices of `found` take the `free` open slots, in input order.
+/// While another project still has a due item waiting, no project holds more than
+/// `max(cap / 2, 1)` slots so slow targets in one project cannot starve the rest.
+/// Spare slots nobody else wants still go to a project past its half.
+pub fn pick(found: [DueItem], held: std.Map<i64, u64>, cap: u64, free: u64) -> Vec<u64> {
+    if free == 0 || found.len() == 0 {
+        return []
+    }
+    let half = cap / 2
+    let share = if half > 1 { half } else { 1 }
+    let taken: std.Map<i64, u64> = std.Map.new()
+    let picked: Vec<u64> = []
+    let waiting: Vec<u64> = []
+
+    for i in 0..found.len() {
+        if picked.len() == free {
+            break
+        }
+        let p = found[i].project_id
+        let cur = if taken.get_cloned(p) is .Some(n) {
+            n
+        } else {
+            held.get_cloned(p) ?? 0
+        }
+        if cur < share {
+            taken.insert(p, cur + 1)
+            picked.push(i)
+        } else {
+            waiting.push(i)
+        }
+    }
+
+    let room = free - picked.len()
+    let extra = if room < waiting.len() { room } else { waiting.len() }
+    for j in 0..extra {
+        picked.push(waiting[j])
+    }
+    picked
+}
+
+/// Computes `(new_cap, add_permits, forget_permits)` when adjusting the slot pool toward `wanted_cap`.
+/// Shrinking removes at most `free_permits` immediately so in-flight checks keep their slots until done.
+pub fn reshape_cap(current_cap: u64, free_permits: u64, wanted_cap: u64) -> (u64, u64, u64) {
+    if wanted_cap > current_cap {
+        let add = wanted_cap - current_cap
+        (wanted_cap, add, 0)
+    } else {
+        let drop_want = current_cap - wanted_cap
+        let forget = if drop_want < free_permits { drop_want } else { free_permits }
+        (current_cap - forget, 0, forget)
+    }
+}

@@ -1,0 +1,234 @@
+namespace arbo.server.reports.store
+
+/// Saved row from `report_schedules`.
+@derive(Eq, Show, sql.Row)
+pub struct ScheduleRow {
+    pub project_id: i64
+    pub cadence: str
+    pub enabled: i64
+    pub emails: str
+    pub last_sent: Option<str>
+}
+
+/// Saved row from `postmortems`.
+@derive(Eq, Show, sql.Row)
+pub struct PostmortemRow {
+    pub state: str
+    pub summary: str
+    pub impact: str
+    pub root_cause: str
+    pub trigger_cause: str
+    pub resolution: str
+    pub detection: str
+    pub action_items: str
+    pub lessons: str
+    pub updated_by: str
+    pub updated_at: i64
+    pub published_at: Option<i64>
+}
+
+/// Saved row from `postmortem_recipients`.
+@derive(Eq, Show, sql.Row)
+pub struct RecipientsRow {
+    pub enabled: i64
+    pub emails: str
+}
+
+/// Lists saved schedules for `project_id` ordered by cadence.
+pub fn schedules_of_project(project_id: i64) -> Vec<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT project_id, cadence, enabled, emails, last_sent
+        FROM report_schedules
+        WHERE project_id = $project_id
+        ORDER BY cadence
+    """.query_as<ScheduleRow>()?
+}
+
+/// Reads one schedule row inside `tx`.
+pub fn schedule_one_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    cadence: str,
+) -> Option<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<ScheduleRow>(sql"""
+        SELECT project_id, cadence, enabled, emails, last_sent
+        FROM report_schedules
+        WHERE project_id = $project_id AND cadence = $cadence
+    """)?
+}
+
+/// Upserts one schedule row inside `tx`.
+pub fn schedule_save_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    cadence: str,
+    enabled: bool,
+    emails: str,
+    last_sent: Option<str>,
+) needs { sql.Db } fails { sql.Error } {
+    let en: i64 = if enabled { 1 } else { 0 }
+    let _ = tx.exec(sql"""
+        INSERT INTO report_schedules (project_id, cadence, enabled, emails, last_sent)
+        VALUES ($project_id, $cadence, $en, $emails, $last_sent)
+        ON CONFLICT (project_id, cadence) DO UPDATE SET
+            enabled = excluded.enabled,
+            emails = excluded.emails,
+            last_sent = excluded.last_sent
+    """)?
+}
+
+/// Lists enabled schedules strictly after `(after_project_id, after_cadence)`.
+pub fn schedules_on_after(
+    after_project_id: i64,
+    after_cadence: str,
+    limit: i64,
+) -> Vec<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT project_id, cadence, enabled, emails, last_sent
+        FROM report_schedules
+        WHERE enabled = 1
+          AND (project_id > $after_project_id OR (project_id = $after_project_id AND cadence > $after_cadence))
+        ORDER BY project_id, cadence
+        LIMIT $limit
+    """.query_as<ScheduleRow>()?
+}
+
+/// Marks a schedule's `last_sent` (`YYYY-MM-DD`) inside `tx`.
+pub fn schedule_mark_sent_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    cadence: str,
+    first_day: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE report_schedules SET last_sent = $first_day
+        WHERE project_id = $project_id AND cadence = $cadence
+    """)?
+}
+
+/// Reads one post-mortem row scoped to `(project_id, incident_id)`.
+pub fn pm_one(project_id: i64, incident_id: i64) -> Option<PostmortemRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT state, summary, impact, root_cause, trigger_cause, resolution,
+               detection, action_items, lessons, updated_by, updated_at, published_at
+        FROM postmortems
+        WHERE project_id = $project_id AND incident_id = $incident_id
+    """.query_opt<PostmortemRow>()?
+}
+
+/// Reads one post-mortem row inside `tx`.
+pub fn pm_one_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    incident_id: i64,
+) -> Option<PostmortemRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<PostmortemRow>(sql"""
+        SELECT state, summary, impact, root_cause, trigger_cause, resolution,
+               detection, action_items, lessons, updated_by, updated_at, published_at
+        FROM postmortems
+        WHERE project_id = $project_id AND incident_id = $incident_id
+    """)?
+}
+
+/// Upserts a post-mortem row inside `tx`, preserving its first `published_at` timestamp.
+pub fn pm_save_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    incident_id: i64,
+    state: str,
+    text: arbo.server.reports.postmortem.Text,
+    by: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let published: Option<i64> = if state == "published" { .Some(now) } else { .None }
+    let summary = text.summary
+    let impact = text.impact
+    let root_cause = text.root_cause
+    let trigger_cause = text.trigger
+    let resolution = text.resolution
+    let detection = text.detection
+    let action_items = text.action_items
+    let lessons = text.lessons
+    let _ = tx.exec(sql"""
+        INSERT INTO postmortems (
+            incident_id, project_id, state, summary, impact, root_cause, trigger_cause,
+            resolution, detection, action_items, lessons, updated_by, updated_at, published_at
+        )
+        VALUES (
+            $incident_id, $project_id, $state, $summary, $impact, $root_cause, $trigger_cause,
+            $resolution, $detection, $action_items, $lessons, $by, $now, $published
+        )
+        ON CONFLICT (incident_id) DO UPDATE SET
+            state = excluded.state,
+            summary = excluded.summary,
+            impact = excluded.impact,
+            root_cause = excluded.root_cause,
+            trigger_cause = excluded.trigger_cause,
+            resolution = excluded.resolution,
+            detection = excluded.detection,
+            action_items = excluded.action_items,
+            lessons = excluded.lessons,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at,
+            published_at = coalesce(postmortems.published_at, excluded.published_at)
+    """)?
+}
+
+/// Updates only the post-mortem state and audit columns inside `tx`.
+pub fn pm_set_state_tx(
+    mut tx: sql.Tx,
+    incident_id: i64,
+    state: str,
+    by: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE postmortems
+        SET state = $state, updated_by = $by, updated_at = $now
+        WHERE incident_id = $incident_id
+    """)?
+}
+
+/// Deletes an unpublished draft post-mortem inside `tx`.
+pub fn pm_delete_tx(mut tx: sql.Tx, incident_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM postmortems WHERE incident_id = $incident_id")?
+}
+
+/// Reads the post-mortem recipient list for `project_id`.
+pub fn recipients(project_id: i64) -> (bool, str) needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT enabled, emails FROM postmortem_recipients WHERE project_id = $project_id
+    """.query_opt<RecipientsRow>()?
+    match row {
+        .Some(r) => (r.enabled == 1, r.emails),
+        .None => (false, ""),
+    }
+}
+
+/// Reads the post-mortem recipient list inside `tx`.
+pub fn recipients_tx(mut tx: sql.Tx, project_id: i64) -> (bool, str) needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RecipientsRow>(sql"""
+        SELECT enabled, emails FROM postmortem_recipients WHERE project_id = $project_id
+    """)?
+    match row {
+        .Some(r) => (r.enabled == 1, r.emails),
+        .None => (false, ""),
+    }
+}
+
+/// Upserts the post-mortem recipient list inside `tx`.
+pub fn save_recipients_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    enabled: bool,
+    emails: str,
+) needs { sql.Db } fails { sql.Error } {
+    let en: i64 = if enabled { 1 } else { 0 }
+    let _ = tx.exec(sql"""
+        INSERT INTO postmortem_recipients (project_id, enabled, emails)
+        VALUES ($project_id, $en, $emails)
+        ON CONFLICT (project_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            emails = excluded.emails
+    """)?
+}

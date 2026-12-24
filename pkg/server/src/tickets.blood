@@ -1,0 +1,453 @@
+namespace arbo.server.tickets
+
+/// Kanban columns in order.
+pub const STAGES: [str; 4] = ["triage", "backlog", "in_progress", "done"]
+
+/// Valid close reasons required for `done`.
+pub const CLOSE_REASONS: [str; 3] = ["fixed", "wont_fix", "duplicate"]
+
+/// Ticket input validated before and during filing.
+@derive(Eq, Show)
+pub struct NewTicket {
+    pub title: str
+    pub description: str
+    pub page_url: Option<str>
+    pub images: Vec<i64>
+}
+
+/// Receipt returned when a reporter submits a ticket.
+@derive(Copy, Eq, Show)
+pub struct Created {
+    pub project_id: i64
+    pub number: i64
+    pub created_at: i64
+}
+
+/// Domain errors for ref IDs, filing, stage moves, and images.
+@derive(Eq, Show)
+pub enum TicketError {
+    Invalid { fields: Vec<(str, str)> }
+    RefIdInvalid
+    DailyCap
+    NeedReason
+    Images { message: str }
+    ImagesNotSaved { message: str }
+    Internal { message: str }
+}
+
+/// Human-readable message matching Monita `tickets/mod.rs`.
+pub fn TicketError.message(e: TicketError) -> str {
+    match e {
+        .Invalid { fields } => {
+            if fields.is_empty() {
+                "Fix the fields marked below."
+            } else {
+                fields[0].1.clone()
+            }
+        }
+        .RefIdInvalid => "This ref ID is unknown, revoked or already used.",
+        .DailyCap => "The daily ticket limit is reached, so try again tomorrow.",
+        .NeedReason => "Pick a close reason.",
+        .Images { message } => message.clone(),
+        .ImagesNotSaved { .. } => "ARBO could not save the images, so try again, or remove them and send the ticket without them.",
+        .Internal { message } => message.clone(),
+    }
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates title, description, and optional `page_url`.
+pub fn validate_ticket(t: NewTicket) -> Result<(), TicketError> {
+    let bad: Vec<(str, str)> = []
+    let title_len = std.text.char_count(std.text.trim(t.title))
+    if title_len < 3 || title_len > 120 {
+        bad.push(("title", "The title needs 3 to 120 characters."))
+    }
+    let desc_len = std.text.char_count(std.text.trim(t.description))
+    if desc_len < 1 || desc_len > 10_000 {
+        bad.push(("description", "The description needs 1 to 10 000 characters."))
+    }
+    if t.page_url is .Some(u) {
+        if !arbo.core.security.valid_http_url(u) {
+            bad.push(("page_url", "The page URL must start with http:// or https://."))
+        }
+    }
+    if bad.is_empty() {
+        .Ok(())
+    } else {
+        .Err(.Invalid { fields: bad })
+    }
+}
+
+priv fn check_fields(ref_raw: str, t: NewTicket) -> Result<(), TicketError> {
+    if !std.text.trim(ref_raw).is_empty() {
+        return validate_ticket(t)
+    }
+    let bad: Vec<(str, str)> = [("ref_id", "Enter your ref ID.")]
+    if validate_ticket(t) is .Err(.Invalid { fields }) {
+        for i in 0..fields.len() {
+            bad.push(fields[i].clone())
+        }
+    }
+    .Err(.Invalid { fields: bad })
+}
+
+priv fn usable_ref_tx(
+    mut tx: sql.Tx,
+    only_project: Option<i64>,
+    ref_raw: str,
+    now: i64,
+) -> Result<arbo.server.tickets.store.RefRow, TicketError> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = arbo.server.tickets.store.find_ref_tx(mut tx, arbo.core.token.hash(std.text.trim(ref_raw)))? else {
+        return .Err(.RefIdInvalid)
+    }
+    let wrong_project = match only_project {
+        .Some(pid) => pid != r.project_id,
+        .None => false,
+    }
+    if r.revoked_at is .Some(_) || (r.single_use == 1 && r.used_at is .Some(_)) || wrong_project {
+        return .Err(.RefIdInvalid)
+    }
+    let today = arbo.core.time.day_start(now)
+    let raw_per_ref = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'tickets_per_ref_per_day'")? ?? "5"
+    let raw_per_proj = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'tickets_per_project_per_day'")? ?? "100"
+    let per_ref = std.num.parse_i64(raw_per_ref) catch { std.Malformed { .. } | std.Overflow { .. } => 5i64 }
+    let per_project = std.num.parse_i64(raw_per_proj) catch { std.Malformed { .. } | std.Overflow { .. } => 100i64 }
+    if arbo.server.tickets.store.count_since_for_ref_tx(mut tx, r.id, today)? >= per_ref
+        || arbo.server.tickets.store.count_since_for_project_tx(mut tx, r.project_id, today)? >= per_project
+    {
+        return .Err(.DailyCap)
+    }
+    .Ok(r)
+}
+
+/// Checks report fields, ref ID validity, and daily caps before keeping any uploaded image.
+pub fn check_report(
+    only_project: Option<i64>,
+    ref_raw: str,
+    t: NewTicket,
+    now: i64,
+) -> Result<i64, TicketError> needs { sql.Db } fails { sql.Error } {
+    if check_fields(ref_raw, t) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some(r) = arbo.server.tickets.store.find_ref(arbo.core.token.hash(std.text.trim(ref_raw)))? else {
+        return .Err(.RefIdInvalid)
+    }
+    let wrong_project = match only_project {
+        .Some(pid) => pid != r.project_id,
+        .None => false,
+    }
+    if r.revoked_at is .Some(_) || (r.single_use == 1 && r.used_at is .Some(_)) || wrong_project {
+        return .Err(.RefIdInvalid)
+    }
+    let today = arbo.core.time.day_start(now)
+    let per_ref = arbo.server.settings.get_or("tickets_per_ref_per_day", 5)
+    let per_project = arbo.server.settings.get_or("tickets_per_project_per_day", 100)
+    if arbo.server.tickets.store.count_since_for_ref(r.id, today)? >= per_ref
+        || arbo.server.tickets.store.count_since_for_project(r.project_id, today)? >= per_project
+    {
+        return .Err(.DailyCap)
+    }
+    .Ok(r.id)
+}
+
+/// Validates a team member's ticket filing before keeping any uploaded image.
+pub fn check_filing(stage: str, t: NewTicket) -> Result<(), TicketError> {
+    if validate_ticket(t) is .Err(e) {
+        return .Err(e)
+    }
+    if stage != "triage" && stage != "backlog" && stage != "in_progress" {
+        return .Err(.Invalid { fields: [("stage", "Pick Triage, Backlog or In progress.")] })
+    }
+    .Ok(())
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { TicketError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Internal { message: "random entropy unavailable" },
+    }
+    if raw.len() != 16 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let arr: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    arbo.core.token.token_from_entropy(arr)
+}
+
+/// Issues a new ref ID (`rf_<token>`), returning `(raw_ref_id, created_at)`. Only its SHA-256 hash and 4-char tail are stored.
+pub fn issue_ref_id(
+    project_id: i64,
+    single_use: bool,
+    now: i64,
+) -> (str, i64) needs { sql.Db, std.sys.Random } fails { sql.Error, TicketError } {
+    let raw = "rf_${random_token()?}"
+    let hash = arbo.core.token.hash(raw)
+    let tail = if raw.len() >= 4 {
+        raw[raw.len() - 4..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.tickets.store.insert_ref_tx(mut tx, project_id, hash, tail, single_use, now)?
+    })?
+    (raw, now)
+}
+
+/// Files a reporter's ticket in `triage`, enforcing caps, single-use mark, image attachment, and `new_tickets` alerts in one transaction.
+pub fn submit(
+    base_url: str,
+    only_project: Option<i64>,
+    ref_raw: str,
+    t: NewTicket,
+    now: i64,
+) -> Result<Created, TicketError> needs { sql.Db } fails { sql.Error } {
+    if check_fields(ref_raw, t) is .Err(e) {
+        return .Err(e)
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Result<Created, TicketError> {
+        let r = match usable_ref_tx(mut tx, only_project, ref_raw, now)? {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let (ticket_id, number) = arbo.server.tickets.store.insert_ticket_tx(
+            mut tx,
+            r.project_id,
+            .Ref(r.id),
+            "triage",
+            t.title,
+            t.description,
+            t.page_url,
+            now,
+        )?
+        if !arbo.server.tickets.images.attach_tx(mut tx, ticket_id, .Some(r.id), t.images.view_of(), now)? {
+            let _ = tx.exec(sql"DELETE FROM tickets WHERE id = $ticket_id")?
+            return .Err(.Images { message: "An image is no longer waiting for this ticket, so pick it again." })
+        }
+        if r.single_use == 1 {
+            arbo.server.tickets.store.use_ref_tx(mut tx, r.id, now)?
+        }
+        let _ = arbo.server.notify.send_ticket_tx(mut tx, r.project_id, number, std.text.trim(t.title), base_url, now)?
+        .Ok(Created {
+            project_id: r.project_id,
+            number,
+            created_at: now,
+        })
+    })?
+}
+
+/// Files a team member's ticket directly into `triage`, `backlog`, or `in_progress` (no cap or alert).
+pub fn file(
+    project_id: i64,
+    user_id: i64,
+    stage: str,
+    t: NewTicket,
+    now: i64,
+) -> Result<i64, TicketError> needs { sql.Db } fails { sql.Error } {
+    if check_filing(stage, t) is .Err(e) {
+        return .Err(e)
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Result<i64, TicketError> {
+        let (ticket_id, number) = arbo.server.tickets.store.insert_ticket_tx(
+            mut tx,
+            project_id,
+            .Member(user_id),
+            stage,
+            t.title,
+            t.description,
+            t.page_url,
+            now,
+        )?
+        if !arbo.server.tickets.images.attach_tx(mut tx, ticket_id, .None, t.images.view_of(), now)? {
+            let _ = tx.exec(sql"DELETE FROM tickets WHERE id = $ticket_id")?
+            return .Err(.Images { message: "An image is no longer waiting for this ticket, so pick it again." })
+        }
+        .Ok(number)
+    })?
+}
+
+priv fn checked_offset(page: i64) -> i64 {
+    let p = if page < 1 { 1i64 } else { page }
+    std.i64.saturating_mul(p - 1, arbo.core.caps.TICKETS_PER_COLUMN)
+}
+
+/// Returns the newest tickets per column and stage counts for the team board.
+pub fn board(project_id: i64) -> (Vec<arbo.server.tickets.store.TicketRow>, Vec<(str, i64)>) needs { sql.Db } fails { sql.Error } {
+    (
+        arbo.server.tickets.store.board(project_id)?,
+        arbo.server.tickets.store.stage_counts(project_id)?,
+    )
+}
+
+/// Returns one page of one team board column.
+pub fn column(project_id: i64, stage: str, page: i64) -> Vec<arbo.server.tickets.store.TicketRow> needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.column_page(project_id, stage, checked_offset(page))?
+}
+
+/// Returns public non-triage tickets and stage counts (SEC-14 double-filtered).
+pub fn public_board(project_id: i64) -> (Vec<arbo.server.tickets.store.PublicTicket>, Vec<(str, i64)>) needs { sql.Db } fails { sql.Error } {
+    let raw = arbo.server.tickets.store.public_board(project_id)?
+    let filtered: Vec<arbo.server.tickets.store.PublicTicket> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if raw[i].stage != "triage" {
+            filtered.push(raw[i].clone())
+        }
+    }
+    (filtered, arbo.server.tickets.store.stage_counts(project_id)?)
+}
+
+/// Returns one page of one public column; `triage` always returns empty (SEC-14).
+pub fn public_column(project_id: i64, stage: str, page: i64) -> Vec<arbo.server.tickets.store.PublicTicket> needs { sql.Db } fails { sql.Error } {
+    if stage == "triage" {
+        return []
+    }
+    let raw = arbo.server.tickets.store.public_column_page(project_id, stage, checked_offset(page))?
+    let filtered: Vec<arbo.server.tickets.store.PublicTicket> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if raw[i].stage != "triage" {
+            filtered.push(raw[i].clone())
+        }
+    }
+    filtered
+}
+
+/// Lists tickets submitted under `ref_raw` (works after single-use or revocation).
+pub fn mine(
+    ref_raw: str,
+    only_project: Option<i64>,
+) -> Result<Vec<arbo.server.tickets.store.MyTicket>, TicketError> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = arbo.server.tickets.store.find_ref(arbo.core.token.hash(std.text.trim(ref_raw)))? else {
+        return .Err(.RefIdInvalid)
+    }
+    if only_project is .Some(pid) {
+        if pid != r.project_id {
+            return .Err(.RefIdInvalid)
+        }
+    }
+    .Ok(arbo.server.tickets.store.by_ref(r.id)?)
+}
+
+/// Looks up one ticket for the team detail view.
+pub fn find(project_id: i64, number: i64) -> Option<arbo.server.tickets.store.TicketRow> needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.find(project_id, number)?
+}
+
+/// Moves a ticket between columns, enforcing `done <-> close_reason` and queuing `ticket_moves` alerts.
+pub fn move_stage(
+    base_url: str,
+    project_id: i64,
+    number: i64,
+    stage: str,
+    reason_opt: Option<str>,
+    now: i64,
+) -> Result<bool, TicketError> needs { sql.Db } fails { sql.Error } {
+    if !contains_str(STAGES, stage) {
+        return .Err(.Invalid { fields: [("stage", "Pick a column.")] })
+    }
+    let reason: Option<str> = if stage == "done" {
+        match reason_opt {
+            .Some(r) => {
+                if contains_str(CLOSE_REASONS, r) {
+                    .Some(r.clone())
+                } else {
+                    return .Err(.NeedReason)
+                }
+            }
+            .None => return .Err(.NeedReason),
+        }
+    } else {
+        .None
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> Result<bool, TicketError> {
+        let .Some(before) = arbo.server.tickets.store.find_tx(mut tx, project_id, number)? else {
+            return .Ok(false)
+        }
+        let _ = arbo.server.tickets.store.set_stage_tx(mut tx, project_id, number, stage, reason.clone(), now)?
+        let moved = arbo.server.notify.compose.MovedTicket {
+            number,
+            title: before.title,
+            from: before.stage,
+            to: stage.clone(),
+            close_reason: reason,
+        }
+        let _ = arbo.server.notify.send_ticket_moved_tx(mut tx, project_id, moved, base_url, now)?
+        .Ok(true)
+    })?
+}
+
+/// Updates or clears a ticket's public title (at most 120 chars).
+pub fn set_public_title(
+    project_id: i64,
+    number: i64,
+    title_raw: str,
+    now: i64,
+) -> Result<bool, TicketError> needs { sql.Db } fails { sql.Error } {
+    let title = std.text.trim(title_raw)
+    if std.text.char_count(title) > 120 {
+        return .Err(.Invalid { fields: [("public_title", "The public title needs at most 120 characters.")] })
+    }
+    let val: Option<str> = if title.is_empty() { .None } else { .Some(title) }
+    .Ok(sql.tx_write(|mut tx: sql.Tx| -> bool {
+        arbo.server.tickets.store.set_public_title_tx(mut tx, project_id, number, val, now)?
+    })?)
+}
+
+/// Revokes the ref ID that filed `(project_id, number)`; existing tickets remain.
+pub fn revoke_ref(project_id: i64, number: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        arbo.server.tickets.store.revoke_ref_of_tx(mut tx, project_id, number, now)?
+    })?
+}
+
+/// Tickets not yet `done` for `project_id`.
+pub fn open_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.open_count(project_id)?
+}
+
+/// Tickets waiting in `triage` for `project_id`.
+pub fn triage_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.triage_count(project_id)?
+}
+
+/// Stage totals for `project_id`.
+pub fn stage_counts(project_id: i64) -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.stage_counts(project_id)?
+}
+
+/// One page of triage tickets across projects visible to `owner`.
+pub fn triage_across(
+    owner: Option<i64>,
+    q: str,
+    sort: str,
+    page: i64,
+) -> (Vec<arbo.server.tickets.store.TriageRow>, i64) needs { sql.Db } fails { sql.Error } {
+    let p = if page < 1 { 1i64 } else { page }
+    let offset = std.i64.saturating_mul(p - 1, arbo.core.caps.ACROSS_PAGE)
+    (
+        arbo.server.tickets.store.triage_across(owner, q, sort, arbo.core.caps.ACROSS_PAGE, offset)?,
+        arbo.server.tickets.store.count_triage_across(owner, q)?,
+    )
+}
+
+/// Triage tickets created after `after_id` for the daily digest email.
+pub fn new_in_triage_after_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    after_id: i64,
+) -> (Vec<(i64, str)>, i64) needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.new_in_triage_after_tx(mut tx, project_id, after_id)?
+}
+
+/// Highest ticket row id currently stored.
+pub fn max_id_tx(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    arbo.server.tickets.store.max_id_tx(mut tx)?
+}

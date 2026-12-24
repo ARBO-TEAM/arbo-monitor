@@ -1,0 +1,301 @@
+namespace arbo.server.notify.format
+
+/// Supported webhook delivery formats matching `alert_cards.kind` CHECK constraint.
+pub const FORMATS: [str; 6] = [
+    "json",
+    "discord",
+    "telegram",
+    "telegram_bot",
+    "ntfy",
+    "pagerduty",
+]
+
+/// Fixed PagerDuty Events API v2 enqueue endpoint.
+pub const PAGERDUTY_URL: str = "https://events.pagerduty.com/v2/enqueue"
+
+/// Placeholder URL stored on `telegram_bot` cards; delivery injects the global bot token at send time.
+pub const TELEGRAM_BOT_URL: str = "https://api.telegram.org/"
+
+/// Why an alert card form or webhook target was rejected.
+@derive(Eq, Show)
+pub enum AlertError {
+    BadEmail { address: str }
+    NoEmails
+    TooManyEmails
+    BadWebhook
+    BadFormat
+    NtfyTopic
+    BadKey { message: str }
+    NoBot
+    UnprovedChat
+    NoName
+    NoLevel
+    NoEvent
+    TicketPagerDuty
+    Fixed
+    Full
+    NotFound
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn AlertError.message(e: AlertError) -> str {
+    match e {
+        .BadEmail { address } => "Not a valid email address: $address",
+        .NoEmails => "Enter at least one email address.",
+        .TooManyEmails => "Enter ${arbo.core.caps.EMAILS_PER_CARD} addresses at most.",
+        .BadWebhook => "The webhook URL must start with http:// or https://.",
+        .BadFormat => "Pick Email, JSON, Discord, Telegram, ntfy or PagerDuty.",
+        .NtfyTopic => "Enter the topic URL, such as https://ntfy.sh/team-alerts.",
+        .BadKey { message } => message.clone(),
+        .NoBot => "Ask a super admin to set the global Telegram bot first, or use your own bot.",
+        .UnprovedChat => "Connect this chat with a link first, so ARBO knows your team added the bot there.",
+        .NoName => "Keep the name to 60 characters.",
+        .NoLevel => "Pick critical, warning or both.",
+        .NoEvent => "Pick new tickets, ticket moves or both.",
+        .TicketPagerDuty => "PagerDuty takes incidents only, so pick another kind for tickets.",
+        .Fixed => "The owner's email cards stay as they are, and you can only turn them on or off.",
+        .Full => "This section has ${arbo.core.caps.ALERT_CARDS} cards, which is the limit, so delete one first.",
+        .NotFound => "No such alert card.",
+    }
+}
+
+/// True when `kind` is one of the 6 supported webhook formats.
+pub fn is_format(kind: str) -> bool {
+    for i in 0..FORMATS.len() {
+        if FORMATS[i] == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Numeric Telegram chat ID (optional leading `-`, 1..=20 digits) or `@channel_name` (5..=32 chars).
+pub fn telegram_chat(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    if key.byte(0) == '@' {
+        let len = key.len() - 1
+        if len < 5 || len > 32 {
+            return false
+        }
+        for i in 1..key.len() {
+            let b = key.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' {
+                return false
+            }
+        }
+        return true
+    }
+    let start: u64 = if key.byte(0) == '-' { 1 } else { 0 }
+    let digits = key.len() - start
+    if digits == 0 || digits > 20 {
+        return false
+    }
+    for i in start..key.len() {
+        if !std.text.is_ascii_digit(key.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_routing_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 {
+        return false
+    }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_alnum(key.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        ""
+    } else {
+        let out = std.text.with_capacity(end)
+        out.push(s[0..end])
+        out
+    }
+}
+
+/// Splits `https://ntfy.sh/team-alerts` into `("https://ntfy.sh/", "team-alerts")`.
+pub fn ntfy_topic(url: str) -> Option<(str, str)> {
+    let trimmed = trim_trailing_slashes(url)
+    let pair = std.text.rsplit_once(trimmed, "/") catch {
+        NotFound { .. } => return .None,
+    }
+    let root = pair.before
+    let topic = pair.after
+    if root.is_empty() || topic.is_empty() || root.ends_with(":") || root.ends_with("/") {
+        return .None
+    }
+    if topic.contains("?") || topic.contains("#") {
+        return .None
+    }
+    .Some(("$root/", topic))
+}
+
+/// Validates and normalizes `(url, key)` for one webhook format.
+pub fn check(
+    format: str,
+    url_raw: str,
+    key_raw: str,
+) -> Result<(Option<str>, Option<str>), AlertError> {
+    let url = std.text.trim(url_raw)
+    let key = std.text.trim(key_raw)
+    if !is_format(format) {
+        return .Err(.BadFormat)
+    }
+    let checked_url: Option<str> = if format == "pagerduty" {
+        .Some(PAGERDUTY_URL)
+    } else if format == "telegram_bot" {
+        .Some(TELEGRAM_BOT_URL)
+    } else if url.is_empty() {
+        .None
+    } else if !arbo.core.security.valid_http_url(url) {
+        return .Err(.BadWebhook)
+    } else if format == "ntfy" && ntfy_topic(url) is .None {
+        return .Err(.NtfyTopic)
+    } else {
+        .Some(url)
+    }
+    let checked_key: Option<str> = if format == "telegram" || format == "telegram_bot" {
+        if !telegram_chat(key) {
+            return .Err(.BadKey { message: "Enter the chat ID, such as -1001234567890 or @team_alerts." })
+        }
+        .Some(key)
+    } else if format == "pagerduty" {
+        if !is_routing_key(key) {
+            return .Err(.BadKey { message: "Enter the routing key of the PagerDuty integration." })
+        }
+        .Some(key)
+    } else {
+        .None
+    }
+    .Ok((checked_url, checked_key))
+}
+
+@derive(std.Json)
+priv struct NtfyPayload {
+    topic: str
+    title: str
+    message: str
+    priority: i64
+    click: str
+}
+
+@derive(std.Json)
+priv struct PagerDutyResolve {
+    routing_key: str
+    event_action: str
+    dedup_key: str
+}
+
+@derive(std.Json)
+priv struct PagerDutyLink {
+    href: str
+    text: str
+}
+
+priv struct PagerDutyTrigger {
+    routing_key: str
+    dedup_key: str
+    summary: str
+    source: str
+    severity: str
+    custom_details_raw: str
+    link: str
+}
+
+priv fn pagerduty_trigger_json(t: PagerDutyTrigger) -> str {
+    let out = std.text.with_capacity(t.custom_details_raw.len() + 256)
+    out.push("{\"routing_key\":")
+    out.push(std.json.encode(t.routing_key))
+    out.push(",\"event_action\":\"trigger\",\"dedup_key\":")
+    out.push(std.json.encode(t.dedup_key))
+    out.push(",\"payload\":{\"summary\":")
+    out.push(std.json.encode(t.summary))
+    out.push(",\"source\":")
+    out.push(std.json.encode(t.source))
+    out.push(",\"severity\":")
+    out.push(std.json.encode(t.severity))
+    out.push(",\"custom_details\":")
+    out.push(t.custom_details_raw)
+    out.push("},\"links\":[")
+    out.push(std.json.encode(PagerDutyLink { href: t.link.clone(), text: "Open in ARBO" }))
+    out.push("]}")
+    out
+}
+
+/// Shapes one composed alert into `(target, json_body)` for the card's webhook format.
+/// For `telegram_bot`, `target` is the chat ID so no outbox row ever holds the bot token.
+pub fn webhook(
+    format: str,
+    url: str,
+    key: Option<str>,
+    slug: str,
+    msg: arbo.server.notify.compose.Composed,
+) -> (str, str) {
+    let line = arbo.server.notify.compose.chat_plain(
+        if msg.json_text.is_empty() { msg.subject } else { msg.json_text },
+    )
+    let critical = msg.severity == "critical"
+    let key_str = (key ?? "").clone()
+    if format == "discord" {
+        (url.clone(), arbo.server.notify.compose.discord_card_json(msg.card, msg.link))
+    } else if format == "telegram_bot" {
+        (key_str.clone(), arbo.server.notify.compose.telegram_card_json(msg.card, msg.link, key_str))
+    } else if format == "telegram" {
+        (url.clone(), arbo.server.notify.compose.telegram_card_json(msg.card, msg.link, key_str))
+    } else if format == "ntfy" {
+        let (root, topic) = match ntfy_topic(url) {
+            .Some(pair) => pair,
+            .None => (url.clone(), ""),
+        }
+        let priority: i64 = if msg.resolves {
+            3
+        } else if critical {
+            5
+        } else {
+            4
+        }
+        let body = std.json.encode(NtfyPayload {
+            topic,
+            title: arbo.server.notify.compose.cut_chars(msg.subject, 250),
+            message: arbo.server.notify.compose.cut_chars(line, 4000),
+            priority,
+            click: msg.link.clone(),
+        })
+        (root, body)
+    } else if format == "pagerduty" {
+        let dedup_key = "arbo-$slug-${msg.dedup}"
+        let body = if msg.resolves {
+            std.json.encode(PagerDutyResolve {
+                routing_key: key_str,
+                event_action: "resolve",
+                dedup_key,
+            })
+        } else {
+            pagerduty_trigger_json(PagerDutyTrigger {
+                routing_key: key_str,
+                dedup_key,
+                summary: arbo.server.notify.compose.cut_chars(line, 1024),
+                source: "arbo/$slug",
+                severity: if critical { "critical" } else { "warning" },
+                custom_details_raw: msg.json_body.clone(),
+                link: msg.link.clone(),
+            })
+        }
+        (PAGERDUTY_URL, body)
+    } else {
+        (url.clone(), msg.json_body.clone())
+    }
+}

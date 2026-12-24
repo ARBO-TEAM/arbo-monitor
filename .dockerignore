@@ -1,0 +1,15 @@
+.git/
+.github/
+.blood/
+target/
+docs/
+web/node_modules/
+web/dist/
+web/dist-demo/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+*.exe
+*.log

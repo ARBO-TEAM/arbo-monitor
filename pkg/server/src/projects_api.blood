@@ -1,0 +1,1030 @@
+namespace arbo.server.projects.api
+
+priv const R_LIST: u32 = 200
+priv const R_CREATE: u32 = 201
+priv const R_CHART: u32 = 202
+priv const R_GRID: u32 = 203
+priv const R_DETAIL: u32 = 204
+priv const R_DELETE: u32 = 205
+priv const R_OVERVIEW: u32 = 206
+priv const R_PIN_PUT: u32 = 207
+priv const R_PIN_DEL: u32 = 208
+priv const R_ICON: u32 = 209
+priv const R_PUBLIC_ICON: u32 = 210
+priv const R_PROFILE: u32 = 211
+priv const R_OWNERS: u32 = 212
+priv const R_OWNER_PUT: u32 = 213
+priv const R_KEYS_GET: u32 = 214
+priv const R_KEYS_POST: u32 = 215
+priv const R_KEY_REVOKE: u32 = 216
+priv const R_ALLOWLIST: u32 = 217
+priv const R_PUBLIC_PAGES: u32 = 218
+priv const R_PUBLIC_LANGS: u32 = 219
+priv const R_SECRETS_GET: u32 = 220
+priv const R_SECRETS_POST: u32 = 221
+priv const R_SECRETS_PUT: u32 = 222
+priv const R_SECRETS_DEL: u32 = 223
+priv const R_V1_DETAIL: u32 = 224
+priv const R_V1_OVERVIEW: u32 = 225
+
+@derive(std.Json)
+priv struct ProjectView {
+    name: str
+    slug: str
+    owner_email: str
+    owner_id: i64
+    owner_avatar_at: Option<i64>
+    description: Option<str>
+    icon_url: Option<str>
+    ip_allowlist: Option<str>
+    created_at: i64
+    pages: arbo.server.projects.PublicPages
+    indonesian: bool
+    homepage_url: Option<str>
+}
+
+@derive(std.Json)
+priv struct OwnerView {
+    email: str
+    role: str
+}
+
+@derive(std.Json)
+priv struct ProjectRowView {
+    name: str
+    slug: str
+    owner_email: str
+    owner_id: i64
+    owner_avatar_at: Option<i64>
+    description: Option<str>
+    icon_url: Option<str>
+    ip_allowlist: Option<str>
+    created_at: i64
+    pages: arbo.server.projects.PublicPages
+    indonesian: bool
+    homepage_url: Option<str>
+    pulse: arbo.server.projects.Pulse
+    pinned: bool
+}
+
+@derive(std.Json)
+priv struct GridTileView {
+    slug: str
+    name: str
+    icon_url: Option<str>
+    kind: str
+    pinned: bool
+}
+
+@derive(std.Json)
+priv struct ProjectListView<T> {
+    projects: Vec<T>
+    total: i64
+    page: i64
+    page_size: i64
+    owners: Vec<OwnerView>
+    owner_options: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ProjectHeadView {
+    project: ProjectView
+    counts: arbo.server.projects.TabCounts
+}
+
+@derive(std.Json)
+priv struct ChartView {
+    chart: arbo.server.checks.chart.OverviewChart
+    slugs: std.Map<str, str>
+}
+
+@derive(std.Json)
+priv struct NewKeyView {
+    key: str
+}
+
+@derive(Copy, std.Json)
+priv struct NewSecretView {
+    id: i64
+}
+
+priv fn to_project_view(p: arbo.server.projects.Project) -> ProjectView {
+    ProjectView {
+        name: p.name.clone(),
+        slug: p.slug.clone(),
+        owner_email: p.owner_email.clone(),
+        owner_id: p.owner_id,
+        owner_avatar_at: p.owner_avatar_at,
+        description: p.description.clone(),
+        icon_url: arbo.server.projects.icon_url(p),
+        ip_allowlist: p.ip_allowlist.clone(),
+        created_at: p.created_at,
+        pages: p.pages,
+        indonesian: p.indonesian,
+        homepage_url: p.homepage_url.clone(),
+    }
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "project operation failed" })
+}
+
+priv fn map_project_error(e: arbo.server.projects.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .InvalidName => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", msg)),
+        .UnknownOwner => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("owner_email", msg)),
+        .CannotOwn => arbo.server.ui.Error.into_response(.Forbidden),
+        .LongDescription => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("description", msg)),
+        .Invalid { fields } => arbo.server.ui.Error.into_response(.Invalid { message: msg, fields: fields.clone() }),
+        .BadIcon { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("icon", msg)),
+        .InvalidCidr { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("cidrs", msg)),
+        .ConfirmMismatch => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("confirm", msg)),
+        .Full { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .PinFull { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        .Internal { .. } => internal_err(),
+    }
+}
+
+priv fn map_secret_error(e: arbo.server.projects.secrets.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .BadName | .NameTaken => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", msg)),
+        .BadValue => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("value", msg)),
+        .Full | .InUse { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+    }
+}
+
+priv fn contains_id(ids: [i64], target: i64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eligible_owner_views(user: arbo.server.accounts.User) -> Vec<OwnerView> needs { sql.Db } fails { sql.Error } {
+    if !user.is_admin() {
+        return []
+    }
+    let rows = arbo.server.projects.eligible_owners(user)?
+    let out: Vec<OwnerView> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(OwnerView {
+            email: rows[i].email.clone(),
+            role: rows[i].role.clone(),
+        })
+    }
+    out
+}
+
+priv fn list_at_from_req(req: http.Request, page_size: i64) -> arbo.server.projects.ListAt {
+    let page_raw = arbo.server.ui.query_param(req, "page") ?? "1"
+    let page = std.num.parse_i64(std.text.trim(page_raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64
+    }
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let owner = arbo.server.ui.query_param(req, "owner") ?? ""
+    let sort_raw = arbo.server.ui.query_param(req, "sort") ?? ""
+    let state_raw = arbo.server.ui.query_param(req, "state") ?? ""
+    arbo.server.projects.ListAt {
+        q,
+        owner,
+        sort: arbo.server.projects.Sort.parse(sort_raw),
+        state: arbo.server.projects.StateFilter.parse(state_raw),
+        page,
+        page_size,
+    }
+}
+
+priv fn find_project_ui(user: arbo.server.accounts.User, slug_opt: Option<str>) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn icon_response(project_id: i64, scope: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(img) = arbo.server.projects.icon(project_id)? else {
+        return http.Response.status(404)
+    }
+    http.Response.bytes(200, move img.data)
+        .with_header("Content-Type", img.mime)
+        .with_header("Cache-Control", "$scope, max-age=31536000, immutable")
+}
+
+priv fn handle_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let page_size = arbo.core.caps.PROJECTS_PAGE
+    let at = list_at_from_req(req, page_size)
+    let off = arbo.server.settings.utc_offset()?
+    let found = arbo.server.projects.page_for(user, at)?
+    let pinned = arbo.server.projects.pin_ids(user.pin_owner())?
+    let rows: Vec<ProjectRowView> = Vec.with_capacity(found.projects.len())
+    for i in 0..found.projects.len() {
+        let p = found.projects[i].clone()
+        rows.push(ProjectRowView {
+            name: p.name.clone(),
+            slug: p.slug.clone(),
+            owner_email: p.owner_email.clone(),
+            owner_id: p.owner_id,
+            owner_avatar_at: p.owner_avatar_at,
+            description: p.description.clone(),
+            icon_url: arbo.server.projects.icon_url(p),
+            ip_allowlist: p.ip_allowlist.clone(),
+            created_at: p.created_at,
+            pages: p.pages,
+            indonesian: p.indonesian,
+            homepage_url: p.homepage_url.clone(),
+            pulse: arbo.server.projects.pulse(p.id, now, off)?,
+            pinned: contains_id(pinned.view_of(), p.id),
+        })
+    }
+    let owner_options: Vec<str> = if user.is_admin() {
+        arbo.server.projects.owner_emails()?
+    } else {
+        []
+    }
+    arbo.server.ui.data_json(200, std.json.encode(ProjectListView {
+        projects: rows,
+        total: found.total,
+        page: found.page,
+        page_size,
+        owners: eligible_owner_views(user)?,
+        owner_options,
+    }))
+}
+
+priv fn handle_grid(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let page_size = arbo.core.caps.PROJECTS_GRID_PAGE
+    let at = list_at_from_req(req, page_size)
+    let found = arbo.server.projects.page_for(user, at)?
+    let pinned = arbo.server.projects.pin_ids(user.pin_owner())?
+    let tiles: Vec<GridTileView> = Vec.with_capacity(found.projects.len())
+    for i in 0..found.projects.len() {
+        let p = found.projects[i].clone()
+        tiles.push(GridTileView {
+            slug: p.slug.clone(),
+            name: p.name.clone(),
+            icon_url: arbo.server.projects.icon_url(p),
+            kind: arbo.server.projects.state(p.id, now)?,
+            pinned: contains_id(pinned.view_of(), p.id),
+        })
+    }
+    let owner_options: Vec<str> = if user.is_admin() {
+        arbo.server.projects.owner_emails()?
+    } else {
+        []
+    }
+    arbo.server.ui.data_json(200, std.json.encode(ProjectListView {
+        projects: tiles,
+        total: found.total,
+        page: found.page,
+        page_size,
+        owners: eligible_owner_views(user)?,
+        owner_options,
+    }))
+}
+
+priv fn handle_chart(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let at = list_at_from_req(req, arbo.core.caps.PROJECTS_PAGE)
+    let off = arbo.server.settings.utc_offset()?
+    let found = arbo.server.projects.page_for(user, at)?
+    let pinned = arbo.server.projects.pin_ids(user.pin_owner())?
+    let pairs: Vec<(i64, str)> = Vec.with_capacity(found.projects.len())
+    let slugs: std.Map<str, str> = std.Map.new()
+    for i in 0..found.projects.len() {
+        let p = found.projects[i]
+        pairs.push((p.id, p.name.clone()))
+        slugs.insert(std.text.show(p.id), p.slug.clone())
+    }
+    let chart = arbo.server.checks.series.projects_list_chart(pairs.view_of(), pinned.view_of(), now, off)?
+    arbo.server.ui.data_json(200, std.json.encode(ChartView { chart, slugs }))
+}
+
+priv fn handle_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let name = match arbo.server.ui.json_str_or(c, "name", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let owner_email = match arbo.server.ui.json_str_or(c, "owner_email", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let description = match arbo.server.ui.json_str_or(c, "description", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let homepage_url = match arbo.server.ui.json_str_or(c, "homepage_url", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let icon = match arbo.server.ui.json_str_or(c, "icon", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let input = arbo.server.projects.ProjectInput {
+        name,
+        owner_email,
+        description,
+        homepage_url,
+        icon,
+    }
+    try {
+        let p = arbo.server.projects.create(user, input, now)?
+        arbo.server.ui.created_json(std.json.encode(to_project_view(p)))
+    } catch {
+        arbo.server.projects.Error.InvalidName => map_project_error(.InvalidName),
+        arbo.server.projects.Error.UnknownOwner => map_project_error(.UnknownOwner),
+        arbo.server.projects.Error.CannotOwn => map_project_error(.CannotOwn),
+        arbo.server.projects.Error.LongDescription => map_project_error(.LongDescription),
+        arbo.server.projects.Error.Invalid { fields } => map_project_error(.Invalid { fields }),
+        arbo.server.projects.Error.BadIcon { message } => map_project_error(.BadIcon { message }),
+        arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_detail(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let counts = arbo.server.projects.tab_counts(p.id, now)?
+    arbo.server.ui.data_json(200, std.json.encode(ProjectHeadView {
+        project: to_project_view(p),
+        counts,
+    }))
+}
+
+priv fn handle_overview(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let off = arbo.server.settings.utc_offset()?
+    let ov = arbo.server.projects.overview(p.id, user.pin_owner(), now, off)?
+    arbo.server.ui.data_json(200, std.json.encode(ov))
+}
+
+priv fn handle_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let admin = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(admin, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let confirm = match arbo.server.ui.json_str_or(c, "confirm", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.projects.delete(p, confirm)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.Error.ConfirmMismatch => map_project_error(.ConfirmMismatch),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_pin(req: http.Request, path: str, on: bool, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.projects.pin_set(user.id, p, on, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.Error.PinFull { name } => map_project_error(.PinFull { name }),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_icon(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(slug) = req.param(0) else {
+        return http.Response.status(404)
+    }
+    let found_opt: Option<arbo.server.projects.Project> = try {
+        .Some(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .None,
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => return http.Response.status(500),
+        err => fail err,
+    }
+    let .Some(found) = found_opt else {
+        return http.Response.status(404)
+    }
+    icon_response(found.id, "private")?
+}
+
+priv fn handle_public_icon(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = req.param(0) else {
+        return http.Response.status(404)
+    }
+    let .Some(p) = arbo.server.projects.find_public(slug)? else {
+        return http.Response.status(404)
+    }
+    icon_response(p.id, "public")?
+}
+
+priv fn handle_profile(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let description = match arbo.server.ui.json_str_or(c, "description", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let homepage_url = match arbo.server.ui.json_str_or(c, "homepage_url", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let icon = match arbo.server.ui.json_str_or(c, "icon", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let remove_icon = match arbo.server.ui.json_str_or(c, "remove_icon", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let input = arbo.server.projects.ProfileInput {
+        description,
+        homepage_url,
+        icon,
+        remove_icon,
+    }
+    try {
+        arbo.server.projects.update_profile(p.id, input, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.Error.Invalid { fields } => map_project_error(.Invalid { fields }),
+        arbo.server.projects.Error.LongDescription => map_project_error(.LongDescription),
+        arbo.server.projects.Error.BadIcon { message } => map_project_error(.BadIcon { message }),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_owners(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let admin = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let _ = match find_project_ui(admin, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let owners = eligible_owner_views(admin)?
+    arbo.server.ui.data_json(200, std.json.encode(owners))
+}
+
+priv fn handle_reassign(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let admin = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(admin, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let owner_email = match arbo.server.ui.json_str_req(c, "owner_email") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(owner_id) = arbo.server.projects.find_owner(admin, owner_email)? else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("owner_email", arbo.server.projects.Error.message(.UnknownOwner)))
+    }
+    try {
+        arbo.server.projects.reassign(p.id, owner_id, admin, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.Error.NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_keys_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let keys = arbo.server.projects.list_keys(p.id)?
+    arbo.server.ui.data_json(200, std.json.encode(keys))
+}
+
+priv fn handle_keys_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let name = match arbo.server.ui.json_str_req(c, "name") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let scope_raw = match arbo.server.ui.json_str_or(c, "scope", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let scope_trim = std.text.trim(scope_raw)
+    let scope = if scope_trim.is_empty() {
+        arbo.server.projects.KeyScope.RefIds
+    } else {
+        match arbo.server.projects.KeyScope.parse(scope_trim) {
+            .Some(s) => s,
+            .None => return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("scope", "Pick ref IDs only, read, or read and write.")),
+        }
+    }
+    try {
+        let key = arbo.server.projects.create_key(p.id, name, scope)?
+        arbo.server.ui.created_json(std.json.encode(NewKeyView { key }))
+    } catch {
+        arbo.server.projects.Error.InvalidName => map_project_error(.InvalidName),
+        arbo.server.projects.Error.Full { message } => map_project_error(.Full { message }),
+        arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_key_revoke(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    arbo.server.projects.revoke_key(p.id, id, now)?
+    http.Response.no_content()
+}
+
+priv fn handle_allowlist(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let cidrs = match arbo.server.ui.json_str_req(c, "cidrs") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.projects.set_allowlist(p.id, cidrs, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.Error.InvalidCidr { entry } => map_project_error(.InvalidCidr { entry }),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.NotFound
+            | arbo.server.projects.Error.Internal { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_public_pages(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let incidents = match arbo.server.ui.json_bool_or(c, "incidents", true) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let known_issues = match arbo.server.ui.json_bool_or(c, "known_issues", true) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let report = match arbo.server.ui.json_bool_or(c, "report", true) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let changelog = match arbo.server.ui.json_bool_or(c, "changelog", true) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let pages = arbo.server.projects.PublicPages { incidents, known_issues, report, changelog }
+    arbo.server.projects.set_pages(p.id, pages, now)?
+    http.Response.no_content()
+}
+
+priv fn handle_public_languages(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let indonesian = match arbo.server.ui.json_bool_req(c, "indonesian") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    arbo.server.projects.set_indonesian(p.id, indonesian, now)?
+    http.Response.no_content()
+}
+
+priv fn handle_secrets_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let rows = arbo.server.projects.secrets.list(p.id)?
+    arbo.server.ui.data_json(200, std.json.encode(rows))
+}
+
+priv fn handle_secrets_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let name = match arbo.server.ui.json_str_or(c, "name", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let value = match arbo.server.ui.json_str_or(c, "value", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        let id = arbo.server.projects.secrets.create(p.id, name, value, now)?
+        arbo.server.ui.created_json(std.json.encode(NewSecretView { id }))
+    } catch {
+        arbo.server.projects.secrets.Error.BadName => map_secret_error(.BadName),
+        arbo.server.projects.secrets.Error.NameTaken => map_secret_error(.NameTaken),
+        arbo.server.projects.secrets.Error.BadValue => map_secret_error(.BadValue),
+        arbo.server.projects.secrets.Error.Full => map_secret_error(.Full),
+        arbo.server.projects.secrets.Error.InUse { who } => map_secret_error(.InUse { who }),
+        arbo.server.projects.secrets.Error.NotFound => map_secret_error(.NotFound),
+        err => fail err,
+    }
+}
+
+priv fn handle_secrets_replace(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let value = match arbo.server.ui.json_str_or(c, "value", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.projects.secrets.replace(p.id, id, value, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.secrets.Error.BadValue => map_secret_error(.BadValue),
+        arbo.server.projects.secrets.Error.NotFound => map_secret_error(.NotFound),
+        arbo.server.projects.secrets.Error.BadName
+            | arbo.server.projects.secrets.Error.NameTaken
+            | arbo.server.projects.secrets.Error.Full
+            | arbo.server.projects.secrets.Error.InUse { .. } => internal_err(),
+        err => fail err,
+    }
+}
+
+priv fn handle_secrets_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.projects.secrets.delete(p.id, id)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.projects.secrets.Error.NotFound => map_secret_error(.NotFound),
+        arbo.server.projects.secrets.Error.InUse { who } => map_secret_error(.InUse { who }),
+        arbo.server.projects.secrets.Error.BadName
+            | arbo.server.projects.secrets.Error.NameTaken
+            | arbo.server.projects.secrets.Error.BadValue
+            | arbo.server.projects.secrets.Error.Full => internal_err(),
+        err => fail err,
+    }
+}
+
+/// Registers all project UI, icon, settings, secrets, and scoped key API proof routes.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects", R_LIST)?
+    b.add(.Post, "/api/ui/projects", R_CREATE)?
+    b.add(.Get, "/api/ui/projects-chart", R_CHART)?
+    b.add(.Get, "/api/ui/projects-grid", R_GRID)?
+    b.add(.Get, "/api/ui/projects/{slug}", R_DETAIL)?
+    b.add(.Delete, "/api/ui/projects/{slug}", R_DELETE)?
+    b.add(.Get, "/api/ui/projects/{slug}/overview", R_OVERVIEW)?
+    b.add(.Put, "/api/ui/projects/{slug}/pin", R_PIN_PUT)?
+    b.add(.Delete, "/api/ui/projects/{slug}/pin", R_PIN_DEL)?
+    b.add(.Get, "/projects/{slug}/icon", R_ICON)?
+    b.add(.Get, "/api/ui/public/{slug}/icon", R_PUBLIC_ICON)?
+    b.add(.Put, "/api/ui/projects/{slug}/profile", R_PROFILE)?
+    b.add(.Get, "/api/ui/projects/{slug}/owners", R_OWNERS)?
+    b.add(.Put, "/api/ui/projects/{slug}/owner", R_OWNER_PUT)?
+    b.add(.Get, "/api/ui/projects/{slug}/keys", R_KEYS_GET)?
+    b.add(.Post, "/api/ui/projects/{slug}/keys", R_KEYS_POST)?
+    b.add(.Post, "/api/ui/projects/{slug}/keys/{id}/revoke", R_KEY_REVOKE)?
+    b.add(.Put, "/api/ui/projects/{slug}/allowlist", R_ALLOWLIST)?
+    b.add(.Put, "/api/ui/projects/{slug}/public-pages", R_PUBLIC_PAGES)?
+    b.add(.Put, "/api/ui/projects/{slug}/public-languages", R_PUBLIC_LANGS)?
+    b.add(.Get, "/api/ui/projects/{slug}/secrets", R_SECRETS_GET)?
+    b.add(.Post, "/api/ui/projects/{slug}/secrets", R_SECRETS_POST)?
+    b.add(.Put, "/api/ui/projects/{slug}/secrets/{id}", R_SECRETS_PUT)?
+    b.add(.Delete, "/api/ui/projects/{slug}/secrets/{id}", R_SECRETS_DEL)?
+    b.add(.Get, "/api/v1/projects/{slug}", R_V1_DETAIL)?
+    b.add(.Get, "/api/v1/projects/{slug}/overview", R_V1_OVERVIEW)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if rid == R_LIST {
+        .Some(handle_list(req, path, state, now)?)
+    } else if rid == R_CREATE {
+        .Some(handle_create(req, path, state, now)?)
+    } else if rid == R_CHART {
+        .Some(handle_chart(req, path, state, now)?)
+    } else if rid == R_GRID {
+        .Some(handle_grid(req, path, state, now)?)
+    } else if rid == R_DETAIL || rid == R_V1_DETAIL {
+        .Some(handle_detail(req, path, state, now)?)
+    } else if rid == R_DELETE {
+        .Some(handle_delete(req, path, state, now)?)
+    } else if rid == R_OVERVIEW || rid == R_V1_OVERVIEW {
+        .Some(handle_overview(req, path, state, now)?)
+    } else if rid == R_PIN_PUT {
+        .Some(handle_pin(req, path, true, now)?)
+    } else if rid == R_PIN_DEL {
+        .Some(handle_pin(req, path, false, now)?)
+    } else if rid == R_ICON {
+        .Some(handle_icon(req, path, state, now)?)
+    } else if rid == R_PUBLIC_ICON {
+        .Some(handle_public_icon(req)?)
+    } else if rid == R_PROFILE {
+        .Some(handle_profile(req, path, state, now)?)
+    } else if rid == R_OWNERS {
+        .Some(handle_owners(req, path, state, now)?)
+    } else if rid == R_OWNER_PUT {
+        .Some(handle_reassign(req, path, state, now)?)
+    } else if rid == R_KEYS_GET {
+        .Some(handle_keys_list(req, path, state, now)?)
+    } else if rid == R_KEYS_POST {
+        .Some(handle_keys_create(req, path, state, now)?)
+    } else if rid == R_KEY_REVOKE {
+        .Some(handle_key_revoke(req, path, state, now)?)
+    } else if rid == R_ALLOWLIST {
+        .Some(handle_allowlist(req, path, state, now)?)
+    } else if rid == R_PUBLIC_PAGES {
+        .Some(handle_public_pages(req, path, state, now)?)
+    } else if rid == R_PUBLIC_LANGS {
+        .Some(handle_public_languages(req, path, state, now)?)
+    } else if rid == R_SECRETS_GET {
+        .Some(handle_secrets_list(req, path, state, now)?)
+    } else if rid == R_SECRETS_POST {
+        .Some(handle_secrets_create(req, path, state, now)?)
+    } else if rid == R_SECRETS_PUT {
+        .Some(handle_secrets_replace(req, path, state, now)?)
+    } else if rid == R_SECRETS_DEL {
+        .Some(handle_secrets_delete(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched project route ids, returning `None` for non-project routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

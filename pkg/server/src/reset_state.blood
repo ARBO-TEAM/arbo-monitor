@@ -1,0 +1,151 @@
+namespace arbo.server.reset_state
+
+// Minimal valid SQL seeds; `dev` leaves `users` empty (expected by reset-state tests),
+// while `qa` and `demo` populate sample accounts, projects, monitors, and heartbeats with
+// NULL password hashes (no hardcoded credentials).
+priv const DEV_SEED: str = "SELECT 1;"
+
+priv const QA_SEED: str = """
+INSERT INTO users (id, email, role, created_at, updated_at) VALUES
+    (1, 'qa-admin@arbo.local', 'super_admin', 1760000000, 1760000000),
+    (2, 'qa-tl@arbo.local', 'tl', 1760000000, 1760000000);
+INSERT INTO projects (id, owner_id, name, slug, homepage_url, created_at, updated_at) VALUES
+    (1, 2, 'QA Payments', 'qa-payments', 'https://qa.arbo.local', 1760000000, 1760000000);
+INSERT INTO monitors (id, project_id, name, url, interval_s, timeout_ms, expected_status, is_public, next_check_at, created_at, updated_at) VALUES
+    (1, 1, 'Checkout API', 'https://qa.arbo.local/health', 60, 10000, '2xx', 1, 1760000060, 1760000000, 1760000000);
+INSERT INTO heartbeats (id, project_id, name, token, period_s, grace_s, is_public, created_at, updated_at) VALUES
+    (1, 1, 'Nightly Settlement', 'qa_hb_settlement_0001', 86400, 1800, 1, 1760000000, 1760000000);
+"""
+
+priv const DEMO_SEED: str = """
+INSERT INTO users (id, email, role, created_at, updated_at) VALUES
+    (1, 'demo-admin@arbo.local', 'super_admin', 1760000000, 1760000000),
+    (2, 'demo-tl@arbo.local', 'tl', 1760000000, 1760000000);
+INSERT INTO projects (id, owner_id, name, slug, description, homepage_url, show_changelog, created_at, updated_at) VALUES
+    (1, 2, 'ARBO Demo', 'arbo-demo', 'Public demo service', 'https://demo.arbo.local', 1, 1760000000, 1760000000);
+INSERT INTO monitors (id, project_id, name, url, interval_s, timeout_ms, expected_status, severity, is_public, next_check_at, created_at, updated_at) VALUES
+    (1, 1, 'API Gateway', 'https://demo.arbo.local/healthz', 60, 10000, '2xx', 'critical', 1, 1760000060, 1760000000, 1760000000),
+    (2, 1, 'Status Web', 'https://demo.arbo.local/', 60, 10000, '2xx', 'warning', 1, 1760000060, 1760000000, 1760000000);
+INSERT INTO heartbeats (id, project_id, name, token, period_s, grace_s, severity, is_public, created_at, updated_at) VALUES
+    (1, 1, 'Backup Job', 'demo_hb_backup_0001', 86400, 3600, 'critical', 1, 1760000000, 1760000000);
+INSERT INTO changelog_entries (id, project_id, version, released_on, title, sections, created_at, updated_at) VALUES
+    (1, 1, '1.0.0', '2026-10-01', 'Initial launch', '{"added":["Uptime checks","Heartbeat monitoring"]}', 1760000000, 1760000000);
+"""
+
+@derive(std.Json)
+priv struct ResetRequest {
+    seed: str
+}
+
+@derive(sql.Row)
+priv struct TableNameRow {
+    priv name: str
+}
+
+priv fn seed_sql(name: str) -> Option<str> {
+    if name == "dev" {
+        .Some(DEV_SEED)
+    } else if name == "qa" {
+        .Some(QA_SEED)
+    } else if name == "demo" {
+        .Some(DEMO_SEED)
+    } else {
+        .None
+    }
+}
+
+priv fn token_matches(expected: Option<str>, got: Option<str>) -> bool {
+    match (expected, got) {
+        (.Some(exp), .Some(val)) => arbo.core.token.hash_eq(val, exp)
+        _ => false
+    }
+}
+
+priv fn quote_ident(name: str) -> str {
+    let out = std.text.with_capacity(name.len() + 2)
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '"' {
+            out.push(name[start..i])
+            out.push("\"\"")
+            start = i + 1
+        }
+    }
+    if start < name.len() {
+        out.push(name[start..name.len()])
+    }
+    out.push("\"")
+    out
+}
+
+priv fn reset_database(seed: str) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 100".query_as<TableNameRow>()?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = OFF")?
+    let wipe_res: Result<(), sql.Error> = try {
+        for i in 0..tables.len() {
+            let quoted = quote_ident(tables[i].name)
+            let _ = sql"DROP TABLE IF EXISTS ${sql.unsafe_raw(quoted)}".exec()?
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    // Always re-enable foreign keys before surfacing any wipe error.
+    let fk_res: Result<(), sql.Error> = try {
+        sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if wipe_res is .Err(err) {
+        fail err
+    }
+    if fk_res is .Err(err) {
+        fail err
+    }
+    let _ = arbo.server.schema.apply_init()?
+    arbo.server.settings.seed_defaults()?
+    sql.Db.exec_script(seed)?
+}
+
+/// Handles `POST /admin/reset-state`. Must only be registered when `env != .Prod`.
+pub fn handle(req: http.Request, state: arbo.server.state.AppState) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } {
+    if state.config.env == .Prod || !token_matches(state.config.reset_token, req.header("x-reset-token")) {
+        return arbo.server.ui.api_error(401, "unauthorized", "Missing or wrong reset token.")
+    }
+    let body_text = std.bytes.to_str(req.body_bytes()) catch {
+        std.Malformed { .. } => {
+            return arbo.server.ui.api_error(400, "invalid_request", "seed must be dev, qa or demo.")
+        }
+    }
+    let parsed = std.json.decode<ResetRequest>(body_text) catch {
+        std.json.Bad { .. } => {
+            return arbo.server.ui.api_error(400, "invalid_request", "seed must be dev, qa or demo.")
+        }
+    }
+    let .Some(seed) = seed_sql(parsed.seed) else {
+        return arbo.server.ui.api_error(400, "invalid_request", "seed must be dev, qa or demo.")
+    }
+    try {
+        reset_database(seed)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => {
+            return arbo.server.ui.api_error(500, "internal", "Reset failed, and the server log says why.")
+        }
+    }
+    state.reset_due_caches()
+    http.Response.no_content()
+}

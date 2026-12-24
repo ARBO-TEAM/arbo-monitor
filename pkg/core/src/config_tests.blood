@@ -1,0 +1,212 @@
+namespace arbo.core.config
+
+priv fn from_pairs(pairs: [(str, str)]) -> Result<Config, Error> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        m.insert(k.clone(), v.clone())
+    }
+    try {
+        Config.from_lookup { key => m.lookup(key) }?
+    }
+}
+
+priv fn assert_err_starts_with(pairs: [(str, str)], prefix: str) {
+    let res = from_pairs(pairs)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.message.starts_with(prefix)
+    }
+}
+
+test "show never prints the mail password or the reset token" {
+    let res = from_pairs([
+        ("ARBO_ENV", "dev"),
+        ("ARBO_SMTP_URL", "smtps://user:hunter2@mail.example.com:465"),
+        ("ARBO_RESET_TOKEN", "reset-secret"),
+    ])
+    let .Ok(c) = res else { assert false; return }
+    let text = std.text.show(c)
+    assert !text.contains("hunter2")
+    assert !text.contains("reset-secret")
+    assert text.contains("smtp_url: Some(\"(set)\")")
+    assert text.contains("reset_token: Some(\"(set)\")")
+
+    let mail = MailSettings {
+        host: "mail.example.com",
+        port: 465,
+        security: "tls",
+        user: .Some("user"),
+        password: .Some("hunter2"),
+        from: "ARBO <a@example.com>",
+        skip_verify: false,
+    }
+    let mail_text = std.text.show(mail)
+    assert !mail_text.contains("hunter2")
+    assert mail_text.contains("password: Some(\"(set)\")")
+}
+
+test "refuses to start without an env and sets dev defaults" {
+    let empty: [(str, str); 0] = []
+    assert_err_starts_with(empty, "ARBO_ENV")
+
+    let .Ok(c) = from_pairs([("ARBO_ENV", "dev")]) else { assert false; return }
+    assert c.bind_host == "127.0.0.1"
+    assert c.bind_port == 7466
+    assert c.base_url == "http://localhost:7466"
+    assert c.db_path == "./data/arbo.db"
+    assert c.telegram_api == "https://api.telegram.org"
+    assert c.backup_keep == 7
+    assert c.digest_utc_hour == 1
+    assert c.log_filter == "info,arbo=debug"
+    assert !c.log_json
+    assert !c.trust_proxy
+}
+
+test "sender defaults to arbo on the base url host" {
+    let .Ok(prod) = from_pairs([
+        ("ARBO_ENV", "prod"),
+        ("ARBO_BASE_URL", "https://Arbo.Example.com"),
+    ]) else { assert false; return }
+    assert prod.mail_from == "ARBO <arbo@arbo.example.com>"
+    assert prod.log_json
+    assert prod.log_filter == "info"
+
+    let .Ok(custom) = from_pairs([
+        ("ARBO_ENV", "prod"),
+        ("ARBO_BASE_URL", "https://Arbo.Example.com"),
+        ("ARBO_MAIL_FROM", "ops@example.com"),
+    ]) else { assert false; return }
+    assert custom.mail_from == "ops@example.com"
+}
+
+test "mail logging peer and bind values are refused by name without leaking secrets" {
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_SMTP_URL", "not a url")], "ARBO_SMTP_URL")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_MAIL_FROM", "arbo at company")], "ARBO_MAIL_FROM")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_LOG", "info,arbo=loud")], "ARBO_LOG")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_PING_URL", "ftp://peer.example/ping/x")], "ARBO_PING_URL")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_BIND", "127.0.0.1:0")], "ARBO_BIND")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_BIND", "bad")], "ARBO_BIND")
+
+    let secret = from_pairs([
+        ("ARBO_ENV", "dev"),
+        ("ARBO_SMTP_URL", "smtps://u:hunter2@ host:465"),
+    ])
+    match secret {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.message.starts_with("ARBO_SMTP_URL")
+            assert !err.message.contains("hunter2")
+        }
+    }
+
+    let ok_smtp = from_pairs([
+        ("ARBO_ENV", "dev"),
+        ("ARBO_SMTP_URL", "smtps://u:p@mail.example.com:465"),
+    ])
+    assert ok_smtp.is_ok()
+
+    let .Ok(v6) = from_pairs([("ARBO_ENV", "dev"), ("ARBO_BIND", "[::1]:8080")]) else {
+        assert false
+        return
+    }
+    assert v6.bind_host == "::1"
+    assert v6.bind_port == 8080
+    assert v6.base_url == "http://localhost:8080"
+}
+
+test "digest hour past 23 is refused even when it wraps u32" {
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_DIGEST_UTC_HOUR", "24")], "ARBO_DIGEST_UTC_HOUR")
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_DIGEST_UTC_HOUR", "4294967297")], "ARBO_DIGEST_UTC_HOUR")
+}
+
+test "two-valued settings refuse anything else and trim whitespace" {
+    let .Ok(tp) = from_pairs([("ARBO_ENV", "dev"), ("ARBO_TRUST_PROXY", "true \r")]) else {
+        assert false
+        return
+    }
+    assert tp.trust_proxy
+
+    let .Ok(tf) = from_pairs([("ARBO_ENV", "dev"), ("ARBO_TRUST_PROXY", "false")]) else {
+        assert false
+        return
+    }
+    assert !tf.trust_proxy
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_TRUST_PROXY", "1")], "ARBO_TRUST_PROXY")
+
+    let .Ok(lj) = from_pairs([("ARBO_ENV", "dev"), ("ARBO_LOG_FORMAT", "json")]) else {
+        assert false
+        return
+    }
+    assert lj.log_json
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_LOG_FORMAT", "JSON")], "ARBO_LOG_FORMAT")
+
+    let .Ok(lp) = from_pairs([("ARBO_ENV", "prod"), ("ARBO_BASE_URL", "https://x.co"), ("ARBO_LOG_FORMAT", "pretty")]) else {
+        assert false
+        return
+    }
+    assert !lp.log_json
+
+    let .Ok(db) = from_pairs([("ARBO_ENV", "dev"), ("ARBO_DB_PATH", "/var/lib/arbo/arbo.db\r")]) else {
+        assert false
+        return
+    }
+    assert db.db_path == "/var/lib/arbo/arbo.db"
+}
+
+test "base url is normalized to origin and prod enforces https and drops reset token" {
+    let .Ok(c) = from_pairs([
+        ("ARBO_ENV", "dev"),
+        ("ARBO_BASE_URL", "https://Arbo.Example.co/"),
+    ]) else { assert false; return }
+    assert c.base_url == "https://arbo.example.co"
+
+    assert_err_starts_with([("ARBO_ENV", "dev"), ("ARBO_BASE_URL", "https://x.co/arbo")], "ARBO_BASE_URL")
+    assert_err_starts_with([("ARBO_ENV", "prod"), ("ARBO_BASE_URL", "http://x")], "ARBO_BASE_URL")
+
+    let .Ok(prod) = from_pairs([
+        ("ARBO_ENV", "prod"),
+        ("ARBO_BASE_URL", "https://x"),
+        ("ARBO_RESET_TOKEN", "t"),
+    ]) else { assert false; return }
+    assert prod.reset_token == .None
+}
+
+test "ARBO env vars take precedence over MONITA fallback and fallback works when unset or blank" {
+    let .Ok(fallback) = from_pairs([
+        ("MONITA_ENV", "dev"),
+        ("ARBO_ENV", "  \r\n "),
+        ("MONITA_DB_PATH", "/legacy/monita.db"),
+        ("MONITA_BIND", "0.0.0.0:9000"),
+        ("MONITA_BASE_URL", "https://Legacy.Example.com/"),
+        ("MONITA_TELEGRAM_API", "https://tg.example.com///"),
+    ]) else { assert false; return }
+    assert fallback.env == .Dev
+    assert fallback.db_path == "/legacy/monita.db"
+    assert fallback.bind_host == "0.0.0.0"
+    assert fallback.bind_port == 9000
+    assert fallback.base_url == "https://legacy.example.com"
+    assert fallback.telegram_api == "https://tg.example.com"
+
+    let .Ok(precedence) = from_pairs([
+        ("ARBO_ENV", "prod"),
+        ("MONITA_ENV", "dev"),
+        ("ARBO_BASE_URL", "https://arbo.example.com"),
+        ("MONITA_BASE_URL", "http://legacy.example.com"),
+        ("ARBO_DB_PATH", "/new/arbo.db"),
+        ("MONITA_DB_PATH", "/legacy/monita.db"),
+    ]) else { assert false; return }
+    assert precedence.env == .Prod
+    assert precedence.base_url == "https://arbo.example.com"
+    assert precedence.db_path == "/new/arbo.db"
+}
+
+test "setting keys and max_for_setting match Monita limits" {
+    assert setting_keys().len() == 5
+    assert max_for_setting("check_concurrency") == .Some(500)
+    assert max_for_setting("rl_key_per_min") == .Some(1_000_000)
+    assert max_for_setting("rl_ping_per_s") == .Some(1_000_000)
+    assert max_for_setting("tickets_per_ref_per_day") == .Some(1_000_000)
+    assert max_for_setting("tickets_per_project_per_day") == .Some(1_000_000)
+    assert max_for_setting("unknown") == .None
+}

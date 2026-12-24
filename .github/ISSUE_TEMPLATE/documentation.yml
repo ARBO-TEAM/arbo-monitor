@@ -1,0 +1,18 @@
+name: Documentation
+description: Report inaccurate, outdated, or missing documentation.
+title: "docs: "
+labels: ["documentation"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: File or section
+      placeholder: "README.md#quick-start"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What needs fixing?
+    validations:
+      required: true

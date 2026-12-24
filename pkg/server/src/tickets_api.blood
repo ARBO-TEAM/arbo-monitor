@@ -1,0 +1,968 @@
+namespace arbo.server.tickets.api
+
+priv const R_V1_REF_IDS: u32 = 710
+priv const R_V1_SUBMIT: u32 = 711
+priv const R_V1_SUBMIT_OPT: u32 = 712
+priv const R_V1_MINE: u32 = 713
+priv const R_V1_MINE_OPT: u32 = 714
+priv const R_PUBLIC_BOARD: u32 = 715
+priv const R_PUBLIC_REPORT: u32 = 716
+priv const R_PUBLIC_MINE: u32 = 717
+priv const R_BOARD: u32 = 718
+priv const R_FILE: u32 = 719
+priv const R_DETAIL: u32 = 720
+priv const R_IMAGE: u32 = 721
+priv const R_STAGE: u32 = 722
+priv const R_PUBLIC_TITLE: u32 = 723
+priv const R_REVOKE_REF: u32 = 724
+priv const R_REF_IDS: u32 = 725
+
+priv const IMAGE_CSP: str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
+
+@derive(std.Json)
+priv struct RefIdCreatedView {
+    ref_id: str
+    single_use: bool
+    created_at: i64
+}
+
+@derive(std.Json)
+priv struct V1SubmittedView {
+    number: i64
+    stage: str
+    created_at: i64
+}
+
+@derive(Copy, std.Json)
+priv struct NumberView {
+    number: i64
+}
+
+@derive(std.Json)
+priv struct BoardView {
+    tickets: Vec<arbo.server.tickets.store.TicketRow>
+    counts: std.Map<str, i64>
+}
+
+@derive(std.Json)
+priv struct ColumnPageView {
+    tickets: Vec<arbo.server.tickets.store.TicketRow>
+    page: i64
+    total: i64
+    page_size: i64
+}
+
+@derive(std.Json)
+priv struct PublicBoardView {
+    tickets: Vec<arbo.server.tickets.store.PublicTicket>
+    counts: std.Map<str, i64>
+}
+
+@derive(std.Json)
+priv struct PublicColumnPageView {
+    tickets: Vec<arbo.server.tickets.store.PublicTicket>
+    page: i64
+    total: i64
+    page_size: i64
+}
+
+@derive(std.Json)
+priv struct MineView {
+    tickets: Vec<arbo.server.tickets.store.MyTicket>
+}
+
+@derive(std.Json)
+priv struct DetailView {
+    number: i64
+    title: str
+    public_title: Option<str>
+    description: str
+    page_url: Option<str>
+    stage: str
+    close_reason: Option<str>
+    created_at: i64
+    updated_at: i64
+    ref_revoked: bool
+    filed_by: Option<str>
+    ref_tail: Option<str>
+    ref_issued_at: Option<i64>
+    image_count: i64
+    images: Vec<arbo.server.tickets.images.ImageRow>
+}
+
+priv struct ParsedForm {
+    fields: arbo.server.multipart.TextFields
+    image_ids: Vec<i64>
+}
+
+priv enum FormError {
+    Unreadable { message: str }
+    TooLarge
+    Ticket(arbo.server.tickets.TicketError)
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "ticket operation failed" })
+}
+
+priv fn cors(move res: http.Response) -> http.Response {
+    res.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "content-type, x-ref-id")
+        .with_header("Access-Control-Max-Age", "86400")
+}
+
+priv fn map_ticket_ui_err(e: arbo.server.tickets.TicketError) -> http.Response {
+    let msg = e.message()
+    match e {
+        .Invalid { fields } => arbo.server.ui.Error.into_response(.Invalid { message: msg, fields: fields.clone() }),
+        .RefIdInvalid => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("ref_id", msg)),
+        .NeedReason => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("close_reason", msg)),
+        .DailyCap => arbo.server.ui.Error.into_response(.DailyCap { message: msg }),
+        .Images { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("images", msg)),
+        .ImagesNotSaved { .. } => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("images", msg)),
+        .Internal { .. } => internal_err(),
+    }
+}
+
+priv fn map_ticket_api_err(e: arbo.server.tickets.TicketError) -> http.Response {
+    let msg = e.message()
+    match e {
+        .Invalid { .. } | .Images { .. } | .NeedReason => arbo.server.ui.api_error(400, "invalid_request", msg),
+        .ImagesNotSaved { .. } => arbo.server.ui.api_error(503, "storage_unavailable", msg),
+        .RefIdInvalid => arbo.server.ui.api_error(422, "ref_id_invalid", msg),
+        .DailyCap => arbo.server.ui.api_error(429, "daily_cap_reached", msg),
+        .Internal { .. } => arbo.server.ui.api_error(500, "internal", "Unexpected failure."),
+    }
+}
+
+priv fn map_form_ui_err(e: FormError) -> http.Response {
+    match e {
+        .Unreadable { message } => arbo.server.ui.Error.into_response(
+            arbo.server.ui.Error.invalid("The request body is not what this form sends: $message"),
+        ),
+        .TooLarge => arbo.server.ui.Error.into_response(.TooLarge),
+        .Ticket(te) => map_ticket_ui_err(te),
+    }
+}
+
+priv fn map_form_api_err(e: FormError) -> http.Response {
+    match e {
+        .Unreadable { .. } => arbo.server.ui.api_error(
+            400,
+            "invalid_request",
+            "Body must be JSON, or multipart/form-data with images, with ref_id, title and description.",
+        ),
+        .TooLarge => arbo.server.ui.api_error(
+            413,
+            "too_large",
+            "The request body is over 128 KiB of text, or over 16 MB with images.",
+        ),
+        .Ticket(te) => map_ticket_api_err(te),
+    }
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn find_public_project(slug_opt: Option<str>) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    match arbo.server.projects.find_public(slug)? {
+        .Some(p) => .Ok(p),
+        .None => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+    }
+}
+
+priv fn to_new_ticket(f: arbo.server.multipart.TextFields, images: Vec<i64>) -> arbo.server.tickets.NewTicket {
+    let page_url: Option<str> = match f.page_url {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+    arbo.server.tickets.NewTicket {
+        title: f.title.clone(),
+        description: f.description.clone(),
+        page_url,
+        images: images.clone(),
+    }
+}
+
+priv fn parse_json_text_fields(body: [u8]) -> Result<arbo.server.multipart.TextFields, FormError> {
+    if body.len() > arbo.server.state.MAX_BODY_BYTES {
+        return .Err(.TooLarge)
+    }
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Unreadable { message: "invalid JSON body" }),
+    }
+    let ref_id = match arbo.server.ui.json_str_or(c, "ref_id", "") { .Ok(v) => v, .Err(_) => return .Err(.Unreadable { message: "invalid ref_id" }) }
+    let title = match arbo.server.ui.json_str_or(c, "title", "") { .Ok(v) => v, .Err(_) => return .Err(.Unreadable { message: "invalid title" }) }
+    let description = match arbo.server.ui.json_str_or(c, "description", "") { .Ok(v) => v, .Err(_) => return .Err(.Unreadable { message: "invalid description" }) }
+    let stage = match arbo.server.ui.json_str_or(c, "stage", "") { .Ok(v) => v, .Err(_) => return .Err(.Unreadable { message: "invalid stage" }) }
+    let page_url_opt = c.get_field("page_url") catch {
+        std.json.Bad { .. } => return .Err(.Unreadable { message: "invalid page_url" }),
+    }
+    let page_url: Option<str> = match page_url_opt {
+        .Some(v) => {
+            let k = v.kind() catch { std.json.Bad { .. } => return .Err(.Unreadable { message: "invalid page_url" }) }
+            if k is .Null {
+                .None
+            } else {
+                let s = v.as_str() catch { std.json.Bad { .. } => return .Err(.Unreadable { message: "invalid page_url" }) }
+                .Some(s)
+            }
+        }
+        .None => .None,
+    }
+    .Ok(arbo.server.multipart.TextFields {
+        ref_id,
+        title,
+        description,
+        page_url,
+        stage,
+    })
+}
+
+priv fn read_ticket_form(
+    req: http.Request,
+    is_reporter: bool,
+    only_project: Option<i64>,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<ParsedForm, FormError> needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let ct = req.header("content-type") ?? ""
+    if !arbo.server.multipart.is_multipart_content_type(ct) {
+        let fields = match parse_json_text_fields(req.body_bytes()) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(ParsedForm { fields, image_ids: [] })
+    }
+    let gate_err: Option<arbo.server.tickets.TicketError> = .None
+    let gate_sql_err: Option<sql.Error> = .None
+    let gate_ref_id: Option<i64> = .None
+    let parsed = arbo.server.multipart.parse_gated(
+        ct,
+        req.body_bytes(),
+        |fields: arbo.server.multipart.TextFields| -> bool {
+            let t = to_new_ticket(fields, [])
+            if is_reporter {
+                let checked: Result<Result<i64, arbo.server.tickets.TicketError>, sql.Error> = try {
+                    .Ok(arbo.server.tickets.check_report(only_project, fields.ref_id, t, now)?)
+                } catch {
+                    se => .Err(se),
+                }
+                match checked {
+                    .Ok(.Ok(rid)) => {
+                        gate_ref_id = .Some(rid)
+                        true
+                    }
+                    .Ok(.Err(e)) => {
+                        gate_err = .Some(e)
+                        false
+                    }
+                    .Err(se) => {
+                        gate_sql_err = .Some(se)
+                        false
+                    }
+                }
+            } else {
+                match arbo.server.tickets.check_filing(fields.stage, t) {
+                    .Ok(()) => true,
+                    .Err(e) => {
+                        gate_err = .Some(e)
+                        false
+                    }
+                }
+            }
+        },
+    )
+    let form = match parsed {
+        .Ok(f) => f,
+        .Err(.GateRefused) => {
+            if gate_sql_err is .Some(se) {
+                fail se
+            }
+            return .Err(.Ticket(gate_err ?? .RefIdInvalid))
+        }
+        .Err(.FieldTooLarge) => return .Err(.TooLarge),
+        .Err(.TooLarge) => return .Err(.TooLarge),
+        .Err(.Images { message }) => return .Err(.Ticket(.Images { message })),
+        .Err(.Unreadable { message }) => return .Err(.Unreadable { message }),
+    }
+    let image_ids: Vec<i64> = Vec.with_capacity(form.images.len())
+    if !form.images.is_empty() {
+        let ref_for_turn: Option<i64> = if is_reporter {
+            match gate_ref_id {
+                .Some(rid) => .Some(rid),
+                .None => match arbo.server.tickets.check_report(only_project, form.fields.ref_id, to_new_ticket(form.fields, []), now)? {
+                    .Ok(rid) => .Some(rid),
+                    .Err(e) => return .Err(.Ticket(e)),
+                },
+            }
+        } else {
+            .None
+        }
+        let held_ref: Option<i64> = .None
+        if ref_for_turn is .Some(rid) {
+            if !state.image_turns.start(rid) {
+                return .Err(.Ticket(.Images {
+                    message: "Another report with this ref ID is still sending its images, so try again in a moment.",
+                }))
+            }
+            held_ref = .Some(rid)
+        }
+        let upload_res: Result<(), FormError> = try {
+            for i in 0..form.images.len() {
+                match arbo.server.tickets.images.add(ref_for_turn, form.images[i].view_of(), now)? {
+                    .Ok(id) => image_ids.push(id),
+                    .Err(.Refused { message }) => return .Err(.Ticket(.Images { message })),
+                    .Err(.NotSaved { message }) => return .Err(.Ticket(.ImagesNotSaved { message })),
+                    .Err(.DailyCap) => return .Err(.Ticket(.DailyCap)),
+                    .Err(.Internal { message }) => return .Err(.Ticket(.Internal { message })),
+                }
+            }
+            .Ok(())
+        } catch {
+            err => {
+                if held_ref is .Some(rid) {
+                    state.image_turns.finish(rid)
+                }
+                fail err
+            }
+        }
+        if held_ref is .Some(rid) {
+            state.image_turns.finish(rid)
+        }
+        if upload_res is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(ParsedForm {
+        fields: form.fields,
+        image_ids,
+    })
+}
+
+priv fn stage_map(rows: [(str, i64)], include_triage: bool) -> std.Map<str, i64> {
+    let m: std.Map<str, i64> = std.Map.new()
+    for i in 0..arbo.server.tickets.STAGES.len() {
+        let s = arbo.server.tickets.STAGES[i]
+        if !include_triage && s == "triage" {
+            continue
+        }
+        let n: i64 = 0
+        for j in 0..rows.len() {
+            if rows[j].0 == s {
+                n = rows[j].1
+                break
+            }
+        }
+        m.insert(s.clone(), n)
+    }
+    m
+}
+
+priv fn stage_total(project_id: i64, stage: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.tickets.stage_counts(project_id)?
+    for i in 0..rows.len() {
+        if rows[i].0 == stage {
+            return rows[i].1
+        }
+    }
+    0
+}
+
+priv fn valid_stage_param(raw: Option<str>) -> Result<Option<str>, http.Response> {
+    let .Some(s) = raw else {
+        return .Ok(.None)
+    }
+    for i in 0..arbo.server.tickets.STAGES.len() {
+        if arbo.server.tickets.STAGES[i] == s {
+            return .Ok(.Some(arbo.server.tickets.STAGES[i]))
+        }
+    }
+    .Err(arbo.server.ui.Error.into_response(.NotFound))
+}
+
+priv fn page_param(req: http.Request) -> i64 {
+    let raw = arbo.server.ui.query_param(req, "page") ?? "1"
+    let v = std.num.parse_i64(std.text.trim(raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64,
+    }
+    if v < 1 { 1i64 } else { v }
+}
+
+priv fn parse_single_use_optional(body: [u8]) -> Result<bool, http.Response> {
+    let raw_text = std.bytes.to_str(body) catch {
+        std.Malformed { .. } => {
+            return .Err(arbo.server.ui.api_error(400, "invalid_request", "Body must be JSON like {\"single_use\": true}."))
+        }
+    }
+    let text = std.text.trim(raw_text)
+    if text.is_empty() || text == "null" {
+        return .Ok(false)
+    }
+    let trimmed = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(trimmed.view_of())
+    let is_obj = (try { c.kind()? is .Object } catch { std.json.Bad { .. } => false })
+    if !is_obj {
+        return .Err(arbo.server.ui.api_error(400, "invalid_request", "Body must be JSON like {\"single_use\": true}."))
+    }
+    let su = c.bool_or("single_use", false) catch {
+        std.json.Bad { .. } => {
+            return .Err(arbo.server.ui.api_error(400, "invalid_request", "Body must be JSON like {\"single_use\": true}."))
+        }
+    }
+    .Ok(su)
+}
+
+priv fn handle_v1_issue_ref(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let api = match arbo.server.auth.api_project(req, path, state, now) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if api.scope is .Read {
+        return arbo.server.ui.api_error(403, "forbidden", "A read-only key cannot issue ref IDs.")
+    }
+    let single_use = match parse_single_use_optional(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let (ref_id, created_at) = try {
+        arbo.server.tickets.issue_ref_id(api.project.id, single_use, now)?
+    } catch {
+        arbo.server.tickets.TicketError.Internal { message } => {
+            return map_ticket_api_err(.Internal { message })
+        }
+        arbo.server.tickets.TicketError.Invalid { .. }
+            | arbo.server.tickets.TicketError.RefIdInvalid
+            | arbo.server.tickets.TicketError.DailyCap
+            | arbo.server.tickets.TicketError.NeedReason
+            | arbo.server.tickets.TicketError.Images { .. }
+            | arbo.server.tickets.TicketError.ImagesNotSaved { .. } => {
+            return map_ticket_api_err(.Internal { message: "failed to issue ref ID" })
+        }
+        err => fail err,
+    }
+    arbo.server.ui.created_json(std.json.encode(RefIdCreatedView { ref_id, single_use, created_at }))
+}
+
+priv fn handle_v1_submit(
+    req: http.Request,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let form = match read_ticket_form(req, true, .None, state, now)? {
+        .Ok(f) => f,
+        .Err(e) => return cors(map_form_api_err(e)),
+    }
+    let ticket = to_new_ticket(form.fields, form.image_ids)
+    match arbo.server.tickets.submit(state.config.base_url, .None, form.fields.ref_id, ticket, now)? {
+        .Ok(c) => {
+            arbo.server.notify.bump_outbox_due(state, now)
+            cors(arbo.server.ui.created_json(std.json.encode(V1SubmittedView {
+                number: c.number,
+                stage: "triage",
+                created_at: c.created_at,
+            })))
+        }
+        .Err(e) => cors(map_ticket_api_err(e)),
+    }
+}
+
+priv fn handle_v1_mine(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(ref_id) = req.header("x-ref-id") else {
+        return cors(arbo.server.ui.api_error(401, "unauthorized", "Send the ref ID in the X-Ref-Id header."))
+    }
+    if ref_id.is_empty() {
+        return cors(arbo.server.ui.api_error(401, "unauthorized", "Send the ref ID in the X-Ref-Id header."))
+    }
+    match arbo.server.tickets.mine(ref_id, .None)? {
+        .Ok(list) => cors(arbo.server.ui.data_json(200, std.json.encode(list))),
+        .Err(e) => cors(map_ticket_api_err(e)),
+    }
+}
+
+priv fn handle_public_board(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = match find_public_project(req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    // Match Monita public.rs: public ticket board is controlled by `pages.known_issues`.
+    if !p.pages.known_issues {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let stage_opt = match valid_stage_param(arbo.server.ui.query_param(req, "stage")) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if stage_opt is .Some(stage) {
+        if stage == "triage" {
+            return arbo.server.ui.Error.into_response(.NotFound)
+        }
+        let page = page_param(req)
+        let tickets = arbo.server.tickets.public_column(p.id, stage, page)?
+        let total = stage_total(p.id, stage)?
+        let body = PublicColumnPageView {
+            tickets,
+            page,
+            total,
+            page_size: arbo.core.caps.TICKETS_PER_COLUMN,
+        }
+        return arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(body)))
+    }
+    let (raw_tickets, rows) = arbo.server.tickets.public_board(p.id)?
+    let tickets: Vec<arbo.server.tickets.store.PublicTicket> = Vec.with_capacity(raw_tickets.len())
+    for i in 0..raw_tickets.len() {
+        if raw_tickets[i].stage != "triage" {
+            tickets.push(raw_tickets[i].clone())
+        }
+    }
+    let counts = stage_map(rows.view_of(), false)
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(PublicBoardView { tickets, counts })))
+}
+
+priv fn handle_public_report(
+    req: http.Request,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let p = match find_public_project(req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if !p.pages.report {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let form = match read_ticket_form(req, true, .Some(p.id), state, now)? {
+        .Ok(f) => f,
+        .Err(e) => return map_form_ui_err(e),
+    }
+    let ticket = to_new_ticket(form.fields, form.image_ids)
+    match arbo.server.tickets.submit(state.config.base_url, .Some(p.id), form.fields.ref_id, ticket, now)? {
+        .Ok(c) => {
+            arbo.server.notify.bump_outbox_due(state, now)
+            arbo.server.ui.created_json(std.json.encode(NumberView { number: c.number }))
+        }
+        .Err(e) => map_ticket_ui_err(e),
+    }
+}
+
+priv fn handle_public_mine(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = match find_public_project(req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if !p.pages.report {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let ref_id = match arbo.server.ui.json_str_or(c, "ref_id", "") { .Ok(v) => v, .Err(r) => return r }
+    match arbo.server.tickets.mine(ref_id, .Some(p.id))? {
+        .Ok(tickets) => arbo.server.ui.data_json(200, std.json.encode(MineView { tickets })),
+        .Err(e) => map_ticket_ui_err(e),
+    }
+}
+
+priv fn handle_board(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let stage_opt = match valid_stage_param(arbo.server.ui.query_param(req, "stage")) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if stage_opt is .Some(stage) {
+        let page = page_param(req)
+        let tickets = arbo.server.tickets.column(p.id, stage, page)?
+        let total = stage_total(p.id, stage)?
+        return arbo.server.ui.data_json(200, std.json.encode(ColumnPageView {
+            tickets,
+            page,
+            total,
+            page_size: arbo.core.caps.TICKETS_PER_COLUMN,
+        }))
+    }
+    let (tickets, rows) = arbo.server.tickets.board(p.id)?
+    let counts = stage_map(rows.view_of(), true)
+    arbo.server.ui.data_json(200, std.json.encode(BoardView { tickets, counts }))
+}
+
+priv fn handle_file(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let form = match read_ticket_form(req, false, .None, state, now)? {
+        .Ok(f) => f,
+        .Err(e) => return map_form_ui_err(e),
+    }
+    let raw_ticket = to_new_ticket(form.fields, form.image_ids)
+    let ticket = arbo.server.tickets.NewTicket {
+        page_url: .None,
+        ..raw_ticket
+    }
+    match arbo.server.tickets.file(p.id, user.id, form.fields.stage, ticket, now)? {
+        .Ok(number) => arbo.server.ui.created_json(std.json.encode(NumberView { number })),
+        .Err(e) => map_ticket_ui_err(e),
+    }
+}
+
+priv fn handle_detail(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let .Some(number) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(t) = arbo.server.tickets.find(p.id, number)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let images = arbo.server.tickets.images.list(p.id, number)?
+    arbo.server.ui.data_json(200, std.json.encode(DetailView {
+        number: t.number,
+        title: t.title,
+        public_title: t.public_title,
+        description: t.description,
+        page_url: t.page_url,
+        stage: t.stage,
+        close_reason: t.close_reason,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+        ref_revoked: t.ref_revoked,
+        filed_by: t.filed_by,
+        ref_tail: t.ref_tail,
+        ref_issued_at: t.ref_issued_at,
+        image_count: t.image_count,
+        images,
+    }))
+}
+
+priv fn handle_image(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let .Some(number) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(2)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let loaded = try {
+        arbo.server.tickets.images.open(p.id, number, id)?
+    } catch {
+        arbo.server.storage.Error.InvalidKey
+            | arbo.server.storage.Error.NotConfigured { .. }
+            | arbo.server.storage.Error.Io { .. }
+            | arbo.server.storage.Error.S3 { .. } => return internal_err(),
+        err => fail err,
+    }
+    let .Some((mime, bytes)) = loaded else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let ext = if mime == "image/jpeg" {
+        "jpeg"
+    } else if mime == "image/webp" {
+        "webp"
+    } else {
+        "png"
+    }
+    http.Response {
+        status: 200,
+        content_type: mime,
+        headers: "",
+        body: .Bytes(move bytes),
+    }
+        .with_header("Content-Security-Policy", IMAGE_CSP)
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Content-Disposition", "inline; filename=\"ticket-$number-$id.$ext\"")
+}
+
+priv fn handle_stage(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let .Some(number) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let stage = match arbo.server.ui.json_str_or(c, "stage", "") { .Ok(v) => v, .Err(r) => return r }
+    let reason_raw = match arbo.server.ui.json_str_or(c, "close_reason", "") { .Ok(v) => v, .Err(r) => return r }
+    let reason_opt: Option<str> = if std.text.trim(reason_raw).is_empty() { .None } else { .Some(std.text.trim(reason_raw)) }
+    match arbo.server.tickets.move_stage(state.config.base_url, p.id, number, stage, reason_opt, now)? {
+        .Ok(true) => {
+            arbo.server.notify.bump_outbox_due(state, now)
+            http.Response.no_content()
+        }
+        .Ok(false) => arbo.server.ui.Error.into_response(.NotFound),
+        .Err(e) => map_ticket_ui_err(e),
+    }
+}
+
+priv fn handle_public_title(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let .Some(number) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let public_title = match arbo.server.ui.json_str_or(c, "public_title", "") { .Ok(v) => v, .Err(r) => return r }
+    match arbo.server.tickets.set_public_title(p.id, number, public_title, now)? {
+        .Ok(true) => http.Response.no_content(),
+        .Ok(false) => arbo.server.ui.Error.into_response(.NotFound),
+        .Err(e) => map_ticket_ui_err(e),
+    }
+}
+
+priv fn handle_revoke_ref(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let .Some(number) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.tickets.revoke_ref(p.id, number, now)? {
+        http.Response.no_content()
+    } else {
+        arbo.server.ui.Error.into_response(.NotFound)
+    }
+}
+
+priv fn handle_ui_issue_ref(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let single_use = match arbo.server.ui.json_bool_or(c, "single_use", false) { .Ok(v) => v, .Err(r) => return r }
+    let (ref_id, created_at) = try {
+        arbo.server.tickets.issue_ref_id(p.id, single_use, now)?
+    } catch {
+        arbo.server.tickets.TicketError.Internal { message } => {
+            return map_ticket_ui_err(.Internal { message })
+        }
+        arbo.server.tickets.TicketError.Invalid { .. }
+            | arbo.server.tickets.TicketError.RefIdInvalid
+            | arbo.server.tickets.TicketError.DailyCap
+            | arbo.server.tickets.TicketError.NeedReason
+            | arbo.server.tickets.TicketError.Images { .. }
+            | arbo.server.tickets.TicketError.ImagesNotSaved { .. } => return internal_err(),
+        err => fail err,
+    }
+    arbo.server.ui.created_json(std.json.encode(RefIdCreatedView { ref_id, single_use, created_at }))
+}
+
+/// Registers all ticket, ref ID, public board, and image routes (`710..725`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/api/v1/ref-ids", R_V1_REF_IDS)?
+    b.add(.Post, "/api/v1/tickets", R_V1_SUBMIT)?
+    b.add(.Options, "/api/v1/tickets", R_V1_SUBMIT_OPT)?
+    b.add(.Get, "/api/v1/tickets/mine", R_V1_MINE)?
+    b.add(.Options, "/api/v1/tickets/mine", R_V1_MINE_OPT)?
+
+    b.add(.Get, "/api/ui/public/{slug}/tickets", R_PUBLIC_BOARD)?
+    b.add(.Post, "/api/ui/public/{slug}/report", R_PUBLIC_REPORT)?
+    b.add(.Post, "/api/ui/public/{slug}/mine", R_PUBLIC_MINE)?
+
+    b.add(.Get, "/api/ui/projects/{slug}/tickets", R_BOARD)?
+    b.add(.Post, "/api/ui/projects/{slug}/tickets", R_FILE)?
+    b.add(.Get, "/api/ui/projects/{slug}/tickets/{number}", R_DETAIL)?
+    b.add(.Get, "/api/ui/projects/{slug}/tickets/{number}/images/{id}", R_IMAGE)?
+    b.add(.Put, "/api/ui/projects/{slug}/tickets/{number}/stage", R_STAGE)?
+    b.add(.Put, "/api/ui/projects/{slug}/tickets/{number}/public-title", R_PUBLIC_TITLE)?
+    b.add(.Post, "/api/ui/projects/{slug}/tickets/{number}/revoke-ref", R_REVOKE_REF)?
+    b.add(.Post, "/api/ui/projects/{slug}/ref-ids", R_REF_IDS)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    if rid == R_V1_REF_IDS {
+        .Some(handle_v1_issue_ref(req, path, state, now)?)
+    } else if rid == R_V1_SUBMIT {
+        .Some(handle_v1_submit(req, state, now)?)
+    } else if rid == R_V1_SUBMIT_OPT || rid == R_V1_MINE_OPT {
+        .Some(cors(http.Response.no_content()))
+    } else if rid == R_V1_MINE {
+        .Some(handle_v1_mine(req)?)
+    } else if rid == R_PUBLIC_BOARD {
+        .Some(handle_public_board(req)?)
+    } else if rid == R_PUBLIC_REPORT {
+        .Some(handle_public_report(req, state, now)?)
+    } else if rid == R_PUBLIC_MINE {
+        .Some(handle_public_mine(req)?)
+    } else if rid == R_BOARD {
+        .Some(handle_board(req, path, state, now)?)
+    } else if rid == R_FILE {
+        .Some(handle_file(req, path, state, now)?)
+    } else if rid == R_DETAIL {
+        .Some(handle_detail(req, path, state, now)?)
+    } else if rid == R_IMAGE {
+        .Some(handle_image(req, path, state, now)?)
+    } else if rid == R_STAGE {
+        .Some(handle_stage(req, path, state, now)?)
+    } else if rid == R_PUBLIC_TITLE {
+        .Some(handle_public_title(req, path, state, now)?)
+    } else if rid == R_REVOKE_REF {
+        .Some(handle_revoke_ref(req, path, state, now)?)
+    } else if rid == R_REF_IDS {
+        .Some(handle_ui_issue_ref(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched ticket, ref ID, public board, and image routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

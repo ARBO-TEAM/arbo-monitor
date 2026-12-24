@@ -1,0 +1,333 @@
+namespace arbo.server.maintenance.store
+
+/// Raw `maintenance_windows` row projection.
+@derive(sql.Row)
+pub struct RawWindowRow {
+    pub id: i64
+    pub title: str
+    pub message: str
+    pub starts_at: i64
+    pub ends_at: i64
+}
+
+/// Raw `(starts_at, ends_at)` projection for state checks.
+@derive(Copy, sql.Row)
+pub struct RawTimesRow {
+    pub starts_at: i64
+    pub ends_at: i64
+}
+
+/// Raw `maintenance_items` row joined with its owning window id.
+@derive(sql.Row)
+pub struct RawWindowItemRow {
+    pub window_id: i64
+    pub source_kind: str
+    pub source_id: i64
+}
+
+/// Raw maintenance chart span `(starts_at, ends_at, title)`.
+@derive(sql.Row)
+pub struct RawSpanRow {
+    pub starts_at: i64
+    pub ends_at: i64
+    pub title: str
+}
+
+/// Page filter parameters matching `maintenance.Filter`.
+@derive(Eq, Show)
+pub struct PageParams {
+    pub project_id: i64
+    pub q: str
+    pub state: str
+    pub now: i64
+    pub from: Option<i64>
+    pub to: Option<i64>
+    pub oldest: bool
+    pub limit: i64
+    pub offset: i64
+}
+
+/// Bound values for inserting a maintenance window inside `tx`.
+@derive(Eq, Show)
+pub struct NewWindowRow {
+    pub project_id: i64
+    pub title: str
+    pub message: str
+    pub starts_at: i64
+    pub ends_at: i64
+    pub now: i64
+}
+
+/// Bound values for updating a maintenance window inside `tx`.
+@derive(Eq, Show)
+pub struct UpdateWindowRow {
+    pub id: i64
+    pub title: str
+    pub message: str
+    pub starts_at: i64
+    pub ends_at: i64
+}
+
+priv fn int_csv(ids: [i64]) -> str {
+    let out = std.text.with_capacity(ids.len() * 6)
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        std.text.push_i64(mut out, ids[i])
+    }
+    out
+}
+
+priv fn search_term(q: str) -> str {
+    let lowered = std.text.lower(std.text.trim(q))
+    arbo.core.token.prefix_of(lowered, 100)
+}
+
+/// Inserts a maintenance window and its covered `(source_kind, source_id)` items inside `tx`.
+pub fn insert_tx(
+    mut tx: sql.Tx,
+    row: NewWindowRow,
+    items: [(str, i64)],
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let title = row.title
+    let message = row.message
+    let starts_at = row.starts_at
+    let ends_at = row.ends_at
+    let now = row.now
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO maintenance_windows (project_id, title, message, starts_at, ends_at, created_at)
+        VALUES ($project_id, $title, $message, $starts_at, $ends_at, $now)
+        RETURNING id
+    """)?
+    for i in 0..items.len() {
+        let it = items[i]
+        let sk = it.0
+        let sid = it.1
+        let _ = tx.exec(sql"""
+            INSERT INTO maintenance_items (window_id, source_kind, source_id)
+            VALUES ($id, $sk, $sid)
+        """)?
+    }
+    id
+}
+
+/// Updates a window's fields and replaces its items when `items` is `Some`.
+pub fn update_tx(
+    mut tx: sql.Tx,
+    row: UpdateWindowRow,
+    items: Option<[(str, i64)]>,
+) needs { sql.Db } fails { sql.Error } {
+    let id = row.id
+    let title = row.title
+    let message = row.message
+    let starts_at = row.starts_at
+    let ends_at = row.ends_at
+    let _ = tx.exec(sql"""
+        UPDATE maintenance_windows
+        SET title = $title, message = $message, starts_at = $starts_at, ends_at = $ends_at
+        WHERE id = $id
+    """)?
+    if items is .Some(list) {
+        let _ = tx.exec(sql"DELETE FROM maintenance_items WHERE window_id = $id")?
+        for i in 0..list.len() {
+            let it = list[i]
+            let sk = it.0
+            let sid = it.1
+            let _ = tx.exec(sql"""
+                INSERT INTO maintenance_items (window_id, source_kind, source_id)
+                VALUES ($id, $sk, $sid)
+            """)?
+        }
+    }
+}
+
+/// Counts windows not yet ended (`ends_at > now`) for `project_id`.
+pub fn open_count(project_id: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) FROM maintenance_windows WHERE project_id = $project_id AND ends_at > $now
+    """.scalar<i64>()?
+}
+
+/// Counts windows not yet ended (`ends_at > now`) for `project_id` inside `tx`.
+pub fn open_count_tx(mut tx: sql.Tx, project_id: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM maintenance_windows WHERE project_id = $project_id AND ends_at > $now
+    """)?
+}
+
+/// Reads `(starts_at, ends_at)` for a window scoped to `project_id`.
+pub fn times(project_id: i64, id: i64) -> Option<RawTimesRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT starts_at, ends_at FROM maintenance_windows WHERE id = $id AND project_id = $project_id
+    """.query_opt<RawTimesRow>()?
+}
+
+/// Reads `(starts_at, ends_at)` for a window scoped to `project_id` inside `tx`.
+pub fn times_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> Option<RawTimesRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawTimesRow>(sql"""
+        SELECT starts_at, ends_at FROM maintenance_windows WHERE id = $id AND project_id = $project_id
+    """)?
+}
+
+/// Deletes window `id` (cascades to `maintenance_items`).
+pub fn delete_tx(mut tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM maintenance_windows WHERE id = $id")?
+}
+
+/// Updates `ends_at` to `at` for window `id` inside `tx`.
+pub fn set_end_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE maintenance_windows SET ends_at = $at WHERE id = $id")?
+}
+
+/// Counts windows matching the filter parameters.
+pub fn count(p: PageParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    let project_id = p.project_id
+    let q = search_term(p.q)
+    let state = p.state
+    let now = p.now
+    let from = p.from
+    let to = p.to
+    sql"""
+        SELECT count(*)
+        FROM maintenance_windows
+        WHERE project_id = $project_id
+          AND ($q = '' OR instr(lower(title), $q) > 0)
+          AND ($state = ''
+               OR ($state = 'scheduled' AND starts_at > $now)
+               OR ($state = 'active' AND starts_at <= $now AND ends_at > $now)
+               OR ($state = 'ended' AND ends_at <= $now))
+          AND ($from IS NULL OR ends_at > $from)
+          AND ($to IS NULL OR starts_at < $to)
+    """.scalar<i64>()?
+}
+
+/// Reads one page of windows matching `p`.
+pub fn page(p: PageParams) -> Vec<RawWindowRow> needs { sql.Db } fails { sql.Error } {
+    let project_id = p.project_id
+    let q = search_term(p.q)
+    let state = p.state
+    let now = p.now
+    let from = p.from
+    let to = p.to
+    let limit = p.limit
+    let offset = p.offset
+    let order = if p.oldest { "starts_at ASC, id ASC" } else { "starts_at DESC, id DESC" }
+    sql"""
+        SELECT id, title, message, starts_at, ends_at
+        FROM maintenance_windows
+        WHERE project_id = $project_id
+          AND ($q = '' OR instr(lower(title), $q) > 0)
+          AND ($state = ''
+               OR ($state = 'scheduled' AND starts_at > $now)
+               OR ($state = 'active' AND starts_at <= $now AND ends_at > $now)
+               OR ($state = 'ended' AND ends_at <= $now))
+          AND ($from IS NULL OR ends_at > $from)
+          AND ($to IS NULL OR starts_at < $to)
+        ORDER BY ${sql.unsafe_raw(order)}
+        LIMIT $limit OFFSET $offset
+    """.query_as<RawWindowRow>()?
+}
+
+/// Reads one window scoped to `project_id`.
+pub fn one(project_id: i64, id: i64) -> Option<RawWindowRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, title, message, starts_at, ends_at
+        FROM maintenance_windows
+        WHERE id = $id AND project_id = $project_id
+    """.query_opt<RawWindowRow>()?
+}
+
+/// Lists active windows (`starts_at <= at < ends_at`) for `project_id`, soonest end first.
+pub fn active(project_id: i64, at: i64) -> Vec<RawWindowRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.OPEN_WINDOWS_PER_PROJECT
+    sql"""
+        SELECT id, title, message, starts_at, ends_at
+        FROM maintenance_windows
+        WHERE project_id = $project_id AND starts_at <= $at AND ends_at > $at
+        ORDER BY ends_at, id
+        LIMIT $cap
+    """.query_as<RawWindowRow>()?
+}
+
+/// Lists active windows (`starts_at <= at < ends_at`) for `project_id` inside `tx`.
+pub fn active_tx(mut tx: sql.Tx, project_id: i64, at: i64) -> Vec<RawWindowRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.OPEN_WINDOWS_PER_PROJECT
+    tx.query_as<RawWindowRow>(sql"""
+        SELECT id, title, message, starts_at, ends_at
+        FROM maintenance_windows
+        WHERE project_id = $project_id AND starts_at <= $at AND ends_at > $at
+        ORDER BY ends_at, id
+        LIMIT $cap
+    """)?
+}
+
+/// Loads `maintenance_items` rows for `window_ids` (bounded by `len * SOURCES_PER_PROJECT`).
+pub fn items_for_windows(window_ids: [i64]) -> Vec<RawWindowItemRow> needs { sql.Db } fails { sql.Error } {
+    if window_ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(window_ids)
+    let limit = std.i64.saturating_mul(window_ids.len().to_i64(), arbo.core.caps.SOURCES_PER_PROJECT)
+    sql"""
+        SELECT window_id, source_kind, source_id
+        FROM maintenance_items
+        WHERE window_id IN (${sql.unsafe_raw(csv)})
+        LIMIT $limit
+    """.query_as<RawWindowItemRow>()?
+}
+
+/// Loads `maintenance_items` rows for `window_ids` inside `tx`.
+pub fn items_for_windows_tx(mut tx: sql.Tx, window_ids: [i64]) -> Vec<RawWindowItemRow> needs { sql.Db } fails { sql.Error } {
+    if window_ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(window_ids)
+    let limit = std.i64.saturating_mul(window_ids.len().to_i64(), arbo.core.caps.SOURCES_PER_PROJECT)
+    tx.query_as<RawWindowItemRow>(sql"""
+        SELECT window_id, source_kind, source_id
+        FROM maintenance_items
+        WHERE window_id IN (${sql.unsafe_raw(csv)})
+        LIMIT $limit
+    """)?
+}
+
+/// Returns the latest `ends_at` among active windows covering `(kind_str, id)` at `at`.
+pub fn covers_tx(
+    mut tx: sql.Tx,
+    kind_str: str,
+    id: i64,
+    at: i64,
+) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"""
+        SELECT max(w.ends_at)
+        FROM maintenance_items i
+        JOIN maintenance_windows w ON w.id = i.window_id
+        WHERE i.source_kind = $kind_str AND i.source_id = $id
+          AND w.starts_at <= $at AND w.ends_at > $at
+    """)?
+}
+
+/// Lists `(starts_at, ends_at, title)` for windows covering `(kind_str, id)` overlapping `[from, to)`.
+pub fn spans(
+    kind_str: str,
+    id: i64,
+    from: i64,
+    to: i64,
+) -> Vec<RawSpanRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SPANS
+    sql"""
+        SELECT w.starts_at, w.ends_at, w.title
+        FROM maintenance_items i
+        JOIN maintenance_windows w ON w.id = i.window_id
+        WHERE i.source_kind = $kind_str AND i.source_id = $id
+          AND w.starts_at < $to AND w.ends_at > $from
+        ORDER BY w.starts_at
+        LIMIT $cap
+    """.query_as<RawSpanRow>()?
+}

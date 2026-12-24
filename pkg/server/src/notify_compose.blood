@@ -1,0 +1,801 @@
+namespace arbo.server.notify.compose
+
+/// Semantic tone driving colour and indicator emoji for chat cards.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Critical
+    Warning
+    Good
+    Info
+}
+
+/// Maps an alert severity string to `Critical` or `Warning`.
+pub fn Tone.of(severity: str) -> Tone {
+    if severity == "critical" {
+        .Critical
+    } else {
+        .Warning
+    }
+}
+
+priv fn tone_mark(t: Tone) -> str {
+    match t {
+        .Critical => "🔴",
+        .Warning => "🟠",
+        .Good => "🟢",
+        .Info => "🔵",
+    }
+}
+
+priv fn tone_colour(t: Tone) -> u32 {
+    match t {
+        .Critical => 0xE5484D,
+        .Warning => 0xF76B15,
+        .Good => 0x30A46C,
+        .Info => 0x0090FF,
+    }
+}
+
+/// Structured alert layout rendered as a Discord embed or Telegram HTML message.
+@derive(Eq, Show)
+pub struct Card {
+    pub tone: Tone
+    pub label: str
+    pub title: str
+    pub project: str
+    pub facts: Vec<(str, str)>
+    pub link_label: str
+}
+
+/// Monitor certificate expiring soon (no incident opened).
+@derive(Eq, Show)
+pub struct CertWarning {
+    pub project_id: i64
+    pub monitor_id: i64
+    pub monitor_name: str
+    pub expires_at: i64
+}
+
+/// Ticket column move metadata (Phase 7 integration).
+@derive(Eq, Show)
+pub struct MovedTicket {
+    pub number: i64
+    pub title: str
+    pub from: str
+    pub to: str
+    pub close_reason: Option<str>
+}
+
+/// Alert rendered once per event and then shaped per delivery channel by `notify.format`.
+@derive(Eq, Show)
+pub struct Composed {
+    pub subject: str
+    pub text: str
+    pub json_body: str
+    pub json_text: str
+    pub severity: str
+    pub link: str
+    pub dedup: str
+    pub resolves: bool
+    pub card: Card
+}
+
+@derive(std.Json)
+priv struct DiscordAllowedMentions {
+    parse: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DiscordField {
+    name: str
+    value: str
+    inline: bool
+}
+
+@derive(std.Json)
+priv struct DiscordEmbed {
+    title: str
+    url: str
+    color: u32
+    fields: Vec<DiscordField>
+}
+
+@derive(std.Json)
+priv struct DiscordPayload {
+    username: str
+    allowed_mentions: DiscordAllowedMentions
+    embeds: Vec<DiscordEmbed>
+}
+
+@derive(std.Json)
+priv struct TelegramPayload {
+    chat_id: str
+    text: str
+    parse_mode: str
+    disable_web_page_preview: bool
+}
+
+@derive(std.Json)
+priv struct OpenedJson {
+    text: str
+    event: str
+    project: str
+    source: str
+    severity: str
+    cause: str
+    incident_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct ResolvedJson {
+    text: str
+    event: str
+    project: str
+    source: str
+    severity: str
+    duration_s: i64
+    incident_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct DownJson {
+    text: str
+    event: str
+    project: str
+    source: str
+    severity: str
+    cause: str
+    source_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct UpJson {
+    text: str
+    event: str
+    project: str
+    source: str
+    severity: str
+    duration_s: i64
+    source_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct CertJson {
+    text: str
+    event: str
+    project: str
+    source: str
+    severity: str
+    expires_at: i64
+    source_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct TicketCreatedJson {
+    text: str
+    event: str
+    project: str
+    ticket_number: i64
+    title: str
+    ticket_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct TicketMovedJson {
+    text: str
+    event: str
+    project: str
+    ticket_number: i64
+    title: str
+    from: str
+    to: str
+    close_reason: Option<str>
+    ticket_url: str
+    at: i64
+}
+
+@derive(std.Json)
+priv struct TestJson {
+    text: str
+    event: str
+    project: str
+    card: str
+    at: i64
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values.
+pub fn cut_chars(s: str, max_chars: u64) -> str {
+    let out = std.text.with_capacity(if s.len() < max_chars * 4 { s.len() } else { max_chars * 4 })
+    let count: u64 = 0
+    for c: u32 in s.chars() {
+        if count >= max_chars {
+            break
+        }
+        if std.text.Char.check(c) is .Some(ch) {
+            out.push_char(ch)
+        }
+        count += 1
+    }
+    out
+}
+
+priv fn replace_char_with(s: str, target: u8, repl: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push(repl)
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// SEC-30: escapes `&`, `<`, and `>` for chat webhook `text` fields so external words cannot
+/// inject Slack-style links or mentions such as `<!channel>`.
+pub fn chat_safe(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' || b == '<' || b == '>' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '&' {
+                out.push("&amp;")
+            } else if b == '<' {
+                out.push("&lt;")
+            } else {
+                out.push("&gt;")
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+priv fn replace_literal(s: str, needle: str, repl: str) -> str {
+    if needle.is_empty() || s.len() < needle.len() {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(s.len())
+    let nlen = needle.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i + nlen <= s.len() {
+        let matches = match std.text.get_view(s, i, i + nlen) {
+            .Some(v) => v == needle,
+            .None => false,
+        }
+        if matches {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push(repl)
+            i = i + nlen
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// Reverses `chat_safe` for plain-text targets (ntfy, PagerDuty); `&amp;` runs last.
+pub fn chat_plain(s: str) -> str {
+    let a = replace_literal(s, "&lt;", "<")
+    let b = replace_literal(a, "&gt;", ">")
+    replace_literal(b, "&amp;", "&")
+}
+
+/// Escapes Markdown link brackets in Discord embed fields so untrusted words cannot hide URLs.
+pub fn discord_no_links(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '[' || b == ']' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '\\' {
+                out.push("\\\\")
+            } else if b == '[' {
+                out.push("\\[")
+            } else {
+                out.push("\\]")
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// Escapes HTML special characters for Telegram `parse_mode: HTML` bodies and href attributes.
+pub fn html_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' || b == '<' || b == '>' || b == '"' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '&' {
+                out.push("&amp;")
+            } else if b == '<' {
+                out.push("&lt;")
+            } else if b == '>' {
+                out.push("&gt;")
+            } else {
+                out.push("&quot;")
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+/// Encodes a Discord webhook JSON payload with mentions disabled and Markdown links neutralized.
+pub fn discord_card_json(card: Card, link: str) -> str {
+    let fields: Vec<DiscordField> = Vec.with_capacity(card.facts.len() + 1)
+    fields.push(DiscordField {
+        name: "Project",
+        value: cut_chars(discord_no_links(card.project), 1024),
+        inline: true,
+    })
+    for i in 0..card.facts.len() {
+        let pair = card.facts[i]
+        let is_inline = std.text.char_count(pair.1) <= 40
+        fields.push(DiscordField {
+            name: pair.0.clone(),
+            value: cut_chars(discord_no_links(pair.1), 1024),
+            inline: is_inline,
+        })
+    }
+    let title = cut_chars("${tone_mark(card.tone)} ${card.label}: ${card.title}", 256)
+    let embed = DiscordEmbed {
+        title,
+        url: link.clone(),
+        color: tone_colour(card.tone),
+        fields,
+    }
+    std.json.encode(DiscordPayload {
+        username: "ARBO",
+        allowed_mentions: DiscordAllowedMentions { parse: [] },
+        embeds: [embed],
+    })
+}
+
+/// Encodes a Telegram `sendMessage` JSON payload in HTML mode with every external word escaped.
+pub fn telegram_card_json(card: Card, link: str, chat: str) -> str {
+    let text = std.text.with_capacity(256)
+    text.push(tone_mark(card.tone))
+    text.push(" <b>")
+    text.push(card.label)
+    text.push(": ")
+    text.push(html_escape(card.title))
+    text.push("</b>\n")
+    text.push(html_escape(card.project))
+    text.push("\n")
+    for i in 0..card.facts.len() {
+        let pair = card.facts[i]
+        text.push("\n<b>")
+        text.push(pair.0)
+        text.push(":</b> ")
+        text.push(html_escape(pair.1))
+    }
+    let escaped_link = html_escape(link)
+    text.push("\n\n")
+    text.push(card.link_label)
+    text.push(": <a href=\"")
+    text.push(escaped_link)
+    text.push("\">")
+    text.push(escaped_link)
+    text.push("</a>")
+    std.json.encode(TelegramPayload {
+        chat_id: chat.clone(),
+        text: cut_chars(text, 4096),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+    })
+}
+
+priv fn severity_word(severity: str) -> str {
+    if severity == "critical" {
+        "Critical"
+    } else {
+        "Warning"
+    }
+}
+
+priv fn kind_word(kind: arbo.core.incidents.SourceKind) -> str {
+    match kind {
+        .Monitor => "monitor",
+        .Heartbeat => "heartbeat",
+    }
+}
+
+priv fn open_source_label(kind: arbo.core.incidents.SourceKind) -> str {
+    match kind {
+        .Monitor => "Open the monitor",
+        .Heartbeat => "Open the heartbeat",
+    }
+}
+
+priv fn source_url(base_url: str, slug: str, kind: arbo.core.incidents.SourceKind, id: i64) -> str {
+    "$base_url/projects/$slug/${kind_word(kind)}s/$id"
+}
+
+/// Applies `chat_safe` to the alert's chat summary line while preserving raw email and JSON fields.
+pub fn chat_text(move c: Composed) -> Composed {
+    let safe = chat_safe(c.json_text)
+    let body = replace_literal(c.json_body, std.json.encode(c.json_text), std.json.encode(safe))
+    Composed {
+        subject: c.subject,
+        text: c.text,
+        json_body: body,
+        json_text: safe,
+        severity: c.severity,
+        link: c.link,
+        dedup: c.dedup,
+        resolves: c.resolves,
+        card: c.card,
+    }
+}
+
+/// Composes subject, email body, JSON webhook body, and chat card for one incident lifecycle event.
+pub fn compose(
+    ev: arbo.server.incidents.Event,
+    project_name: str,
+    project_slug: str,
+    base_url: str,
+    at: i64,
+) -> (str, Composed) {
+    let (severity, raw) = match ev {
+        .Opened { incident_id, title, severity, cause, source_name, .. } => {
+            let url = "$base_url/projects/$project_slug/incidents/$incident_id"
+            let sev = std.text.ascii_upper_str(severity)
+            let line = "[$sev] $project_name / $title: $cause"
+            let safe_line = chat_safe(line)
+            let body = std.json.encode(OpenedJson {
+                text: safe_line.clone(),
+                event: "incident.opened",
+                project: project_slug.clone(),
+                source: source_name.clone(),
+                severity: severity.clone(),
+                cause: cause.clone(),
+                incident_url: url.clone(),
+                at,
+            })
+            (
+                severity.clone(),
+                Composed {
+                    subject: "[$sev] $project_name / $title",
+                    text: "$line\n\nOpen the incident: $url\n",
+                    json_body: body,
+                    json_text: safe_line,
+                    severity: severity.clone(),
+                    link: url,
+                    dedup: "incident-$incident_id",
+                    resolves: false,
+                    card: Card {
+                        tone: Tone.of(severity),
+                        label: severity_word(severity),
+                        title: title.clone(),
+                        project: project_name.clone(),
+                        facts: [("Cause", cause.clone())],
+                        link_label: "Open the incident",
+                    },
+                },
+            )
+        }
+        .Resolved { incident_id, severity, duration_s, source_name, ended, .. } => {
+            let url = "$base_url/projects/$project_slug/incidents/$incident_id"
+            let how = match ended {
+                .Recovered => "is up",
+                .Deleted => "was deleted",
+                .ByHand => "was marked resolved by a tech lead",
+                .Planned => "was marked as planned work by a tech lead",
+                .FalseAlarm => "was marked as a false alarm by a tech lead",
+            }
+            let dur = arbo.core.time.duration(duration_s)
+            let line = "[RESOLVED] $project_name / $source_name $how after $dur"
+            let safe_line = chat_safe(line)
+            let body = std.json.encode(ResolvedJson {
+                text: safe_line.clone(),
+                event: "incident.resolved",
+                project: project_slug.clone(),
+                source: source_name.clone(),
+                severity: severity.clone(),
+                duration_s,
+                incident_url: url.clone(),
+                at,
+            })
+            (
+                severity.clone(),
+                Composed {
+                    subject: line.clone(),
+                    text: "$line\n\nTimeline: $url\n",
+                    json_body: body,
+                    json_text: safe_line,
+                    severity: severity.clone(),
+                    link: url,
+                    dedup: "incident-$incident_id",
+                    resolves: true,
+                    card: Card {
+                        tone: .Good,
+                        label: "Resolved",
+                        title: "$source_name $how",
+                        project: project_name.clone(),
+                        facts: [("Down for", dur)],
+                        link_label: "Open the incident",
+                    },
+                },
+            )
+        }
+        .Down { kind, source_id, source_name, title, severity, cause, .. } => {
+            let url = source_url(base_url, project_slug, kind, source_id)
+            let line = "[DOWN] $project_name / $title: $cause"
+            let safe_line = chat_safe(line)
+            let body = std.json.encode(DownJson {
+                text: safe_line.clone(),
+                event: "source.down",
+                project: project_slug.clone(),
+                source: source_name.clone(),
+                severity: severity.clone(),
+                cause: cause.clone(),
+                source_url: url.clone(),
+                at,
+            })
+            (
+                severity.clone(),
+                Composed {
+                    subject: "[DOWN] $project_name / $title",
+                    text: "$line\n\nNo incident was opened, so report one if users should know.\n$url\n",
+                    json_body: body,
+                    json_text: safe_line,
+                    severity: severity.clone(),
+                    link: url,
+                    dedup: "${kind_word(kind)}-$source_id",
+                    resolves: false,
+                    card: Card {
+                        tone: Tone.of(severity),
+                        label: "Down",
+                        title: title.clone(),
+                        project: project_name.clone(),
+                        facts: [("Cause", cause.clone()), ("Incident", "None opened")],
+                        link_label: open_source_label(kind),
+                    },
+                },
+            )
+        }
+        .Up { kind, source_id, source_name, severity, duration_s, .. } => {
+            let url = source_url(base_url, project_slug, kind, source_id)
+            let dur = arbo.core.time.duration(duration_s)
+            let line = "[UP] $project_name / $source_name is up after $dur"
+            let safe_line = chat_safe(line)
+            let body = std.json.encode(UpJson {
+                text: safe_line.clone(),
+                event: "source.up",
+                project: project_slug.clone(),
+                source: source_name.clone(),
+                severity: severity.clone(),
+                duration_s,
+                source_url: url.clone(),
+                at,
+            })
+            (
+                severity.clone(),
+                Composed {
+                    subject: line.clone(),
+                    text: "$line\n\n$url\n",
+                    json_body: body,
+                    json_text: safe_line,
+                    severity: severity.clone(),
+                    link: url,
+                    dedup: "${kind_word(kind)}-$source_id",
+                    resolves: true,
+                    card: Card {
+                        tone: .Good,
+                        label: "Up",
+                        title: "$source_name is up",
+                        project: project_name.clone(),
+                        facts: [("Down for", dur)],
+                        link_label: open_source_label(kind),
+                    },
+                },
+            )
+        }
+    }
+    (severity, raw)
+}
+
+/// Composes a warning alert for a monitor whose HTTPS certificate expires soon or has expired.
+pub fn cert_warning(
+    w: CertWarning,
+    project_name: str,
+    project_slug: str,
+    base_url: str,
+    at: i64,
+) -> Composed {
+    let url = source_url(base_url, project_slug, .Monitor, w.monitor_id)
+    let day = arbo.core.time.day(w.expires_at)
+    let when = if w.expires_at <= at {
+        "expired on $day"
+    } else {
+        let days = std.i64.saturating_sub(w.expires_at, at) / 86_400
+        if days == 0 {
+            "expires today, on $day"
+        } else if days == 1 {
+            "expires in 1 day, on $day"
+        } else {
+            "expires in $days days, on $day"
+        }
+    }
+    let line = "[CERT] $project_name / ${w.monitor_name}: the certificate $when"
+    let safe_line = chat_safe(line)
+    let body = std.json.encode(CertJson {
+        text: safe_line.clone(),
+        event: "certificate.expiring",
+        project: project_slug.clone(),
+        source: w.monitor_name.clone(),
+        severity: "warning",
+        expires_at: w.expires_at,
+        source_url: url.clone(),
+        at,
+    })
+    Composed {
+        subject: line.clone(),
+        text: "$line\n\nRenew it before then. No incident was opened.\n$url\n",
+        json_body: body,
+        json_text: safe_line,
+        severity: "warning",
+        link: url,
+        dedup: "cert:${w.monitor_id}:${w.expires_at}",
+        resolves: false,
+        card: Card {
+            tone: .Warning,
+            label: "Certificate",
+            title: "${w.monitor_name}: the certificate $when",
+            project: project_name.clone(),
+            facts: [],
+            link_label: "Open the monitor",
+        },
+    }
+}
+
+priv fn ticket_label(value: str) -> str {
+    if value == "triage" {
+        "Triage"
+    } else if value == "backlog" {
+        "Backlog"
+    } else if value == "in_progress" {
+        "In progress"
+    } else if value == "done" {
+        "Done"
+    } else if value == "fixed" {
+        "Fixed"
+    } else if value == "wont_fix" {
+        "Won't fix"
+    } else if value == "duplicate" {
+        "Duplicate"
+    } else {
+        value.clone()
+    }
+}
+
+/// JSON webhook body for a newly created ticket (Phase 7 integration; tickets send no email).
+pub fn ticket_json(
+    name: str,
+    slug: str,
+    number: i64,
+    title: str,
+    base_url: str,
+    at: i64,
+) -> str {
+    let safe_title = chat_safe(title)
+    std.json.encode(TicketCreatedJson {
+        text: "[TICKET] $name #$number: $safe_title",
+        event: "ticket.created",
+        project: slug.clone(),
+        ticket_number: number,
+        title: title.clone(),
+        ticket_url: "$base_url/projects/$slug/tickets/$number",
+        at,
+    })
+}
+
+/// JSON webhook body for a ticket column move (Phase 7 integration and preview).
+pub fn ticket_moved_json(
+    name: str,
+    slug: str,
+    m: MovedTicket,
+    base_url: str,
+    at: i64,
+) -> str {
+    let to_text = match m.close_reason {
+        .Some(r) => "${ticket_label(m.to)} (${ticket_label(r)})",
+        .None => ticket_label(m.to),
+    }
+    let safe_title = chat_safe(m.title)
+    std.json.encode(TicketMovedJson {
+        text: "[TICKET] $name #${m.number} moved from ${ticket_label(m.from)} to $to_text: $safe_title",
+        event: "ticket.moved",
+        project: slug.clone(),
+        ticket_number: m.number,
+        title: m.title.clone(),
+        from: m.from.clone(),
+        to: m.to.clone(),
+        close_reason: m.close_reason.clone(),
+        ticket_url: "$base_url/projects/$slug/tickets/${m.number}",
+        at,
+    })
+}
+
+/// Input for `test_alert`.
+@derive(Eq, Show)
+pub struct TestAlert {
+    pub name: str
+    pub slug: str
+    pub card_name: str
+    pub base_url: str
+    pub at: i64
+}
+
+/// Composes one alert card's test message.
+pub fn test_alert(t: TestAlert) -> Composed {
+    let link = "${t.base_url}/projects/${t.slug}/settings/alerts"
+    let line = "[TEST] ${t.name}: the alert card \"${t.card_name}\" reaches this channel."
+    let safe_line = chat_safe(line)
+    let body = std.json.encode(TestJson {
+        text: safe_line.clone(),
+        event: "test",
+        project: t.slug.clone(),
+        card: t.card_name.clone(),
+        at: t.at,
+    })
+    Composed {
+        subject: line.clone(),
+        text: "$line\n\n$link\n",
+        json_body: body,
+        json_text: safe_line,
+        severity: "warning",
+        link,
+        dedup: "test",
+        resolves: false,
+        card: Card {
+            tone: .Info,
+            label: "Test",
+            title: "${t.card_name} reaches this chat",
+            project: t.name.clone(),
+            facts: [],
+            link_label: "Open the alert settings",
+        },
+    }
+}

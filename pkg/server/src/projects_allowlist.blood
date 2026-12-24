@@ -1,0 +1,134 @@
+namespace arbo.server.projects.allowlist
+
+@derive(Copy, Eq, Show)
+priv struct Cidr {
+    net: std.sys.IpAddr
+    prefix: u8
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_cidr(entry: str) -> Option<Cidr> {
+    let pair_opt: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(entry, "/")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let (ip_str, prefix_opt) = match pair_opt {
+        .Some(pair) => {
+            if !is_ascii_digits(pair.after) {
+                return .None
+            }
+            let p = std.num.parse_u8(pair.after) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            (pair.before, Option<u8>.Some(p))
+        }
+        .None => (entry.clone(), Option<u8>.None),
+    }
+    let ip = std.sys.IpAddr.parse(ip_str) catch {
+        std.Malformed { .. } => return .None
+    }
+    let max: u8 = match ip {
+        .V4(_) => 32,
+        .V6(_) => 128,
+    }
+    let prefix = prefix_opt ?? max
+    if prefix > max {
+        return .None
+    }
+    .Some(Cidr { net: ip, prefix })
+}
+
+priv fn prefix_matches(net: [u8], ip: [u8], prefix: u8) -> bool {
+    let full = (prefix / 8).to_u64()
+    let rem = (prefix % 8).to_u64()
+    if full > net.len() || full > ip.len() {
+        return false
+    }
+    for i in 0..full {
+        if net[i] != ip[i] {
+            return false
+        }
+    }
+    if rem == 0 {
+        return true
+    }
+    if full >= net.len() || full >= ip.len() {
+        return false
+    }
+    let mask = ((0xFFu16 << (8 - rem).to_u16()) & 0xFFu16).to_u8()
+    (net[full] & mask) == (ip[full] & mask)
+}
+
+priv fn matches_cidr(c: Cidr, ip: std.sys.IpAddr) -> bool {
+    match (c.net, ip) {
+        (.V4(n), .V4(i)) => {
+            let nb = std.sys.Ipv4Addr.octets(n)
+            let ib = std.sys.Ipv4Addr.octets(i)
+            prefix_matches(nb, ib, c.prefix)
+        }
+        (.V6(n), .V6(i)) => {
+            let nb = std.sys.Ipv6Addr.octets(n)
+            let ib = std.sys.Ipv6Addr.octets(i)
+            prefix_matches(nb, ib, c.prefix)
+        }
+        _ => false,
+    }
+}
+
+priv fn split_comma_or_newline(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = std.text.split(raw, "\n")
+    for i in 0..lines.len() {
+        let parts = std.text.split(lines[i], ",")
+        for j in 0..parts.len() {
+            let trimmed = std.text.trim(parts[j])
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+/// Validates and normalizes comma- or newline-separated IPv4/IPv6 addresses and CIDRs.
+/// Returns `.Ok(.None)` for an empty list (allowlist off) or `.Err(first_bad_entry)`.
+pub fn normalize(raw: str) -> Result<Option<str>, str> {
+    let entries = split_comma_or_newline(raw)
+    if entries.is_empty() {
+        return .Ok(.None)
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if parse_cidr(entry) is .None {
+            return .Err(entry.clone())
+        }
+    }
+    .Ok(.Some(std.text.join(entries, ",")))
+}
+
+/// Returns whether `ip` matches any IP or CIDR in the normalized comma-separated `list`.
+pub fn contains(list: str, ip: std.sys.IpAddr) -> bool {
+    let parts = std.text.split(list, ",")
+    for i in 0..parts.len() {
+        let entry = std.text.trim(parts[i])
+        if parse_cidr(entry) is .Some(c) {
+            if matches_cidr(c, ip) {
+                return true
+            }
+        }
+    }
+    false
+}

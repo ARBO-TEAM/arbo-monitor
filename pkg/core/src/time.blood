@@ -1,0 +1,253 @@
+namespace arbo.core.time
+
+priv const SECS_PER_DAY: i64 = 86_400
+priv const SECS_PER_HOUR: i64 = 3_600
+priv const SECS_PER_MIN: i64 = 60
+
+priv fn shift_secs(ts: i64, off: i64) -> i64 {
+    std.i64.saturating_add(ts, std.i64.saturating_mul(off, SECS_PER_MIN))
+}
+
+priv fn unshift_secs(t: i64, off: i64) -> i64 {
+    std.i64.saturating_sub(t, std.i64.saturating_mul(off, SECS_PER_MIN))
+}
+
+priv fn push_two(mut s: str, n: u64) {
+    if n < 10 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, n)
+}
+
+priv fn push_year(mut s: str, y: i64) {
+    if y < 0 {
+        s.push("-")
+    }
+    let mag = std.i64.unsigned_abs(y)
+    if mag < 1000 {
+        s.push("0")
+    }
+    if mag < 100 {
+        s.push("0")
+    }
+    if mag < 10 {
+        s.push("0")
+    }
+    std.text.push_u64(mut s, mag)
+}
+
+priv fn format_date(y: i64, m: u32, d: u32) -> str {
+    let out = std.text.with_capacity(12)
+    push_year(mut out, y)
+    out.push("-")
+    push_two(mut out, m.to_u64())
+    out.push("-")
+    push_two(mut out, d.to_u64())
+    out
+}
+
+/// Fixed UTC offset label: `UTC`, `UTC+7`, `UTC+5:30`, `UTC-3`.
+pub fn zone(off: i64) -> str {
+    if off == 0 {
+        return "UTC"
+    }
+    let sign = if off > 0 { "+" } else { "-" }
+    let mag = std.i64.unsigned_abs(off)
+    let h = mag / 60
+    let m = mag % 60
+    if m == 0 {
+        return "UTC$sign$h"
+    }
+    let out = "UTC$sign$h:"
+    push_two(mut out, m)
+    out
+}
+
+/// `2026-10-16 15:00 UTC+7`: time in the offset, with the offset named.
+pub fn stamp(ts: i64, off: i64) -> str {
+    "${local(ts, off)} ${zone(off)}"
+}
+
+/// `2026-10-16 15:00`: time in the offset without its name.
+pub fn local(ts: i64, off: i64) -> str {
+    let t = shift_secs(ts, off)
+    let secs = std.i64.rem_floor(t, SECS_PER_DAY)
+    let h = (secs / SECS_PER_HOUR).to_u64()
+    let m = ((secs % SECS_PER_HOUR) / SECS_PER_MIN).to_u64()
+    let out = day(t)
+    out.push(" ")
+    push_two(mut out, h)
+    out.push(":")
+    push_two(mut out, m)
+    out
+}
+
+/// Unix seconds of the UTC midnight that starts the day of `ts`.
+pub fn day_start(ts: i64) -> i64 {
+    std.i64.saturating_sub(ts, std.i64.rem_floor(ts, SECS_PER_DAY))
+}
+
+/// Unix seconds of the midnight, in the offset, that starts the day of `ts` there.
+pub fn day_start_at(ts: i64, off: i64) -> i64 {
+    unshift_secs(day_start(shift_secs(ts, off)), off)
+}
+
+/// `2026-10-16`: the UTC day a timestamp falls on.
+pub fn day(ts: i64) -> str {
+    let (y, m, d) = civil_from_days(std.i64.div_floor(ts, SECS_PER_DAY))
+    format_date(y, m, d)
+}
+
+/// The day a timestamp falls on in the offset.
+pub fn day_at(ts: i64, off: i64) -> str {
+    day(shift_secs(ts, off))
+}
+
+/// Unix seconds of the midnight, in the offset, that starts the month of `ts` there.
+pub fn month_start_at(ts: i64, off: i64) -> i64 {
+    let local_day = std.i64.div_floor(shift_secs(ts, off), SECS_PER_DAY)
+    let (_, _, d) = civil_from_days(local_day)
+    let first_day = std.i64.saturating_add(std.i64.saturating_sub(local_day, d.to_i64()), 1)
+    unshift_secs(std.i64.saturating_mul(first_day, SECS_PER_DAY), off)
+}
+
+/// Start of the month after the one `start` begins.
+pub fn next_month_at(start: i64, off: i64) -> i64 {
+    month_start_at(std.i64.saturating_add(start, 32 * SECS_PER_DAY), off)
+}
+
+/// Start of the month before the one `start` begins.
+pub fn prev_month_at(start: i64, off: i64) -> i64 {
+    month_start_at(std.i64.saturating_sub(start, SECS_PER_DAY), off)
+}
+
+/// `2026-10`: the month a timestamp falls in, in the offset.
+pub fn month_at(ts: i64, off: i64) -> str {
+    let local_day = std.i64.div_floor(shift_secs(ts, off), SECS_PER_DAY)
+    let (y, m, _) = civil_from_days(local_day)
+    let out = std.text.with_capacity(8)
+    push_year(mut out, y)
+    out.push("-")
+    push_two(mut out, m.to_u64())
+    out
+}
+
+/// `45s`, `6m 18s`, `2h 4m`, `3d 2h`.
+pub fn duration(secs: i64) -> str {
+    let s = if secs > 0 { secs } else { 0 }
+    if s < SECS_PER_MIN {
+        "${s}s"
+    } else if s < SECS_PER_HOUR {
+        "${s / SECS_PER_MIN}m ${s % SECS_PER_MIN}s"
+    } else if s < SECS_PER_DAY {
+        "${s / SECS_PER_HOUR}h ${(s % SECS_PER_HOUR) / SECS_PER_MIN}m"
+    } else {
+        "${s / SECS_PER_DAY}d ${(s % SECS_PER_DAY) / SECS_PER_HOUR}h"
+    }
+}
+
+/// `just now`, `6m ago`, `2h ago`, `3d ago`.
+pub fn ago(ts: i64, now: i64) -> str {
+    let diff = std.i64.saturating_sub(now, ts)
+    let s = if diff > 0 { diff } else { 0 }
+    if s < SECS_PER_MIN {
+        "just now"
+    } else if s < SECS_PER_HOUR {
+        "${s / SECS_PER_MIN}m ago"
+    } else if s < SECS_PER_DAY {
+        "${s / SECS_PER_HOUR}h ago"
+    } else {
+        "${s / SECS_PER_DAY}d ago"
+    }
+}
+
+/// Days since 1970-01-01 using Howard Hinnant's civil-to-days algorithm.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y_adj = std.i64.saturating_sub(y, if m <= 2 { 1 } else { 0 })
+    let era = std.i64.div_floor(y_adj, 400)
+    let yoe = std.i64.rem_floor(y_adj, 400)
+    let m_i = m.to_i64()
+    let m_shift = if m_i > 2 { m_i - 3 } else { m_i + 9 }
+    let doy = std.i64.saturating_sub(
+        std.i64.saturating_add(
+            std.i64.saturating_add(std.i64.saturating_mul(153, m_shift), 2) / 5,
+            d.to_i64(),
+        ),
+        1,
+    )
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    std.i64.saturating_sub(
+        std.i64.saturating_add(std.i64.saturating_mul(era, 146_097), doe),
+        719_468,
+    )
+}
+
+/// Calendar date `(y, m, d)` for days since 1970-01-01 using Howard Hinnant's days-to-civil algorithm.
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z_shift = std.i64.saturating_add(z, 719_468)
+    let era = std.i64.div_floor(z_shift, 146_097)
+    let doe = std.i64.rem_floor(z_shift, 146_097)
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = (doy - (153 * mp + 2) / 5 + 1).to_u32()
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u32()
+    let y = std.i64.saturating_add(
+        std.i64.saturating_add(yoe, std.i64.saturating_mul(era, 400)),
+        if m <= 2 { 1 } else { 0 },
+    )
+    (y, m, d)
+}
+
+/// Unix start of a `YYYY-MM-DD` day on a clock `off` minutes east of UTC, or `None` for any invalid date.
+pub fn parse_day_at(s: str, off: i64) -> Option<i64> {
+    let trimmed = s.trim()
+    let parts = std.text.splitn(trimmed, "-", 3)
+    if parts.len() != 3 {
+        return .None
+    }
+    let y = std.num.parse_i64(parts[0]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let m = std.num.parse_u32(parts[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let d = std.num.parse_u32(parts[2]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let days = days_from_civil(y, m, d)
+    let (ry, rm, rd) = civil_from_days(days)
+    if ry != y || rm != m || rd != d {
+        return .None
+    }
+    let day_secs = std.i64.checked_mul(days, SECS_PER_DAY) catch {
+        std.Overflow { .. } => return .None
+    }
+    let off_secs = std.i64.checked_mul(off, SECS_PER_MIN) catch {
+        std.Overflow { .. } => return .None
+    }
+    let start = std.i64.checked_sub(day_secs, off_secs) catch {
+        std.Overflow { .. } => return .None
+    }
+    .Some(start)
+}
+
+/// Day range from `from` and `to` (`YYYY-MM-DD` at `off` minutes east of UTC): start of first day
+/// and exclusive end of last day. An invalid date leaves that bound open.
+pub fn day_range(from: str, to: str, off: i64) -> (Option<i64>, Option<i64>) {
+    let start = parse_day_at(from, off)
+    let end: Option<i64> = if parse_day_at(to, off) is .Some(d) {
+        .Some(std.i64.saturating_add(d, SECS_PER_DAY))
+    } else {
+        .None
+    }
+    (start, end)
+}
+
+/// UTC-12:00 to UTC+14:00 in quarter-hour steps.
+pub fn valid_offset(min: i64) -> bool {
+    min >= -720 && min <= 840 && min % 15 == 0
+}

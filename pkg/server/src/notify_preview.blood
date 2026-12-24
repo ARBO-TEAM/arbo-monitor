@@ -1,0 +1,108 @@
+namespace arbo.server.notify.preview
+
+@derive(std.Json)
+priv struct EmailPreview {
+    subject: str
+    body: str
+}
+
+priv fn push_preview(
+    mut out: str,
+    first: bool,
+    event: str,
+    label: str,
+    route: str,
+    email: Option<EmailPreview>,
+    webhook_raw: str,
+) {
+    if !first {
+        out.push(",")
+    }
+    out.push("{\"event\":")
+    out.push(std.json.encode(event))
+    out.push(",\"label\":")
+    out.push(std.json.encode(label))
+    out.push(",\"route\":")
+    out.push(std.json.encode(route))
+    out.push(",\"email\":")
+    match email {
+        .Some(e) => out.push(std.json.encode(e)),
+        .None => out.push("null"),
+    }
+    out.push(",\"webhook\":")
+    out.push(webhook_raw)
+    out.push("}")
+}
+
+/// Builds sample alerts for every event kind using the real compose functions.
+pub fn previews_json(name: str, slug: str, base_url: str, at: i64) -> str {
+    let opened = arbo.server.incidents.Event.Opened {
+        incident_id: 42,
+        project_id: 0,
+        source_name: "Checkout API",
+        title: "Checkout API is down",
+        severity: "critical",
+        cause: "HTTP 503 on 2 checks in a row",
+    }
+    let resolved = arbo.server.incidents.Event.Resolved {
+        incident_id: 42,
+        project_id: 0,
+        source_name: "Checkout API",
+        severity: "critical",
+        duration_s: 754,
+        ended: .Recovered,
+    }
+    let (_, op) = arbo.server.notify.compose.compose(opened, name, slug, base_url, at)
+    let (_, rs) = arbo.server.notify.compose.compose(resolved, name, slug, base_url, at)
+    let cert = arbo.server.notify.compose.cert_warning(
+        arbo.server.notify.compose.CertWarning {
+            project_id: 0,
+            monitor_id: 7,
+            monitor_name: "Storefront",
+            expires_at: std.i64.saturating_add(at, 12 * 86_400 + 3600),
+        },
+        name,
+        slug,
+        base_url,
+        at,
+    )
+    let ticket_created = arbo.server.notify.compose.ticket_json(
+        name,
+        slug,
+        17,
+        "Export to Excel drops the last row",
+        base_url,
+        at,
+    )
+    let ticket_moved = arbo.server.notify.compose.ticket_moved_json(
+        name,
+        slug,
+        arbo.server.notify.compose.MovedTicket {
+            number: 17,
+            title: "Export to Excel drops the last row",
+            from: "in_progress",
+            to: "done",
+            close_reason: .Some("fixed"),
+        },
+        base_url,
+        at,
+    )
+    let test_msg = arbo.server.notify.compose.test_alert(arbo.server.notify.compose.TestAlert {
+        name: name.clone(),
+        slug: slug.clone(),
+        card_name: "Owner email",
+        base_url: base_url.clone(),
+        at,
+    })
+
+    let out = std.text.with_capacity(2048)
+    out.push("[")
+    push_preview(mut out, true, "incident.opened", "Incident opened", "critical", .Some(EmailPreview { subject: op.subject, body: op.text }), op.json_body)
+    push_preview(mut out, false, "incident.resolved", "Incident resolved", "critical", .Some(EmailPreview { subject: rs.subject, body: rs.text }), rs.json_body)
+    push_preview(mut out, false, "certificate.expiring", "Certificate expiring", "warning", .Some(EmailPreview { subject: cert.subject, body: cert.text }), cert.json_body)
+    push_preview(mut out, false, "ticket.created", "New ticket", "ticket", .None, ticket_created)
+    push_preview(mut out, false, "ticket.moved", "Ticket moved", "ticket", .None, ticket_moved)
+    push_preview(mut out, false, "test", "Test", "critical", .Some(EmailPreview { subject: test_msg.subject, body: test_msg.text }), test_msg.json_body)
+    out.push("]")
+    out
+}

@@ -1,0 +1,287 @@
+namespace arbo.server.cli.env
+
+/// Default production env file read when `ARBO_ENV` and `MONITA_ENV` are unset.
+pub const DEFAULT_ENV_FILE: str = "/etc/arbo/arbo.env"
+
+priv const FILE_MODE_SECRET: u32 = 384u32
+
+/// One parsed `KEY=value` assignment from an env file.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str
+    pub value: str
+}
+
+/// Failures reading, validating, or writing an env file.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidValue { key: str, message: str }
+    NotFound { path: str }
+    PermissionDenied { path: str }
+    InvalidUtf8 { path: str }
+    Io { path: str, message: str }
+}
+
+/// Human-readable description of an env file error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidValue { message, .. } => message.clone(),
+        .NotFound { path } => "$path does not exist",
+        .PermissionDenied { path } => "could not read $path; it is readable by root only",
+        .InvalidUtf8 { path } => "$path is not valid UTF-8",
+        .Io { path, message } => "$path: $message",
+    }
+}
+
+priv fn trim_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        if std.text.get_view(line, 0, line.len() - 1) is .Some(v) {
+            let out = std.text.with_capacity(v.len())
+            out.push(v)
+            return out
+        }
+    }
+    line.clone()
+}
+
+priv fn is_plain_byte(b: u8) -> bool {
+    let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+    alnum || b == '_' || b == '.' || b == '/' || b == ':' || b == '@' || b == ',' || b == '+' || b == '-' || b == '=' || b == '%'
+}
+
+priv fn unescape_double(inner: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '\\' && i + 1 < inner.len() {
+            let next = inner.byte(i + 1)
+            if next == '"' || next == '\\' {
+                out.push_byte(next)
+                i = i + 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) catch {
+        std.Malformed { .. } => inner.clone(),
+    }
+}
+
+/// Removes matching outer single quotes (literal) or double quotes (`\"`, `\\` unescaped).
+pub fn unquote(v: str) -> str {
+    if v.len() >= 2 && v.byte(0) == '\'' && v.byte(v.len() - 1) == '\'' {
+        if std.text.get_view(v, 1, v.len() - 1) is .Some(inner) {
+            let out = std.text.with_capacity(inner.len())
+            out.push(inner)
+            return out
+        }
+    }
+    if v.len() >= 2 && v.byte(0) == '"' && v.byte(v.len() - 1) == '"' {
+        if std.text.get_view(v, 1, v.len() - 1) is .Some(inner) {
+            let raw = std.text.with_capacity(inner.len())
+            raw.push(inner)
+            return unescape_double(raw)
+        }
+    }
+    v.clone()
+}
+
+/// Encodes `v` for both systemd `EnvironmentFile=` and POSIX shells, refusing single quotes and
+/// line breaks.
+pub fn quote(key: str, v: str) -> str fails { Error } {
+    let all_plain = for i in 0..v.len() {
+        if !is_plain_byte(v.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_plain {
+        return v.clone()
+    }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == '\'' || b == '\n' || b == '\r' {
+            fail .InvalidValue {
+                key: key.clone(),
+                message: "$key cannot hold a single quote or a line break",
+            }
+        }
+    }
+    let out = std.text.with_capacity(v.len() + 2)
+    out.push("'")
+    out.push(v)
+    out.push("'")
+    out
+}
+
+/// Parses `KEY=value` lines in file order, skipping comments, blank lines, and lines without `=`.
+pub fn parse(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = trim_cr(lines[i]).trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let pair = std.text.split_once(line, "=") catch {
+            NotFound { .. } => continue,
+        }
+        let key = pair.before.trim()
+        if key.is_empty() {
+            continue
+        }
+        out.push(Entry {
+            key,
+            value: unquote(pair.after.trim()),
+        })
+    }
+    out
+}
+
+priv fn find_set_index(set: [(str, str)], key: str) -> Option<u64> {
+    for i in 0..set.len() {
+        if set[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `text` with each key in `set` updated in place (preserving comments and unrelated
+/// lines) and missing keys appended at the end.
+pub fn update(text: str, set: [(str, str)]) -> str fails { Error } {
+    let out = std.text.with_capacity(text.len() + 128)
+    let done: Vec<bool> = Vec.with_capacity(set.len())
+    for _ in 0..set.len() {
+        done.push(false)
+    }
+    let lines = std.text.split(text, "\n")
+    let limit = lines.len()
+    // `split("\n")` yields one trailing empty element when `text` ends with `\n`.
+    if limit > 0 && text.ends_with("\n") && lines[limit - 1].is_empty() {
+        limit = limit - 1
+    }
+    if text.is_empty() {
+        limit = 0
+    }
+    for i in 0..limit {
+        let line = trim_cr(lines[i])
+        let trimmed = line.trim()
+        let key_opt: Option<str> = if trimmed.starts_with("#") {
+            .None
+        } else {
+            let pair_opt: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(line, "=")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            match pair_opt {
+                .Some(p) => .Some(p.before.trim()),
+                .None => .None,
+            }
+        }
+        let match_idx: Option<u64> = match key_opt {
+            .Some(k) => find_set_index(set, k),
+            .None => .None,
+        }
+        match match_idx {
+            .Some(idx) => {
+                if !done[idx] {
+                    let encoded = quote(set[idx].0, set[idx].1)?
+                    out.push(set[idx].0)
+                    out.push("=")
+                    out.push(encoded)
+                    out.push("\n")
+                    done[idx] = true
+                }
+            }
+            .None => {
+                out.push(line)
+                out.push("\n")
+            }
+        }
+    }
+    for i in 0..set.len() {
+        if !done[i] {
+            let encoded = quote(set[i].0, set[i].1)?
+            out.push(set[i].0)
+            out.push("=")
+            out.push(encoded)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Looks up `key` in the process environment first, falling back to the last match in `entries`.
+pub fn lookup(entries: [Entry], key: str, env_get: |str| -> Option<str>) -> Option<str> {
+    if env_get(key) is .Some(v) {
+        return .Some(v)
+    }
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Reads and parses an env file from disk.
+pub fn load_env_file(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let text_res: Result<str, Error> = try {
+        .Ok(std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    fail .NotFound { path: path.clone() }
+                } else if kind is .Denied {
+                    fail .PermissionDenied { path: path.clone() }
+                } else {
+                    fail .Io { path: path.clone(), message: "could not read ($kind)" }
+                }
+            },
+            std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() },
+        })
+    } catch {
+        err => .Err(err),
+    }
+    match text_res {
+        .Ok(text) => parse(text),
+        .Err(err) => fail err,
+    }
+}
+
+/// Atomically writes `text` with mode `0600` (masked by umask on Unix) and durable rename.
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    if std.path.parent_view_in(flavor, path) is .Some(parent) {
+        let p = parent.to_owned()
+        if !p.is_empty() && p != "." && !std.path.is_root_in(flavor, p) {
+            std.sys.Fs.make_dir_all(p) catch {
+                err => fail .Io { path: p, message: "could not create directory (${err.kind})" },
+            }
+        }
+    }
+    let staged = std.sys.AtomicFile.create(path, FILE_MODE_SECRET) catch {
+        err => fail .Io { path: path.clone(), message: "could not create staging file (${err.kind})" },
+    }
+    let bytes = std.bytes.of_str(text)
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if wrote is .Err(err) {
+        std.sys.AtomicFile.abort(move staged)
+        fail .Io { path: path.clone(), message: "could not write staging file (${err.kind})" }
+    }
+    std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable) catch {
+        err => fail .Io { path: path.clone(), message: "could not replace file (${err.kind})" },
+    }
+}

@@ -1,0 +1,427 @@
+namespace arbo.server
+
+pub const VERSION: str = arbo.server.state.VERSION
+
+priv const USAGE: str = """
+arbo 0.1.0 - self-hosted uptime, heartbeat, incident and status page server
+
+Usage:
+  arbo [--env-file PATH] serve
+  arbo [--env-file PATH] migrate
+  arbo [--env-file PATH] setup [--yes]
+  arbo [--env-file PATH] service <install|uninstall|status|logs [-f]>
+  arbo [--env-file PATH] whereis [env|data|backups|bin|service|logs]
+  arbo [--env-file PATH] admin create --email <email>
+  arbo [--env-file PATH] admin reset-password --email <email>
+  arbo [--env-file PATH] admin reset-sign-in --email <email>
+  arbo probe install [--server URL] [--token TOKEN]
+  arbo probe uninstall
+  arbo probe [--server URL] [--token TOKEN] [--concurrency N]
+  arbo --version
+  arbo --help
+"""
+
+priv struct ParsedCli {
+    env_file: Option<str>
+    rest: Vec<str>
+}
+
+priv fn parse_global_args(args: [str]) -> Result<ParsedCli, str> {
+    let env_file: Option<str> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--env-file" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --env-file")
+            }
+            env_file = .Some(args[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--env-file=") {
+            if std.text.get_view(a, 11, a.len()) is .Some(v) {
+                let out = std.text.with_capacity(v.len())
+                out.push(v)
+                env_file = .Some(out)
+            }
+            i = i + 1
+        } else {
+            rest.push(a.clone())
+            i = i + 1
+        }
+    }
+    .Ok(ParsedCli { env_file, rest })
+}
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn read_env(
+    env_file: Option<str>,
+) -> (Vec<arbo.server.cli.env.Entry>, Option<str>) needs { std.sys.Env, std.sys.Fs } fails { arbo.server.cli.env.Error } {
+    let path_opt: Option<str> = match env_file {
+        .Some(p) => .Some(p.clone()),
+        .None => {
+            let env_unset = std.sys.Env.var("ARBO_ENV") is .None && std.sys.Env.var("MONITA_ENV") is .None
+            let default_exists = std.sys.Fs.exists(arbo.server.cli.env.DEFAULT_ENV_FILE) catch {
+                std.sys.IoError { kind, .. } => {
+                    fail .Io {
+                        path: arbo.server.cli.env.DEFAULT_ENV_FILE,
+                        message: "could not inspect default env file ($kind)",
+                    }
+                }
+            }
+            if env_unset && default_exists {
+                .Some(arbo.server.cli.env.DEFAULT_ENV_FILE)
+            } else {
+                .None
+            }
+        }
+    }
+    match path_opt {
+        .Some(path) => (arbo.server.cli.env.load_env_file(path)?, .Some(path)),
+        .None => ([], .None),
+    }
+}
+
+priv fn load_config(
+    env_file: Option<str>,
+) -> Result<(arbo.core.config.Config, Option<str>), str> needs { std.sys.Env, std.sys.Fs } {
+    let env_res: Result<(Vec<arbo.server.cli.env.Entry>, Option<str>), arbo.server.cli.env.Error> = try {
+        .Ok(read_env(env_file)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (entries, path) = match env_res {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err(err.message()),
+    }
+    let cfg_res: Result<arbo.core.config.Config, arbo.core.config.Error> = try {
+        .Ok(arbo.core.config.Config.from_lookup(|name: str| -> Option<str> {
+            arbo.server.cli.env.lookup(entries.view_of(), name, |k: str| -> Option<str> {
+                std.sys.Env.var(k)
+            })
+        })?)
+    } catch {
+        err => .Err(err),
+    }
+    match cfg_res {
+        .Ok(cfg) => .Ok((cfg, path)),
+        .Err(err) => .Err(err.message),
+    }
+}
+
+priv fn tail_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        out.push(args[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+priv fn run_migrate(env_file: Option<str>) -> u8 needs { std.sys.Host } {
+    let (cfg, _) = match load_config(env_file) {
+        .Ok(pair) => pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arbo migrate: $msg")
+            return 1
+        }
+    }
+    let res: Result<u64, sql.Error> = try {
+        provide { sql.sqlite.Open(cfg.db_path, .{}) } {
+            .Ok(arbo.server.app.init_database()?)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(applied) => write_stdout("applied $applied migration(s)\n"),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("arbo migrate: database error: $err")
+            1
+        }
+    }
+}
+
+priv fn run_serve(env_file: Option<str>) -> u8 needs { std.sys.Host } {
+    let (cfg, _) = match load_config(env_file) {
+        .Ok(pair) => pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arbo serve: $msg")
+            return 1
+        }
+    }
+    arbo.server.app.serve(cfg)
+}
+
+priv fn run_whereis(env_file: Option<str>, rest: [str]) -> u8 needs { std.sys.Host } {
+    let what: Option<arbo.server.cli.service.Place> = if rest.is_empty() {
+        .None
+    } else if rest.len() == 1 {
+        let .Some(p) = arbo.server.cli.service.Place.parse(rest[0]) else {
+            std.sys.Stdio.eprintln("arbo whereis: unknown place: ${rest[0]}")
+            return 2
+        }
+        .Some(p)
+    } else {
+        std.sys.Stdio.eprintln("usage: arbo whereis [env|data|backups|bin|service|logs]")
+        return 2
+    }
+    let (entries, path) = read_env(env_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo whereis: ${err.message()}")
+            return 1
+        }
+    }
+    let exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("arbo whereis: warning: could not resolve binary path ($kind)")
+            "unknown"
+        }
+    }
+    let text = arbo.server.cli.service.whereis(
+        |k: str| -> Option<str> {
+            arbo.server.cli.env.lookup(entries.view_of(), k, |name: str| -> Option<str> {
+                std.sys.Env.var(name)
+            })
+        },
+        path,
+        exe,
+        what,
+    )
+    write_stdout(text)
+}
+
+priv fn run_service(env_file: Option<str>, rest: [str]) -> u8 needs { std.sys.Host } {
+    if rest.is_empty() {
+        std.sys.Stdio.eprintln("usage: arbo service <install|uninstall|status|logs [-f]>")
+        return 2
+    }
+    let sub = rest[0]
+    if sub == "install" {
+        let (cfg, path) = match load_config(env_file) {
+            .Ok(pair) => pair,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("arbo service install: $msg")
+                return 1
+            }
+        }
+        arbo.server.cli.service.service_install(cfg, path) catch {
+            err => {
+                std.sys.Stdio.eprintln("arbo service install: ${err.message()}")
+                return 1
+            }
+        }
+        return 0
+    }
+    if sub == "uninstall" {
+        arbo.server.cli.service.service_uninstall() catch {
+            err => {
+                std.sys.Stdio.eprintln("arbo service uninstall: ${err.message()}")
+                return 1
+            }
+        }
+        return 0
+    }
+    if sub == "status" {
+        return arbo.server.cli.service.service_status() catch {
+            err => {
+                std.sys.Stdio.eprintln("arbo service status: ${err.message()}")
+                return 1
+            }
+        }
+    }
+    if sub == "logs" {
+        let follow = false
+        for i in 1..rest.len() {
+            if rest[i] == "-f" || rest[i] == "--follow" {
+                follow = true
+            } else {
+                std.sys.Stdio.eprintln("arbo service logs: unknown flag: ${rest[i]}")
+                return 2
+            }
+        }
+        return arbo.server.cli.service.service_logs(follow) catch {
+            err => {
+                std.sys.Stdio.eprintln("arbo service logs: ${err.message()}")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("arbo service: unknown subcommand: $sub")
+    2
+}
+
+priv fn env_with_fallback(primary: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var(fallback) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn run_probe_install(rest: [str]) -> u8 needs { std.sys.Host } {
+    let server_opt = env_with_fallback("ARBO_PROBE_SERVER", "MONITA_PROBE_SERVER")
+    let token_opt = env_with_fallback("ARBO_PROBE_TOKEN", "MONITA_PROBE_TOKEN")
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--server" {
+            if i + 1 >= rest.len() {
+                std.sys.Stdio.eprintln("arbo probe install: missing value for --server")
+                return 2
+            }
+            server_opt = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--server=") {
+            if std.text.get_view(a, 9, a.len()) is .Some(v) {
+                let out = std.text.with_capacity(v.len())
+                out.push(v)
+                server_opt = .Some(out)
+            }
+            i = i + 1
+        } else if a == "--token" {
+            if i + 1 >= rest.len() {
+                std.sys.Stdio.eprintln("arbo probe install: missing value for --token")
+                return 2
+            }
+            token_opt = .Some(rest[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--token=") {
+            if std.text.get_view(a, 8, a.len()) is .Some(v) {
+                let out = std.text.with_capacity(v.len())
+                out.push(v)
+                token_opt = .Some(out)
+            }
+            i = i + 1
+        } else {
+            std.sys.Stdio.eprintln("arbo probe install: unknown flag: $a")
+            return 2
+        }
+    }
+    let server = server_opt ?? ""
+    let token = token_opt ?? ""
+    arbo.server.cli.service.probe_install(server, token) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo probe install: ${err.message()}")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_probe(rest: [str]) -> u8 needs { std.sys.Host } {
+    if !rest.is_empty() && rest[0] == "install" {
+        let sub_rest = tail_args(rest, 1)
+        return run_probe_install(sub_rest.view_of())
+    }
+    if !rest.is_empty() && rest[0] == "uninstall" {
+        arbo.server.cli.service.probe_uninstall() catch {
+            err => {
+                std.sys.Stdio.eprintln("arbo probe uninstall: ${err.message()}")
+                return 1
+            }
+        }
+        return 0
+    }
+    let cfg = match arbo.server.cli.probe.parse_args(
+        rest,
+        |name: str| -> Option<str> { std.sys.Env.var(name) },
+    ) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arbo probe: $msg")
+            return 1
+        }
+    }
+    arbo.server.cli.probe.run(cfg)
+}
+
+priv fn run_setup(env_file: Option<str>, rest: [str]) -> u8 needs { std.sys.Host } {
+    let yes = false
+    for i in 0..rest.len() {
+        if rest[i] == "--yes" || rest[i] == "-y" {
+            yes = true
+        } else {
+            std.sys.Stdio.eprintln("arbo setup: unknown flag: ${rest[i]}")
+            return 2
+        }
+    }
+    let path = env_file ?? arbo.server.cli.env.DEFAULT_ENV_FILE
+    arbo.server.cli.admin.run_setup(path, yes)
+}
+
+priv fn run_admin(env_file: Option<str>, rest: [str]) -> u8 needs { std.sys.Host } {
+    let (cfg, _) = match load_config(env_file) {
+        .Ok(pair) => pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arbo admin: $msg")
+            return 1
+        }
+    }
+    arbo.server.cli.admin.run_admin(rest, cfg)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let parsed = match parse_global_args(raw_args.view_of()) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("arbo: $msg")
+                return 2
+            }
+        }
+        if parsed.rest.is_empty() {
+            return write_stdout("$USAGE\n")
+        }
+        let arg = parsed.rest[0]
+        if arg == "--version" || arg == "-V" {
+            return write_stdout("arbo $VERSION\n")
+        }
+        if arg == "--help" || arg == "-h" {
+            return write_stdout("$USAGE\n")
+        }
+        let rest = tail_args(parsed.rest.view_of(), 1)
+        if arg == "migrate" {
+            return run_migrate(parsed.env_file)
+        }
+        if arg == "serve" {
+            return run_serve(parsed.env_file)
+        }
+        if arg == "setup" {
+            return run_setup(parsed.env_file, rest.view_of())
+        }
+        if arg == "service" {
+            return run_service(parsed.env_file, rest.view_of())
+        }
+        if arg == "whereis" {
+            return run_whereis(parsed.env_file, rest.view_of())
+        }
+        if arg == "probe" {
+            return run_probe(rest.view_of())
+        }
+        if arg == "admin" {
+            return run_admin(parsed.env_file, rest.view_of())
+        }
+        std.sys.Stdio.eprintln("unknown command: $arg")
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}

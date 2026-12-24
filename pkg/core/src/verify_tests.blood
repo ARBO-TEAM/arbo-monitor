@@ -1,0 +1,359 @@
+namespace arbo.core.verify_proofs
+
+@derive(Copy, Eq, Hash, Show)
+priv struct IncObs {
+    fail_streak: u32
+    open: bool
+    bad_open_while_open: bool
+    bad_resolve_while_closed: bool
+    bad_ok_state: bool
+    bad_hb_open: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum IncAct {
+    CheckOk
+    CheckFailed
+    HeartbeatMissed
+    FailPing
+    Ping
+}
+
+@derive(Copy)
+priv struct IncModel {
+    fails_to_open: u32
+}
+
+priv fn inc_signal(a: IncAct) -> arbo.core.incidents.Signal {
+    match a {
+        .CheckOk => .CheckOk
+        .CheckFailed => .CheckFailed { cause: "HTTP 503" }
+        .HeartbeatMissed => .HeartbeatMissed
+        .FailPing => .FailPing { cause: "exit 1" }
+        .Ping => .Ping
+    }
+}
+
+impl verify.Named<IncAct> for IncModel {
+    fn action_name(_m: Self, a: IncAct) -> str {
+        match a {
+            .CheckOk => "check_ok"
+            .CheckFailed => "check_failed"
+            .HeartbeatMissed => "heartbeat_missed"
+            .FailPing => "fail_ping"
+            .Ping => "ping"
+        }
+    }
+}
+
+impl verify.Model<IncObs, IncAct> for IncModel {
+    fn init(_m: Self, mut out: Vec<IncObs>) {
+        out.push(IncObs {
+            fail_streak: 0,
+            open: false,
+            bad_open_while_open: false,
+            bad_resolve_while_closed: false,
+            bad_ok_state: false,
+            bad_hb_open: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: IncObs, mut out: Vec<IncAct>) {
+        out.push(.CheckOk)
+        out.push(.CheckFailed)
+        out.push(.HeartbeatMissed)
+        out.push(.FailPing)
+        out.push(.Ping)
+    }
+
+    fn step(m: Self, s: IncObs, a: IncAct) -> Option<IncObs> {
+        let cur = arbo.core.incidents.SourceState {
+            fail_streak: s.fail_streak,
+            open: s.open,
+        }
+        let (next, eff) = arbo.core.incidents.step(
+            cur,
+            inc_signal(a),
+            arbo.core.incidents.FailsToOpen(m.fails_to_open),
+        )
+        let bad_open = s.bad_open_while_open || (s.open && eff == .Some(.Open))
+        let bad_resolve = s.bad_resolve_while_closed || (!s.open && eff == .Some(.Resolve))
+        let bad_ok = s.bad_ok_state || ((a is .CheckOk || a is .Ping) && (next.fail_streak != 0 || next.open))
+        let bad_hb = s.bad_hb_open || ((a is .HeartbeatMissed || a is .FailPing) && !next.open)
+        .Some(IncObs {
+            fail_streak: next.fail_streak,
+            open: next.open,
+            bad_open_while_open: bad_open,
+            bad_resolve_while_closed: bad_resolve,
+            bad_ok_state: bad_ok,
+            bad_hb_open: bad_hb,
+        })
+    }
+
+    fn check(m: Self, s: IncObs, mut broken: Vec<verify.FailureId>) {
+        if !s.open && s.fail_streak > m.fails_to_open {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("streak-exceeded-threshold")))
+        }
+        if !s.open && s.fail_streak >= m.fails_to_open {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("closed-at-threshold")))
+        }
+        if s.bad_open_while_open {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("double-open")))
+        }
+        if s.bad_resolve_while_closed {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("resolve-while-closed")))
+        }
+        if s.bad_ok_state {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("ok-did-not-clear")))
+        }
+        if s.bad_hb_open {
+            broken.push(verify.FailureId.invariant("incidents", .Custom("heartbeat-did-not-open")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MaintRank {
+    Scheduled
+    Active
+    Ended
+}
+
+priv fn maint_rank(s: arbo.core.maintenance.State) -> MaintRank {
+    match s {
+        .Scheduled => .Scheduled
+        .Active => .Active
+        .Ended => .Ended
+    }
+}
+
+priv fn maint_rank_ord(r: MaintRank) -> u32 {
+    match r {
+        .Scheduled => 0
+        .Active => 1
+        .Ended => 2
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MaintObs {
+    starts_at: i64
+    ends_at: i64
+    now: i64
+    rank: MaintRank
+    bad_backward: bool
+    bad_mutex: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MaintAct {
+    Advance { delta: i64 }
+}
+
+@derive(Copy)
+priv struct MaintModel {}
+
+impl verify.Named<MaintAct> for MaintModel {
+    fn action_name(_m: Self, a: MaintAct) -> str {
+        match a {
+            .Advance { delta } => "advance_${delta}"
+        }
+    }
+}
+
+priv fn maint_mutex_ok(s: arbo.core.maintenance.State, starts_at: i64, ends_at: i64, now: i64) -> bool {
+    let matches: u32 = 0
+    if now < starts_at {
+        matches = matches + 1
+        if s != .Scheduled {
+            return false
+        }
+    }
+    if now >= starts_at && now < ends_at {
+        matches = matches + 1
+        if s != .Active {
+            return false
+        }
+    }
+    if now >= ends_at && now >= starts_at {
+        matches = matches + 1
+        if s != .Ended {
+            return false
+        }
+    }
+    matches == 1
+}
+
+impl verify.Model<MaintObs, MaintAct> for MaintModel {
+    fn init(_m: Self, mut out: Vec<MaintObs>) {
+        let starts: [i64; 3] = [10, 10, 15]
+        let ends: [i64; 3] = [20, 10, 10]
+        for i in 0..3 {
+            let st = arbo.core.maintenance.state(starts[i], ends[i], 0)
+            out.push(MaintObs {
+                starts_at: starts[i],
+                ends_at: ends[i],
+                now: 0,
+                rank: maint_rank(st),
+                bad_backward: false,
+                bad_mutex: !maint_mutex_ok(st, starts[i], ends[i], 0),
+            })
+        }
+    }
+
+    fn actions(_m: Self, s: MaintObs, mut out: Vec<MaintAct>) {
+        if s.now < 25 {
+            out.push(.Advance { delta: 1 })
+            out.push(.Advance { delta: 5 })
+            out.push(.Advance { delta: 10 })
+        }
+    }
+
+    fn step(_m: Self, s: MaintObs, a: MaintAct) -> Option<MaintObs> {
+        let .Advance { delta } = a
+        let raw_next = s.now + delta
+        let next_now = if raw_next > 25 { 25 } else { raw_next }
+        let next_state = arbo.core.maintenance.state(s.starts_at, s.ends_at, next_now)
+        let next_rank = maint_rank(next_state)
+        let bad_back = s.bad_backward || maint_rank_ord(next_rank) < maint_rank_ord(s.rank)
+        let bad_mx = s.bad_mutex || !maint_mutex_ok(next_state, s.starts_at, s.ends_at, next_now)
+        .Some(MaintObs {
+            starts_at: s.starts_at,
+            ends_at: s.ends_at,
+            now: next_now,
+            rank: next_rank,
+            bad_backward: bad_back,
+            bad_mutex: bad_mx,
+        })
+    }
+
+    fn check(_m: Self, s: MaintObs, mut broken: Vec<verify.FailureId>) {
+        if s.bad_backward {
+            broken.push(verify.FailureId.invariant("maintenance", .Custom("moved-backward")))
+        }
+        if s.bad_mutex {
+            broken.push(verify.FailureId.invariant("maintenance", .Custom("not-mutually-exclusive")))
+        }
+    }
+}
+
+test "incidents state machine invariants proved exhaustively for thresholds 1, 2, 3" {
+    let thresholds: [u32; 3] = [1, 2, 3]
+    for fto in thresholds {
+        let res = verify.spec<IncModel, IncObs, IncAct>(IncModel { fails_to_open: fto })
+            .try_explore(.{ name: "incidents_${fto}" })
+        if res.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+            let want_states = (fto + 2).to_u64()
+            assert states == want_states
+            assert edges == want_states * 5
+            // `verify` updates `deepest` on outgoing edges as well as newly interned states.
+            assert depth == fto + 1
+        } else {
+            assert false
+        }
+    }
+}
+
+test "maintenance state monotonicity and mutual exclusion proved exhaustively" {
+    let res = verify.spec<MaintModel, MaintObs, MaintAct>(MaintModel {})
+        .try_explore(.{ name: "maintenance" })
+    if res.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 78
+        assert edges == 225
+        // `now == 24` has shortest-path depth 6 and emits outgoing edges with `nd == 7`.
+        assert depth == 7
+    } else {
+        assert false
+    }
+}
+
+test "verdict judge ignores stale places and clamps quorum to fresh count" {
+    let proof = verify.check(.{ name: "verdict_stale_quorum", seed: 2026, trials: 256, shrink_replays: 128 }) { mut t =>
+        let interval_s = t.int_span(1, 3600)
+        let now = t.int_span(100_000, 1_000_000)
+        let quorum = t.int_span(0, 10)
+        let fresh_fail = t.uint_span(0, 5)
+        let fresh_pass = t.uint_span(0, 5)
+        let stale_fail = t.uint_span(0, 4)
+        let stale_pass = t.uint_span(0, 4)
+        let missing = t.uint_span(0, 4)
+        let stale_at = now - (2 * interval_s + 31)
+
+        let fresh_only: Vec<arbo.core.verdict.PlaceResult> = []
+        let with_stale: Vec<arbo.core.verdict.PlaceResult> = []
+
+        for _ in 0..fresh_fail {
+            let p = arbo.core.verdict.PlaceResult {
+                name: "f",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: now, ok: false, error: .Some("err") }),
+            }
+            fresh_only.push(p)
+            with_stale.push(arbo.core.verdict.PlaceResult {
+                name: "f",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: now, ok: false, error: .Some("err") }),
+            })
+        }
+        for _ in 0..fresh_pass {
+            fresh_only.push(arbo.core.verdict.PlaceResult {
+                name: "p",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: now, ok: true, error: .None }),
+            })
+            with_stale.push(arbo.core.verdict.PlaceResult {
+                name: "p",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: now, ok: true, error: .None }),
+            })
+        }
+        for _ in 0..stale_fail {
+            with_stale.push(arbo.core.verdict.PlaceResult {
+                name: "sf",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: stale_at, ok: false, error: .Some("old") }),
+            })
+        }
+        for _ in 0..stale_pass {
+            with_stale.push(arbo.core.verdict.PlaceResult {
+                name: "sp",
+                newest: .Some(arbo.core.verdict.CheckSample { checked_at: stale_at, ok: true, error: .None }),
+            })
+        }
+        for _ in 0..missing {
+            with_stale.push(arbo.core.verdict.PlaceResult { name: "m", newest: .None })
+        }
+
+        let fresh_total = (fresh_fail + fresh_pass).to_i64()
+        let q = if quorum < 1 { 1 } else { quorum }
+        let needed = if q < fresh_total { q } else { fresh_total }
+        let want_fail = fresh_fail > 0 && fresh_fail.to_i64() >= needed
+
+        let v1 = arbo.core.verdict.judge(fresh_only.view_of(), interval_s, quorum, now)
+        let v2 = arbo.core.verdict.judge(with_stale.view_of(), interval_s, quorum, now)
+        let f1 = v1 is .Failed { .. }
+        let f2 = v2 is .Failed { .. }
+        f1 == want_fail && f2 == want_fail
+    }
+    assert proof is verify.Proof.Sampled { accepted: 256, rejected: 0, .. }
+}
+
+test "totp code accepted at step s is never accepted again for last_step s" {
+    let proof = verify.check(.{ name: "totp_no_replay", seed: 6238, trials: 32, shrink_replays: 32 }) { mut t =>
+        let raw: [u8; 20] = [0u8; 20]
+        for i in 0..20 {
+            raw[i] = t.uint_span(0, 255).to_u8()
+        }
+        let secret = arbo.core.totp.secret_from_entropy(raw)
+        let now = t.int_span(30, 2_000_000_000)
+        let off_idx = t.uint_span(0, 2)
+        let offset: i64 = if off_idx == 0 { -30 } else if off_idx == 1 { 0 } else { 30 }
+
+        let .Some(code) = arbo.core.totp.code_at(secret, now + offset) else {
+            return false
+        }
+        let .Some(accepted_step) = arbo.core.totp.check(secret, code, now, .None) else {
+            return false
+        }
+        match arbo.core.totp.check(secret, code, now, .Some(accepted_step)) {
+            .None => true
+            .Some(later_step) => later_step > accepted_step
+        }
+    }
+    assert proof is verify.Proof.Sampled { accepted: 32, rejected: 0, .. }
+}

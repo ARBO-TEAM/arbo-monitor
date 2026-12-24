@@ -1,0 +1,62 @@
+namespace arbo.core.rate_limit
+
+priv fn test_limiter() -> Limiter {
+    let key_bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    Limiter.with_key(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+test "allows up to the limit per window then resets" {
+    let l = test_limiter()
+    assert l.hit("k", 2, 60, 120) == .Allow
+    assert l.hit("k", 2, 60, 130) == .Allow
+    assert l.hit("k", 2, 60, 150) == .Deny { retry_after_s: 30 }
+    assert l.hit("other", 2, 60, 150) == .Allow
+    assert l.hit("k", 2, 60, 180) == .Allow
+}
+
+test "a refund gives back one hit of the same window only" {
+    let l = test_limiter()
+    assert l.hit("k", 1, 60, 120) == .Allow
+    l.refund("k", 60, 130)
+    assert l.hit("k", 1, 60, 140) == .Allow
+    l.refund("k", 60, 190)
+    assert l.hit("k", 1, 60, 150) is .Deny { .. }
+    l.refund("never", 60, 150)
+}
+
+test "expired windows are dropped so the map stays bounded" {
+    let l = test_limiter()
+    for ip in 0..1_000 {
+        let _ = l.hit("ip:$ip", 60, 60, 120)
+    }
+    let _ = l.hit("ip:new", 60, 60, 181)
+    assert l.len() == 1
+}
+
+test "a long window outlives the sweep of short ones" {
+    let l = test_limiter()
+    for _ in 0..3 {
+        let _ = l.hit("2fa:1", 3, 900, 1)
+    }
+    let _ = l.hit("ip:a", 60, 60, 1)
+    let _ = l.hit("ip:b", 60, 60, 500)
+    assert l.len() == 2
+    assert l.over("2fa:1", 3, 900, 500) == .Deny { retry_after_s: 400 }
+}
+
+test "over reports a full window without counting" {
+    let l = test_limiter()
+    assert l.over("k", 1, 60, 120) == .Allow
+    assert l.hit("k", 1, 60, 120) == .Allow
+    assert l.over("k", 1, 60, 130) == .Deny { retry_after_s: 50 }
+    assert l.over("k", 1, 60, 180) == .Allow
+}
+
+test "non-positive window and zero limit do not trap" {
+    let l = test_limiter()
+    assert l.hit("k", 1, 0, 120) == .Allow
+    assert l.hit("k", 1, -10, 120) == .Allow
+    assert l.over("k", 1, 0, 120) == .Allow
+    l.refund("k", 0, 120)
+    assert l.hit("z", 0, 60, 120) is .Deny { .. }
+}

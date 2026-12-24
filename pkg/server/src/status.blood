@@ -1,0 +1,436 @@
+namespace arbo.server.status
+
+priv const SECS_PER_DAY: i64 = 86_400
+priv const STATUS_DAYS: u64 = 90
+priv const RECENT_WINDOW_S: i64 = 7 * 86_400
+
+/// Public project reference returned on status, history, incidents, and uptime payloads.
+@derive(Eq, Show, std.Json)
+pub struct ProjectRef {
+    pub name: str
+    pub slug: str
+}
+
+/// One calendar day of uptime for a public monitor or heartbeat.
+@derive(Show, std.Json)
+pub struct Day {
+    pub day: str
+    pub uptime: Option<f64>
+    pub downtime_s: i64
+}
+
+/// Public wire shape for a monitor or heartbeat on the status page.
+@derive(Show, std.Json)
+pub struct ItemStatus {
+    pub kind: str
+    pub id: i64
+    pub name: str
+    pub state: str
+    pub uptime_90d: Option<f64>
+    pub days: Vec<Day>
+}
+
+/// Public wire shape of a status update (SEC-21: never carries author or internal cause).
+@derive(Eq, Show, std.Json)
+pub struct Update {
+    pub label: str
+    pub message: str
+    pub at: i64
+}
+
+/// Internal public-incident record retaining `id` for the history cursor.
+@derive(Eq, Show)
+pub struct IncidentStatus {
+    pub id: i64
+    pub title: str
+    pub origin: str
+    pub severity: str
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub items: Vec<str>
+    pub updates: Vec<Update>
+}
+
+/// Public JSON wire shape of an incident (SEC-21: omits internal `id`, `cause`, and author).
+@derive(Eq, Show, std.Json)
+pub struct IncidentView {
+    pub title: str
+    pub origin: str
+    pub severity: str
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub items: Vec<str>
+    pub updates: Vec<Update>
+}
+
+/// Public wire shape of an active maintenance window covering at least one public item.
+@derive(Eq, Show, std.Json)
+pub struct MaintenanceStatus {
+    pub title: str
+    pub message: str
+    pub starts_at: i64
+    pub ends_at: i64
+    pub items: Vec<str>
+}
+
+/// Domain status snapshot before stripping incident cursor ids for public JSON.
+@derive(Show)
+pub struct Status {
+    pub project: ProjectRef
+    pub overall: str
+    pub items: Vec<ItemStatus>
+    pub incidents: Vec<IncidentStatus>
+    pub maintenance: Vec<MaintenanceStatus>
+}
+
+/// Public JSON status snapshot.
+@derive(Show, std.Json)
+pub struct View {
+    pub project: ProjectRef
+    pub overall: str
+    pub items: Vec<ItemStatus>
+    pub incidents: Vec<IncidentView>
+    pub maintenance: Vec<MaintenanceStatus>
+}
+
+/// Full status page snapshot: 90 days of public items, open incidents, and recent resolved ones.
+@derive(Show)
+pub struct PageData {
+    pub status: Status
+    pub recent: Vec<IncidentStatus>
+}
+
+/// Loaded project, public item history, overall state, active maintenance, and UTC offset.
+@derive(Show)
+pub struct LoadedItems {
+    pub project: arbo.server.projects.Project
+    pub items: Vec<ItemStatus>
+    pub refs: Vec<(arbo.server.incidents.ItemRef, str)>
+    pub overall: str
+    pub maintenance: Vec<MaintenanceStatus>
+    pub off: i64
+}
+
+/// Converts an internal `IncidentStatus` to its public JSON wire view.
+pub fn to_incident_view(i: IncidentStatus) -> IncidentView {
+    IncidentView {
+        title: i.title.clone(),
+        origin: i.origin.clone(),
+        severity: i.severity.clone(),
+        started_at: i.started_at,
+        resolved_at: i.resolved_at,
+        items: i.items.clone(),
+        updates: i.updates.clone(),
+    }
+}
+
+/// Converts a slice of `IncidentStatus` values to public JSON wire views.
+pub fn to_incident_views(list: [IncidentStatus]) -> Vec<IncidentView> {
+    let out: Vec<IncidentView> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        out.push(to_incident_view(list[i]))
+    }
+    out
+}
+
+/// Converts `Status` to its public JSON wire view.
+pub fn to_status_view(s: Status) -> View {
+    View {
+        project: s.project.clone(),
+        overall: s.overall.clone(),
+        items: s.items.clone(),
+        incidents: to_incident_views(s.incidents.view_of()),
+        maintenance: s.maintenance.clone(),
+    }
+}
+
+/// Rounds `x` to 2 decimal places.
+pub fn round2(x: f64) -> f64 {
+    std.f64.round(x * 100.0) / 100.0
+}
+
+/// Uptime percentage over `[from, to)` with `down` seconds of downtime; `None` when empty.
+pub fn uptime(down: i64, from: i64, to: i64) -> Option<f64> {
+    let span = std.i64.saturating_sub(to, from)
+    if span <= 0 {
+        return .None
+    }
+    let clamped = if down < 0 {
+        0i64
+    } else if down > span {
+        span
+    } else {
+        down
+    }
+    .Some(round2(100.0 * (1.0 - std.i64.to_f64(clamped) / std.i64.to_f64(span))))
+}
+
+/// Builds `days` daily uptime entries starting at `first_day` and returns total recorded downtime.
+/// Days ending before `created_at` or starting after `t` carry `uptime: None`.
+pub fn day_list(
+    spans: [arbo.server.incidents.Span],
+    first_day: i64,
+    days: u64,
+    created_at: i64,
+    t: i64,
+    off: i64,
+) -> (Vec<Day>, i64) {
+    let per_day = arbo.server.incidents.history_per_day(spans, first_day, days)
+    let out: Vec<Day> = Vec.with_capacity(per_day.len())
+    let total_down: i64 = 0
+    for i in 0..per_day.len() {
+        let down = per_day[i]
+        let start = std.i64.saturating_add(first_day, std.i64.saturating_mul(i.to_i64(), SECS_PER_DAY))
+        let day_end = std.i64.saturating_add(start, SECS_PER_DAY)
+        let up: Option<f64> = if day_end > created_at && start <= t {
+            let lo = if start > created_at { start } else { created_at }
+            let hi = if day_end < t { day_end } else { t }
+            total_down = std.i64.saturating_add(total_down, down)
+            .Some(uptime(down, lo, hi) ?? 100.0)
+        } else {
+            .None
+        }
+        out.push(Day {
+            day: arbo.core.time.day_at(start, off),
+            uptime: up,
+            downtime_s: if up is .Some(_) { down } else { 0 },
+        })
+    }
+    (out, total_down)
+}
+
+priv fn has_state(items: [ItemStatus], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].state == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Overall state for a status page: worst public item state, or `"unknown"` when empty or unchecked.
+pub fn overall_of(items: [ItemStatus]) -> str {
+    if has_state(items, "down") {
+        "down"
+    } else if has_state(items, "issue") {
+        "issue"
+    } else if has_state(items, "maintenance") {
+        "maintenance"
+    } else if has_state(items, "up") {
+        "up"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn refs_contain(items: [arbo.server.incidents.ItemRef], target: arbo.server.incidents.ItemRef) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn name_of_ref(refs: [(arbo.server.incidents.ItemRef, str)], target: arbo.server.incidents.ItemRef) -> str {
+    for i in 0..refs.len() {
+        if refs[i].0 == target {
+            return refs[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn load_maintenance(
+    project_id: i64,
+    refs: [(arbo.server.incidents.ItemRef, str)],
+    t: i64,
+) -> Vec<MaintenanceStatus> needs { sql.Db } fails { sql.Error } {
+    let active = arbo.server.maintenance.active(project_id, t)?
+    let out: Vec<MaintenanceStatus> = []
+    for i in 0..active.len() {
+        let w = active[i].clone()
+        let covered: Vec<str> = []
+        for j in 0..refs.len() {
+            if refs_contain(w.items.view_of(), refs[j].0) {
+                covered.push(refs[j].1.clone())
+            }
+        }
+        if !covered.is_empty() {
+            out.push(MaintenanceStatus {
+                title: w.title,
+                message: w.message,
+                starts_at: w.starts_at,
+                ends_at: w.ends_at,
+                items: covered,
+            })
+        }
+    }
+    out
+}
+
+/// Loads a public project's items with `days` of history, overall state, and active maintenance.
+pub fn load_items(slug: str, days: u64, now: i64) -> Option<LoadedItems> needs { sql.Db } fails { sql.Error } {
+    let .Some(project) = arbo.server.projects.find_public(slug)? else {
+        return .None
+    }
+    let off = arbo.server.settings.utc_offset()?
+    let back_days = std.i64.saturating_sub(days.to_i64(), 1)
+    let first_day = std.i64.saturating_sub(
+        arbo.core.time.day_start_at(now, off),
+        std.i64.saturating_mul(back_days, SECS_PER_DAY),
+    )
+    let public = arbo.server.checks.public_items(project.id)?
+    let states = arbo.server.incidents.states_for(project.id, now)?
+    let intervals = arbo.server.incidents.history_intervals(project.id, first_day, now)?
+    let items: Vec<ItemStatus> = Vec.with_capacity(public.len())
+    let refs: Vec<(arbo.server.incidents.ItemRef, str)> = Vec.with_capacity(public.len())
+    for i in 0..public.len() {
+        let item = public[i].clone()
+        let key = arbo.server.incidents.ItemRef { kind: item.kind, id: item.id }
+        let (day_rows, total_down) = match intervals.get_view(key) {
+            .Some(spans) => day_list(spans.view_of(), first_day, days, item.created_at, now, off),
+            .None => day_list([], first_day, days, item.created_at, now, off),
+        }
+        let state: str = match states.get_cloned(key) {
+            .Some(.Down) => "down",
+            .Some(.Issue) => "issue",
+            .Some(.Maintenance) => "maintenance",
+            _ => if !item.seen { "unknown" } else { "up" },
+        }
+        let window_start = if first_day > item.created_at { first_day } else { item.created_at }
+        items.push(ItemStatus {
+            kind: arbo.server.incidents.source_kind_str(item.kind),
+            id: item.id,
+            name: item.name.clone(),
+            state,
+            uptime_90d: .Some(uptime(total_down, window_start, now) ?? 100.0),
+            days: day_rows,
+        })
+        refs.push((key, item.name))
+    }
+    let overall = overall_of(items.view_of())
+    let maintenance = load_maintenance(project.id, refs.view_of(), now)?
+    .Some(LoadedItems {
+        project,
+        items,
+        refs,
+        overall,
+        maintenance,
+        off,
+    })
+}
+
+/// Loads public incidents matching `which`, or empty when the project disabled its Incidents tab.
+pub fn load_incidents(
+    it: LoadedItems,
+    which: arbo.server.incidents.store.Touching,
+    limit: i64,
+) -> Vec<IncidentStatus> needs { sql.Db } fails { sql.Error } {
+    if !it.project.pages.incidents {
+        return []
+    }
+    let ref_only: Vec<arbo.server.incidents.ItemRef> = Vec.with_capacity(it.refs.len())
+    for i in 0..it.refs.len() {
+        ref_only.push(it.refs[i].0)
+    }
+    let raw = arbo.server.incidents.history_public(
+        it.project.id,
+        ref_only.view_of(),
+        which,
+        limit,
+    )?
+    let out: Vec<IncidentStatus> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let inc = raw[i].clone()
+        let item_names: Vec<str> = Vec.with_capacity(inc.items.len())
+        for j in 0..inc.items.len() {
+            item_names.push(name_of_ref(it.refs.view_of(), inc.items[j]))
+        }
+        let updates: Vec<Update> = Vec.with_capacity(inc.updates.len())
+        for j in 0..inc.updates.len() {
+            let u = inc.updates[j].clone()
+            updates.push(Update {
+                label: u.label,
+                message: u.message,
+                at: u.at,
+            })
+        }
+        out.push(IncidentStatus {
+            id: inc.id,
+            title: inc.title,
+            origin: inc.origin,
+            severity: inc.severity,
+            started_at: inc.started_at,
+            resolved_at: inc.resolved_at,
+            items: item_names,
+            updates,
+        })
+    }
+    out
+}
+
+priv fn build_status(it: LoadedItems, incidents: Vec<IncidentStatus>) -> Status {
+    Status {
+        project: ProjectRef {
+            name: it.project.name.clone(),
+            slug: it.project.slug.clone(),
+        },
+        overall: it.overall.clone(),
+        items: it.items.clone(),
+        incidents: incidents.clone(),
+        maintenance: it.maintenance.clone(),
+    }
+}
+
+/// Public status JSON over the last `days` days with open or in-window public incidents.
+pub fn load(slug: str, days: u64, now: i64) -> Option<Status> needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = load_items(slug, days, now)? else {
+        return .None
+    }
+    let back_days = std.i64.saturating_sub(days.to_i64(), 1)
+    let first_day = std.i64.saturating_sub(
+        arbo.core.time.day_start_at(now, it.off),
+        std.i64.saturating_mul(back_days, SECS_PER_DAY),
+    )
+    let list = load_incidents(
+        it,
+        .Window { since: first_day },
+        arbo.core.caps.PUBLIC_INCIDENTS,
+    )?
+    .Some(build_status(it, list))
+}
+
+/// Status page data: 90 days of public items, open incidents, and resolved ones from the last 7 days.
+pub fn page(slug: str, now: i64) -> Option<PageData> needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = load_items(slug, STATUS_DAYS, now)? else {
+        return .None
+    }
+    let open = load_incidents(it, .Open, arbo.core.caps.OPEN_INCIDENTS)?
+    let week_since = std.i64.saturating_sub(now, RECENT_WINDOW_S)
+    let recent = load_incidents(it, .ResolvedSince { since: week_since }, arbo.core.caps.PUBLIC_RECENT)?
+    .Some(PageData {
+        status: build_status(it, open),
+        recent,
+    })
+}
+
+/// One page of public incident history older than `before`, or `None` when missing or Incidents tab is off.
+pub fn history_page(
+    slug: str,
+    before: Option<(i64, i64)>,
+    now: i64,
+) -> Option<(ProjectRef, Vec<IncidentStatus>)> needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = load_items(slug, 1, now)? else {
+        return .None
+    }
+    if !it.project.pages.incidents {
+        return .None
+    }
+    let list = load_incidents(it, .Before { cursor: before }, arbo.core.caps.PUBLIC_HISTORY_PAGE)?
+    let project = ProjectRef {
+        name: it.project.name.clone(),
+        slug: it.project.slug.clone(),
+    }
+    .Some((project, list))
+}

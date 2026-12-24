@@ -1,0 +1,373 @@
+namespace arbo.server.changelog.api
+
+priv const R_LIST: u32 = 620
+priv const R_CREATE: u32 = 621
+priv const R_UPDATE: u32 = 622
+priv const R_DELETE: u32 = 623
+priv const R_PUBLIC_INDEX: u32 = 624
+priv const R_PUBLIC_ONE: u32 = 625
+
+@derive(Copy, std.Json)
+priv struct IdView {
+    id: i64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PageView {
+    releases: Vec<arbo.server.changelog.Release>
+    total: i64
+    page: i64
+    page_size: i64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReleaseHeadView {
+    version: str
+    title: str
+    released_on: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PublicReleaseView {
+    version: str
+    released_on: str
+    title: str
+    sections: Vec<arbo.server.changelog.Section>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct IndexView {
+    releases: Vec<ReleaseHeadView>
+    older: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OneView {
+    release: PublicReleaseView
+    newer: Option<ReleaseHeadView>
+    older: Option<ReleaseHeadView>
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "changelog operation failed" })
+}
+
+priv fn to_head_view(h: arbo.server.changelog.ReleaseHead) -> ReleaseHeadView {
+    ReleaseHeadView {
+        version: h.version.clone(),
+        title: h.title.clone(),
+        released_on: h.released_on.clone(),
+    }
+}
+
+priv fn opt_head_view(h: Option<arbo.server.changelog.ReleaseHead>) -> Option<ReleaseHeadView> {
+    match h {
+        .Some(item) => .Some(to_head_view(item)),
+        .None => .None,
+    }
+}
+
+priv fn map_error(e: arbo.server.changelog.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .Invalid { fields } => arbo.server.ui.Error.into_response(.Invalid { message: msg, fields: fields.clone() }),
+        .Taken => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("version", msg)),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+    }
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn public_project(slug_opt: Option<str>) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    let .Some(p) = arbo.server.projects.find_public(slug)? else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    if !p.pages.changelog {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    .Ok(p)
+}
+
+priv fn parse_release_input(body: [u8]) -> Result<arbo.server.changelog.ReleaseInput, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(cur) => cur,
+        .Err(res) => return .Err(res),
+    }
+    let version = match arbo.server.ui.json_str_or(c, "version", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let released_on = match arbo.server.ui.json_str_or(c, "released_on", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let title = match arbo.server.ui.json_str_or(c, "title", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let added = match arbo.server.ui.json_str_or(c, "added", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let changed = match arbo.server.ui.json_str_or(c, "changed", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let fixed = match arbo.server.ui.json_str_or(c, "fixed", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let removed = match arbo.server.ui.json_str_or(c, "removed", "") {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    .Ok(arbo.server.changelog.ReleaseInput {
+        version,
+        released_on,
+        title,
+        added,
+        changed,
+        fixed,
+        removed,
+    })
+}
+
+priv fn parse_before_cursor(raw: Option<str>) -> Option<(str, i64)> {
+    let .Some(s) = raw else {
+        return .None
+    }
+    let pair = std.text.split_once(s, ".") catch {
+        NotFound { .. } => return .None,
+    }
+    let id = std.num.parse_i64(pair.after) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some((pair.before, id))
+}
+
+priv fn handle_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let page_raw = arbo.server.ui.query_param(req, "page") ?? "1"
+    let parsed_page = std.num.parse_i64(std.text.trim(page_raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64,
+    }
+    let page = if parsed_page < 1 { 1i64 } else { parsed_page }
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let sort = arbo.server.ui.query_param(req, "sort") ?? ""
+    let (releases, total) = arbo.server.changelog.page(p.id, q, sort, page)?
+    let body = PageView {
+        releases,
+        total,
+        page,
+        page_size: arbo.core.caps.CHANGELOG_PAGE,
+    }
+    arbo.server.ui.data_json(200, std.json.encode(body))
+}
+
+priv fn handle_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let input = match parse_release_input(req.body_bytes()) {
+        .Ok(f) => f,
+        .Err(res) => return res,
+    }
+    try {
+        let id = arbo.server.changelog.create(p.id, input, now)?
+        arbo.server.ui.created_json(std.json.encode(IdView { id }))
+    } catch {
+        arbo.server.changelog.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.changelog.Error.Taken => map_error(.Taken),
+        arbo.server.changelog.Error.NotFound => map_error(.NotFound),
+        sql_err => fail sql_err,
+    }
+}
+
+priv fn handle_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let input = match parse_release_input(req.body_bytes()) {
+        .Ok(f) => f,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.changelog.update(p.id, id, input, now)?
+        http.Response.empty(204)
+    } catch {
+        arbo.server.changelog.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.changelog.Error.Taken => map_error(.Taken),
+        arbo.server.changelog.Error.NotFound => map_error(.NotFound),
+        sql_err => fail sql_err,
+    }
+}
+
+priv fn handle_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    arbo.server.changelog.delete(p.id, id)?
+    http.Response.empty(204)
+}
+
+priv fn handle_public_index(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = match public_project(req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let cursor = parse_before_cursor(arbo.server.ui.query_param(req, "before"))
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let rows = arbo.server.changelog.index(p.id, q, cursor)?
+    let older: Option<str> = if rows.len().to_i64() == arbo.core.caps.CHANGELOG_PAGE {
+        let last = rows[rows.len() - 1]
+        .Some("${last.released_on}.${last.id}")
+    } else {
+        .None
+    }
+    let releases: Vec<ReleaseHeadView> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        releases.push(to_head_view(rows[i]))
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(IndexView { releases, older })))
+}
+
+priv fn handle_public_one(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = match public_project(req.param(0))? {
+        .Ok(proj) => proj,
+        .Err(res) => return res,
+    }
+    let .Some(version) = req.param(1) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let want: Option<str> = if version == "latest" { .None } else { .Some(version) }
+    let .Some((rel, newer, older)) = arbo.server.changelog.one(p.id, want)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let body = OneView {
+        release: PublicReleaseView {
+            version: rel.version,
+            released_on: rel.released_on,
+            title: rel.title,
+            sections: rel.sections,
+        },
+        newer: opt_head_view(newer),
+        older: opt_head_view(older),
+    }
+    arbo.server.ui.public_cache(arbo.server.ui.data_json(200, std.json.encode(body)))
+}
+
+/// Registers team and public changelog routes (`620..625`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects/{slug}/changelog", R_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/changelog", R_CREATE)?
+    b.add(.Put, "/api/ui/projects/{slug}/changelog/{id}", R_UPDATE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/changelog/{id}", R_DELETE)?
+    b.add(.Get, "/api/ui/public/{slug}/changelog", R_PUBLIC_INDEX)?
+    b.add(.Get, "/api/ui/public/{slug}/changelog/{version}", R_PUBLIC_ONE)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_LIST {
+        .Some(handle_list(req, path, state, now)?)
+    } else if rid == R_CREATE {
+        .Some(handle_create(req, path, state, now)?)
+    } else if rid == R_UPDATE {
+        .Some(handle_update(req, path, state, now)?)
+    } else if rid == R_DELETE {
+        .Some(handle_delete(req, path, state, now)?)
+    } else if rid == R_PUBLIC_INDEX {
+        .Some(handle_public_index(req)?)
+    } else if rid == R_PUBLIC_ONE {
+        .Some(handle_public_one(req)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched changelog route ids, returning `None` for other routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

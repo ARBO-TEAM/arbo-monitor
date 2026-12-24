@@ -1,0 +1,458 @@
+namespace arbo.server.notify.store
+
+/// One alert card as stored in SQLite. `Show` redacts `url` and `key` (SEC-22).
+@derive(Eq, std.Json)
+pub struct AlertCard {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub critical: bool
+    pub warning: bool
+    pub new_tickets: bool
+    pub ticket_moves: bool
+    pub digest: bool
+    pub section: str
+    pub enabled: bool
+    pub emails: Vec<str>
+    pub url: Option<str>
+    pub key: Option<str>
+    pub fixed: bool
+}
+
+impl std.Show for AlertCard {
+    fn show(c: AlertCard, mut s: str) {
+        s.push("AlertCard { id: ")
+        std.text.push_i64(mut s, c.id)
+        s.push(", kind: \"")
+        s.push(c.kind)
+        s.push("\", name: \"")
+        s.push(c.name)
+        s.push("\", section: \"")
+        s.push(c.section)
+        s.push("\", enabled: ")
+        std.text.push_bool(mut s, c.enabled)
+        s.push(", url: ")
+        if c.url is .Some(_) { s.push("Some(\"(hidden)\")") } else { s.push("None") }
+        s.push(", key: ")
+        if c.key is .Some(_) { s.push("Some(\"(hidden)\")") } else { s.push("None") }
+        s.push(" }")
+    }
+}
+
+/// Validated card fields ready to insert or update in `alert_cards`.
+@derive(Eq)
+pub struct SavedCard {
+    pub kind: str
+    pub name: str
+    pub critical: bool
+    pub warning: bool
+    pub new_tickets: bool
+    pub ticket_moves: bool
+    pub emails: Vec<str>
+    pub url: Option<str>
+    pub key: Option<str>
+}
+
+/// True when a saved card belongs to the `incidents` section.
+pub fn SavedCard.incidents(s: SavedCard) -> bool {
+    s.critical || s.warning
+}
+
+/// Which boolean column `listening_tx` filters on (no caller text ever enters SQL).
+@derive(Copy, Eq, Show)
+pub enum Listen {
+    Critical
+    Warning
+    NewTickets
+    TicketMoves
+    Digest
+}
+
+@derive(sql.Row)
+priv struct RawAlertCardRow {
+    priv id: i64
+    priv kind: str
+    priv name: str
+    priv critical: i64
+    priv warning: i64
+    priv new_tickets: i64
+    priv ticket_moves: i64
+    priv digest: i64
+    priv enabled: i64
+    priv emails: str
+    priv url: Option<str>
+    priv key: Option<str>
+}
+
+@derive(sql.Row)
+priv struct HeardRow {
+    priv chat_id: str
+    priv chat_title: str
+}
+
+/// Splits newline- or comma-separated email addresses, trimming blanks.
+pub fn split_emails(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\n' || b == ',' {
+            let part = std.text.trim(raw[start..i])
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        let tail = std.text.trim(raw[start..raw.len()])
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+priv fn card_from_raw(move r: RawAlertCardRow) -> AlertCard {
+    let critical = r.critical == 1
+    let warning = r.warning == 1
+    let section = if critical || warning { "incidents" } else { "tickets" }
+    let fixed = r.kind == "owner_email"
+    AlertCard {
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        critical,
+        warning,
+        new_tickets: r.new_tickets == 1,
+        ticket_moves: r.ticket_moves == 1,
+        digest: r.digest == 1,
+        section,
+        enabled: r.enabled == 1,
+        emails: split_emails(r.emails),
+        url: r.url,
+        key: r.key,
+        fixed,
+    }
+}
+
+priv fn flag_i64(on: bool) -> i64 {
+    if on { 1i64 } else { 0i64 }
+}
+
+priv fn join_lines(items: [str]) -> str {
+    let out = std.text.with_capacity(items.len() * 24)
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn max_cards_limit() -> i64 {
+    std.i64.saturating_add(std.i64.saturating_mul(2, arbo.core.caps.ALERT_CARDS), 5)
+}
+
+/// Incident cards first, then ticket cards; owner cards come first in a fixed order.
+pub fn list(project_id: i64) -> Vec<AlertCard> needs { sql.Db } fails { sql.Error } {
+    let cap = max_cards_limit()
+    let rows = sql"""
+        SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+        FROM alert_cards
+        WHERE project_id = $project_id
+        ORDER BY NOT (critical = 1 OR warning = 1),
+                 kind <> 'owner_email',
+                 CASE kind WHEN 'owner_email' THEN warning + new_tickets + 2 * ticket_moves END,
+                 id
+        LIMIT $cap
+    """.query_as<RawAlertCardRow>()?
+    let out: Vec<AlertCard> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(card_from_raw(rows[i].clone()))
+    }
+    out
+}
+
+/// Returns enabled alert cards listening to `what` inside `tx`.
+pub fn listening_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    what: Listen,
+) -> Vec<AlertCard> needs { sql.Db } fails { sql.Error } {
+    let cap = max_cards_limit()
+    let rows = match what {
+        .Critical => tx.query_as<RawAlertCardRow>(sql"""
+            SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+            FROM alert_cards WHERE project_id = $project_id AND enabled = 1 AND critical = 1 ORDER BY id LIMIT $cap
+        """)?,
+        .Warning => tx.query_as<RawAlertCardRow>(sql"""
+            SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+            FROM alert_cards WHERE project_id = $project_id AND enabled = 1 AND warning = 1 ORDER BY id LIMIT $cap
+        """)?,
+        .NewTickets => tx.query_as<RawAlertCardRow>(sql"""
+            SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+            FROM alert_cards WHERE project_id = $project_id AND enabled = 1 AND new_tickets = 1 ORDER BY id LIMIT $cap
+        """)?,
+        .TicketMoves => tx.query_as<RawAlertCardRow>(sql"""
+            SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+            FROM alert_cards WHERE project_id = $project_id AND enabled = 1 AND ticket_moves = 1 ORDER BY id LIMIT $cap
+        """)?,
+        .Digest => tx.query_as<RawAlertCardRow>(sql"""
+            SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+            FROM alert_cards WHERE project_id = $project_id AND enabled = 1 AND digest = 1 ORDER BY id LIMIT $cap
+        """)?,
+    }
+    let out: Vec<AlertCard> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(card_from_raw(rows[i].clone()))
+    }
+    out
+}
+
+/// Loads one alert card scoped to `project_id` inside `tx`.
+pub fn one_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> Option<AlertCard> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RawAlertCardRow>(sql"""
+        SELECT id, kind, name, critical, warning, new_tickets, ticket_moves, digest, enabled, emails, url, key
+        FROM alert_cards WHERE project_id = $project_id AND id = $id
+    """)?
+    match row {
+        .Some(r) => .Some(card_from_raw(r)),
+        .None => .None,
+    }
+}
+
+/// Counts custom (non-owner) cards in one section of `project_id`.
+pub fn own_count_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    incidents: bool,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let flag = flag_i64(incidents)
+    tx.scalar_opt<i64>(sql"""
+        SELECT count(*) FROM alert_cards
+        WHERE project_id = $project_id AND kind <> 'owner_email' AND (critical = 1 OR warning = 1) = $flag
+    """)? ?? 0
+}
+
+/// Inserts a new custom alert card and returns its row id.
+pub fn insert_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    s: SavedCard,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let emails_text = join_lines(s.emails.view_of())
+    let crit = flag_i64(s.critical)
+    let warn = flag_i64(s.warning)
+    let nt = flag_i64(s.new_tickets)
+    let tm = flag_i64(s.ticket_moves)
+    let _ = tx.exec(sql"""
+        INSERT INTO alert_cards
+            (project_id, kind, name, critical, warning, new_tickets, ticket_moves, emails, url, key)
+        VALUES ($project_id, ${s.kind}, ${s.name}, $crit, $warn, $nt, $tm, $emails_text, ${s.url}, ${s.key})
+    """)?
+    tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+}
+
+/// Updates a custom alert card; owner cards are never modified here.
+pub fn update_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    s: SavedCard,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let emails_text = join_lines(s.emails.view_of())
+    let crit = flag_i64(s.critical)
+    let warn = flag_i64(s.warning)
+    let nt = flag_i64(s.new_tickets)
+    let tm = flag_i64(s.ticket_moves)
+    let changed = tx.exec(sql"""
+        UPDATE alert_cards
+        SET kind = ${s.kind}, name = ${s.name}, critical = $crit, warning = $warn,
+            new_tickets = $nt, ticket_moves = $tm, emails = $emails_text, url = ${s.url}, key = ${s.key}
+        WHERE project_id = $project_id AND id = $id AND kind <> 'owner_email'
+    """)?
+    changed > 0
+}
+
+/// Deletes a custom alert card; owner cards are never deleted.
+pub fn delete_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        DELETE FROM alert_cards WHERE project_id = $project_id AND id = $id AND kind <> 'owner_email'
+    """)?
+    changed > 0
+}
+
+/// Toggles `enabled` on any alert card (including owner cards).
+pub fn set_enabled_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    id: i64,
+    on: bool,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let flag = flag_i64(on)
+    let changed = tx.exec(sql"""
+        UPDATE alert_cards SET enabled = $flag WHERE project_id = $project_id AND id = $id
+    """)?
+    changed > 0
+}
+
+/// Seeds the 5 fixed `owner_email` cards for a newly created project inside `tx`.
+pub fn create_owner_cards_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO alert_cards
+            (project_id, kind, name, critical, warning, digest, new_tickets, ticket_moves, enabled)
+        VALUES ($project_id, 'owner_email', 'Owner email', 1, 0, 0, 0, 0, 1),
+               ($project_id, 'owner_email', 'Owner email', 0, 1, 0, 0, 0, 1),
+               ($project_id, 'owner_email', 'Owner email', 0, 0, 1, 0, 0, 0),
+               ($project_id, 'owner_email', 'Owner email', 0, 0, 0, 1, 0, 0),
+               ($project_id, 'owner_email', 'Owner email', 0, 0, 0, 0, 1, 0)
+    """)?
+}
+
+priv const TG_TOKEN_KEY: str = "telegram_bot_token"
+priv const TG_NAME_KEY: str = "telegram_bot_name"
+priv const TG_OFFSET_KEY: str = "telegram_offset"
+
+/// Reads the configured global Telegram bot `(token, username)`, if any.
+pub fn tg_bot() -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let tok = arbo.server.settings.get_raw(TG_TOKEN_KEY)?
+    let .Some(token) = tok else {
+        return .None
+    }
+    if token.is_empty() {
+        return .None
+    }
+    let name = arbo.server.settings.get_raw(TG_NAME_KEY)? ?? ""
+    .Some((token, name))
+}
+
+priv fn set_raw_tx(mut tx: sql.Tx, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO settings (key, value) VALUES ($key, $value)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+    """)?
+}
+
+priv fn get_raw_tx(mut tx: sql.Tx, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = $key")?
+}
+
+/// Saves or clears the global Telegram bot credentials and resets `telegram_offset` to `0`.
+pub fn tg_set_bot_tx(
+    mut tx: sql.Tx,
+    bot: Option<(str, str)>,
+) needs { sql.Db } fails { sql.Error } {
+    let (token, name) = match bot {
+        .Some(pair) => pair,
+        .None => ("", ""),
+    }
+    set_raw_tx(mut tx, TG_TOKEN_KEY, token)?
+    set_raw_tx(mut tx, TG_NAME_KEY, name)?
+    set_raw_tx(mut tx, TG_OFFSET_KEY, "0")?
+}
+
+/// Returns the first Telegram update id not yet processed.
+pub fn tg_offset() -> i64 needs { sql.Db } fails { sql.Error } {
+    let raw = arbo.server.settings.get_raw(TG_OFFSET_KEY)? ?? "0"
+    std.num.parse_i64(std.text.trim(raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0i64,
+    }
+}
+
+/// Monotonically advances `telegram_offset` so concurrent checks never re-read an update.
+pub fn tg_advance_offset_tx(mut tx: sql.Tx, next: i64) needs { sql.Db } fails { sql.Error } {
+    let raw = get_raw_tx(mut tx, TG_OFFSET_KEY)? ?? "0"
+    let cur = std.num.parse_i64(std.text.trim(raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0i64,
+    }
+    if next > cur {
+        set_raw_tx(mut tx, TG_OFFSET_KEY, std.text.show(next))?
+    }
+}
+
+/// Replaces any previous/expired connect link for `project_id` with `code_hash`.
+pub fn tg_new_link_tx(
+    mut tx: sql.Tx,
+    code_hash: str,
+    project_id: i64,
+    expires_at: i64,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM telegram_links WHERE project_id = $project_id OR expires_at <= $now")?
+    let _ = tx.exec(sql"""
+        INSERT INTO telegram_links (code_hash, project_id, expires_at)
+        VALUES ($code_hash, $project_id, $expires_at)
+    """)?
+}
+
+/// Records that the bot heard `/start <code>` inside `(chat_id, title)` if the link is still live.
+pub fn tg_heard_tx(
+    mut tx: sql.Tx,
+    code_hash: str,
+    chat_id: str,
+    title: str,
+    now: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        UPDATE telegram_links
+        SET chat_id = $chat_id, chat_title = $title
+        WHERE code_hash = $code_hash AND expires_at > $now
+    """)?
+    changed > 0
+}
+
+/// Consumes a project's live link once heard in a chat and returns `(chat_id, title)`.
+pub fn tg_take_heard_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    code_hash: str,
+    now: i64,
+) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<HeardRow>(sql"""
+        SELECT chat_id, chat_title FROM telegram_links
+        WHERE code_hash = $code_hash AND project_id = $project_id AND expires_at > $now AND chat_id IS NOT NULL
+    """)?
+    match row {
+        .Some(r) => {
+            let _ = tx.exec(sql"DELETE FROM telegram_links WHERE code_hash = $code_hash")?
+            .Some((r.chat_id, r.chat_title))
+        }
+        .None => .None,
+    }
+}
+
+/// Saves a proved chat association so `telegram_bot` alert cards may post there (SEC-31).
+pub fn tg_prove_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    chat_id: str,
+    title: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO telegram_chats (project_id, chat_id, title, proved_at)
+        VALUES ($project_id, $chat_id, $title, $now)
+        ON CONFLICT (project_id, chat_id) DO UPDATE SET title = excluded.title, proved_at = excluded.proved_at
+    """)?
+}
+
+/// True when `project_id` has previously proved `chat_id` via its own connect link (SEC-31).
+pub fn tg_proved(project_id: i64, chat_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"""
+        SELECT count(*) FROM telegram_chats WHERE project_id = $project_id AND chat_id = $chat_id
+    """.scalar_opt<i64>()? ?? 0
+    n > 0
+}

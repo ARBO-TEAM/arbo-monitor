@@ -1,0 +1,114 @@
+namespace arbo.core.verdict
+
+priv const NOW: i64 = 10_000
+
+priv fn place_ok(name: str, age: i64) -> PlaceResult {
+    PlaceResult {
+        name: name.clone(),
+        newest: .Some(CheckSample { checked_at: NOW - age, ok: true, error: .None }),
+    }
+}
+
+priv fn place_fail(name: str, age: i64) -> PlaceResult {
+    PlaceResult {
+        name: name.clone(),
+        newest: .Some(CheckSample { checked_at: NOW - age, ok: false, error: .Some("HTTP 503") }),
+    }
+}
+
+priv fn place_none(name: str) -> PlaceResult {
+    PlaceResult { name: name.clone(), newest: .None }
+}
+
+test "spec 14.7 table holds" {
+    let one = [place_fail(THIS_SERVER, 0)]
+    assert judge(one, 60, 1, NOW) == .Failed { cause: "HTTP 503" }
+
+    let three_pass = [
+        place_fail(THIS_SERVER, 0),
+        place_ok("Jakarta", 5),
+        place_ok("Tokyo", 9),
+    ]
+    assert judge(three_pass, 60, 2, NOW) == .Passed
+
+    let three_fail = [
+        place_fail(THIS_SERVER, 0),
+        place_fail("Jakarta", 5),
+        place_ok("Tokyo", 9),
+    ]
+    assert judge(three_fail, 60, 2, NOW) is .Failed { .. }
+
+    let three_stale = [
+        place_fail(THIS_SERVER, 0),
+        place_ok("Jakarta", 151),
+        place_none("Tokyo"),
+    ]
+    assert judge(three_stale, 60, 2, NOW) is .Failed { .. }
+
+    let two_pass = [
+        place_ok(THIS_SERVER, 0),
+        place_fail("Jakarta", 3),
+    ]
+    assert judge(two_pass, 60, 2, NOW) == .Passed
+}
+
+test "quorum of one fails when any fresh place fails" {
+    let places = [
+        place_ok(THIS_SERVER, 0),
+        place_fail("Jakarta", 0),
+    ]
+    assert judge(places, 60, 1, NOW) == .Failed {
+        cause: "1 of 2 places failed: Jakarta: HTTP 503",
+    }
+}
+
+test "freshness ends two intervals and 30 seconds back" {
+    let at_150 = [
+        place_ok(THIS_SERVER, 0),
+        place_fail("Jakarta", 150),
+    ]
+    assert judge(at_150, 60, 2, NOW) == .Passed
+    assert judge(at_150, 60, 1, NOW) is .Failed { .. }
+
+    let at_151 = [
+        place_ok(THIS_SERVER, 0),
+        place_fail("Jakarta", 151),
+    ]
+    assert judge(at_151, 60, 1, NOW) == .Passed
+}
+
+test "cause names each failing place with fallback error text" {
+    let places = [
+        PlaceResult {
+            name: THIS_SERVER,
+            newest: .Some(CheckSample {
+                checked_at: NOW,
+                ok: false,
+                error: .Some("Timeout after 10000 ms"),
+            }),
+        },
+        PlaceResult {
+            name: "Jakarta",
+            newest: .Some(CheckSample { checked_at: NOW, ok: false, error: .None }),
+        },
+        PlaceResult {
+            name: "Tokyo",
+            newest: .Some(CheckSample { checked_at: NOW, ok: true, error: .None }),
+        },
+    ]
+    assert judge(places, 60, 2, NOW) == .Failed {
+        cause: "2 of 3 places failed: This server: Timeout after 10000 ms; Jakarta: Check failed",
+    }
+}
+
+test "nothing fresh or nothing failing passes" {
+    let empty_place = [place_none(THIS_SERVER)]
+    assert judge(empty_place, 60, 1, NOW) == .Passed
+
+    let all_ok = [
+        place_ok(THIS_SERVER, 0),
+        place_ok("Jakarta", 0),
+    ]
+    assert judge(all_ok, 60, 1, NOW) == .Passed
+    assert judge(all_ok, 60, 0, NOW) == .Passed
+}

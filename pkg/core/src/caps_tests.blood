@@ -1,0 +1,14 @@
+namespace arbo.core.caps
+
+test "each full message names its cap" {
+    assert MONITORS_FULL.contains("$MONITORS_PER_PROJECT")
+    assert HEARTBEATS_FULL.contains("$HEARTBEATS_PER_PROJECT")
+}
+
+test "derived caps match source and incident limits" {
+    assert SOURCES_PER_PROJECT == 200
+    assert OPEN_ITEMS == 4200
+    assert OPEN_INCIDENTS == 220
+    assert IMAGE_BYTES == 10_485_760
+    assert TICKET_IMAGE_BYTES == 15_728_640
+}

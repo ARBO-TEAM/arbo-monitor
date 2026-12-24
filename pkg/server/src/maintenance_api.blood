@@ -1,0 +1,428 @@
+namespace arbo.server.maintenance.api
+
+priv const R_LIST: u32 = 400
+priv const R_CREATE: u32 = 401
+priv const R_ONE: u32 = 402
+priv const R_UPDATE: u32 = 403
+priv const R_DELETE: u32 = 404
+priv const R_END: u32 = 405
+priv const R_V1_LIST: u32 = 406
+priv const R_V1_CREATE: u32 = 407
+priv const R_V1_ONE: u32 = 408
+priv const R_V1_UPDATE: u32 = 409
+priv const R_V1_DELETE: u32 = 410
+priv const R_V1_END: u32 = 411
+
+@derive(Copy, std.Json)
+priv struct IdView {
+    id: i64
+}
+
+@derive(std.Json)
+priv struct ItemView {
+    value: str
+    kind: str
+    name: str
+}
+
+@derive(std.Json)
+priv struct WindowView {
+    id: i64
+    title: str
+    message: str
+    starts_at: i64
+    ends_at: i64
+    state: str
+    items: Vec<ItemView>
+}
+
+@derive(std.Json)
+priv struct WindowListView {
+    windows: Vec<WindowView>
+    total: i64
+    page: i64
+    page_size: i64
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "maintenance operation failed" })
+}
+
+priv fn map_error(e: arbo.server.maintenance.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .Invalid { fields } => arbo.server.ui.Error.into_response(.Invalid { message: msg, fields: fields.clone() }),
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        .Full | .Started | .NotActive | .AlreadyEnded => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+    }
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn json_opt_i64(c: std.json.Cursor, key: str) -> Result<Option<i64>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(f) = field_opt else {
+        return .Ok(.None)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    match kind {
+        .Null => .Ok(.None),
+        .Number => {
+            try {
+                .Ok(.Some(f.as_i64()?))
+            } catch {
+                std.json.Bad { .. } => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+        }
+        _ => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+}
+
+priv fn json_str_array(c: std.json.Cursor, key: str) -> Result<Vec<str>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(arr) = field_opt else {
+        return .Ok([])
+    }
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    if !(kind is .Array) {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+    }
+    let out: Vec<str> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let s = elem.as_str() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn parse_input(body: [u8]) -> Result<arbo.server.maintenance.WindowInput, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let title = match arbo.server.ui.json_str_or(c, "title", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let message = match arbo.server.ui.json_str_or(c, "message", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let starts_at = match json_opt_i64(c, "starts_at") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let ends_at = match json_opt_i64(c, "ends_at") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let items = match json_str_array(c, "items") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(arbo.server.maintenance.WindowInput {
+        title,
+        message,
+        starts_at,
+        ends_at,
+        items,
+    })
+}
+
+priv fn to_window_view(
+    w: arbo.server.maintenance.Window,
+    names: [(arbo.server.incidents.ItemRef, str)],
+    now: i64,
+) -> WindowView {
+    let items: Vec<ItemView> = []
+    for i in 0..w.items.len() {
+        let r = w.items[i]
+        let found: Option<str> = for j in 0..names.len() {
+            if names[j].0 == r {
+                break .Some(names[j].1.clone())
+            }
+        } else {
+            .None
+        }
+        if found is .Some(name) {
+            items.push(ItemView {
+                value: r.key(),
+                kind: arbo.server.incidents.source_kind_str(r.kind),
+                name,
+            })
+        }
+    }
+    let st = arbo.core.maintenance.state(w.starts_at, w.ends_at, now)
+    WindowView {
+        id: w.id,
+        title: w.title.clone(),
+        message: w.message.clone(),
+        starts_at: w.starts_at,
+        ends_at: w.ends_at,
+        state: arbo.core.maintenance.State.as_str(st),
+        items,
+    }
+}
+
+priv fn handle_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let page_raw = arbo.server.ui.query_param(req, "page") ?? "1"
+    let parsed_page = std.num.parse_i64(std.text.trim(page_raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64,
+    }
+    let page_num = if parsed_page < 1 { 1i64 } else { parsed_page }
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let state_raw = arbo.server.ui.query_param(req, "state") ?? ""
+    let sort_raw = arbo.server.ui.query_param(req, "sort") ?? ""
+    let from_raw = arbo.server.ui.query_param(req, "from") ?? ""
+    let to_raw = arbo.server.ui.query_param(req, "to") ?? ""
+    let off = arbo.server.settings.utc_offset()?
+    let (from, to) = arbo.core.time.day_range(from_raw, to_raw, off)
+    let filter = arbo.server.maintenance.Filter {
+        q,
+        state: arbo.core.maintenance.State.parse(state_raw),
+        oldest: sort_raw == "oldest",
+        from,
+        to,
+    }
+    let (windows, total) = arbo.server.maintenance.page(p.id, page_num, filter, now)?
+    let names = arbo.server.incidents.item_names(p.id)?
+    let views: Vec<WindowView> = Vec.with_capacity(windows.len())
+    for i in 0..windows.len() {
+        views.push(to_window_view(windows[i].clone(), names.view_of(), now))
+    }
+    arbo.server.ui.data_json(200, std.json.encode(WindowListView {
+        windows: views,
+        total,
+        page: page_num,
+        page_size: arbo.core.caps.WINDOWS_PAGE,
+    }))
+}
+
+priv fn handle_one(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(w) = arbo.server.maintenance.one(p.id, id)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let names = arbo.server.incidents.item_names(p.id)?
+    arbo.server.ui.data_json(200, std.json.encode(to_window_view(w, names.view_of(), now)))
+}
+
+priv fn handle_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let input = match parse_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        let id = arbo.server.maintenance.create(p.id, input, now)?
+        arbo.server.ui.created_json(std.json.encode(IdView { id }))
+    } catch {
+        arbo.server.maintenance.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.maintenance.Error.Full => map_error(.Full),
+        arbo.server.maintenance.Error.Started => map_error(.Started),
+        arbo.server.maintenance.Error.NotActive => map_error(.NotActive),
+        arbo.server.maintenance.Error.AlreadyEnded => map_error(.AlreadyEnded),
+        arbo.server.maintenance.Error.NotFound => map_error(.NotFound),
+        err => fail err,
+    }
+}
+
+priv fn handle_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let input = match parse_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    try {
+        arbo.server.maintenance.update(p.id, id, input, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.maintenance.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.maintenance.Error.Full => map_error(.Full),
+        arbo.server.maintenance.Error.Started => map_error(.Started),
+        arbo.server.maintenance.Error.NotActive => map_error(.NotActive),
+        arbo.server.maintenance.Error.AlreadyEnded => map_error(.AlreadyEnded),
+        arbo.server.maintenance.Error.NotFound => map_error(.NotFound),
+        err => fail err,
+    }
+}
+
+priv fn handle_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.maintenance.delete(p.id, id, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.maintenance.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.maintenance.Error.Full => map_error(.Full),
+        arbo.server.maintenance.Error.Started => map_error(.Started),
+        arbo.server.maintenance.Error.NotActive => map_error(.NotActive),
+        arbo.server.maintenance.Error.AlreadyEnded => map_error(.AlreadyEnded),
+        arbo.server.maintenance.Error.NotFound => map_error(.NotFound),
+        err => fail err,
+    }
+}
+
+priv fn handle_end(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.maintenance.end_now(p.id, id, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.maintenance.Error.Invalid { fields } => map_error(.Invalid { fields }),
+        arbo.server.maintenance.Error.Full => map_error(.Full),
+        arbo.server.maintenance.Error.Started => map_error(.Started),
+        arbo.server.maintenance.Error.NotActive => map_error(.NotActive),
+        arbo.server.maintenance.Error.AlreadyEnded => map_error(.AlreadyEnded),
+        arbo.server.maintenance.Error.NotFound => map_error(.NotFound),
+        err => fail err,
+    }
+}
+
+/// Registers maintenance window routes under both `/api/ui/projects/{slug}` and `/api/v1/projects/{slug}`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects/{slug}/maintenance", R_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/maintenance", R_CREATE)?
+    b.add(.Get, "/api/ui/projects/{slug}/maintenance/{id}", R_ONE)?
+    b.add(.Put, "/api/ui/projects/{slug}/maintenance/{id}", R_UPDATE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/maintenance/{id}", R_DELETE)?
+    b.add(.Post, "/api/ui/projects/{slug}/maintenance/{id}/end", R_END)?
+
+    b.add(.Get, "/api/v1/projects/{slug}/maintenance", R_V1_LIST)?
+    b.add(.Post, "/api/v1/projects/{slug}/maintenance", R_V1_CREATE)?
+    b.add(.Get, "/api/v1/projects/{slug}/maintenance/{id}", R_V1_ONE)?
+    b.add(.Put, "/api/v1/projects/{slug}/maintenance/{id}", R_V1_UPDATE)?
+    b.add(.Delete, "/api/v1/projects/{slug}/maintenance/{id}", R_V1_DELETE)?
+    b.add(.Post, "/api/v1/projects/{slug}/maintenance/{id}/end", R_V1_END)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_LIST || rid == R_V1_LIST {
+        .Some(handle_list(req, path, state, now)?)
+    } else if rid == R_CREATE || rid == R_V1_CREATE {
+        .Some(handle_create(req, path, state, now)?)
+    } else if rid == R_ONE || rid == R_V1_ONE {
+        .Some(handle_one(req, path, state, now)?)
+    } else if rid == R_UPDATE || rid == R_V1_UPDATE {
+        .Some(handle_update(req, path, state, now)?)
+    } else if rid == R_DELETE || rid == R_V1_DELETE {
+        .Some(handle_delete(req, path, state, now)?)
+    } else if rid == R_END || rid == R_V1_END {
+        .Some(handle_end(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched maintenance route ids, returning `None` for non-maintenance routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

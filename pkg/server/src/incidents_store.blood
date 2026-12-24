@@ -1,0 +1,871 @@
+namespace arbo.server.incidents.store
+
+/// Raw row projection for `incidents` joined with its newest `status_updates.label`.
+@derive(sql.Row)
+pub struct RawIncidentRow {
+    pub id: i64
+    pub origin: str
+    pub title: str
+    pub severity: str
+    pub cause: Option<str>
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub last_label: Option<str>
+    pub excluded: Option<str>
+    pub excluded_at: Option<i64>
+    pub excluded_by: Option<str>
+}
+
+/// Raw row projection for cross-project incident listings.
+@derive(sql.Row)
+pub struct RawIncidentWithProjectRow {
+    pub id: i64
+    pub origin: str
+    pub title: str
+    pub severity: str
+    pub cause: Option<str>
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub last_label: Option<str>
+    pub excluded: Option<str>
+    pub excluded_at: Option<i64>
+    pub excluded_by: Option<str>
+    pub project_id: i64
+}
+
+/// Raw row projection for `incident_sources`.
+@derive(Copy, sql.Row)
+pub struct RawSourceRow {
+    pub fail_streak: i64
+    pub open_incident_id: Option<i64>
+    pub down_since: Option<i64>
+}
+
+/// Raw row projection for `incident_items`.
+@derive(sql.Row)
+pub struct RawIncidentItemRow {
+    pub incident_id: i64
+    pub source_kind: str
+    pub source_id: i64
+}
+
+/// Raw row projection for `status_updates` joined with `users.email`.
+@derive(sql.Row)
+pub struct RawUpdateRow {
+    pub incident_id: i64
+    pub label: str
+    pub message: str
+    pub author_email: Option<str>
+    pub created_at: i64
+    pub author_key: Option<str>
+}
+
+/// Raw open item state projection.
+@derive(sql.Row)
+pub struct RawStateRow {
+    pub source_kind: str
+    pub source_id: i64
+    pub origin: str
+}
+
+/// Raw automatic incident interval for a project.
+@derive(sql.Row)
+pub struct RawAutoIntervalRow {
+    pub source_kind: str
+    pub source_id: i64
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+}
+
+/// Raw `[started_at, resolved_at)` span projection.
+@derive(Copy, sql.Row)
+pub struct RawSpanRow {
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+}
+
+/// Raw `(origin, resolved_at)` projection for updates and reclassification.
+@derive(sql.Row)
+pub struct RawOriginEndRow {
+    pub origin: str
+    pub resolved_at: Option<i64>
+}
+
+/// Raw `(started_at, severity)` projection returned when closing an automatic incident.
+@derive(sql.Row)
+pub struct RawStartSeverityRow {
+    pub started_at: i64
+    pub severity: str
+}
+
+/// Raw aggregate stats for one item over a time period.
+@derive(Copy, sql.Row)
+pub struct RawPeriodStatsRow {
+    pub incidents: i64
+    pub down_s: i64
+    pub longest_s: Option<i64>
+    pub average_s: Option<i64>
+}
+
+/// Raw project id with whether any open incident on its items is automatic.
+@derive(Copy, sql.Row)
+pub struct RawOpenProjectRow {
+    pub project_id: i64
+    pub has_auto: i64
+}
+
+/// Raw `(source_kind, source_id)` projection.
+@derive(sql.Row)
+pub struct RawSourceRefRow {
+    pub source_kind: str
+    pub source_id: i64
+}
+
+/// Single-column integer row helper avoiding `query_col`.
+@derive(Copy, sql.Row)
+priv struct RawIdRow {
+    source_id: i64
+}
+
+/// Input parameters for inserting a new status update.
+@derive(Eq, Show)
+pub struct NewUpdateRow {
+    pub incident_id: i64
+    pub label: str
+    pub message: str
+    pub author_id: Option<i64>
+    pub author_key: Option<str>
+    pub created_at: i64
+}
+
+/// Input parameters for inserting a new automatic incident.
+@derive(Eq, Show)
+pub struct NewAutoIncident {
+    pub project_id: i64
+    pub source_kind: str
+    pub source_id: i64
+    pub title: str
+    pub severity: str
+    pub cause: str
+    pub now: i64
+}
+
+/// Input parameters for inserting a new manual incident.
+@derive(Eq, Show)
+pub struct NewManualIncident {
+    pub project_id: i64
+    pub title: str
+    pub severity: str
+    pub message: str
+    pub author_id: Option<i64>
+    pub author_key: Option<str>
+    pub now: i64
+}
+
+/// Filter parameters for cross-project incident listings.
+@derive(Eq, Show)
+pub struct AcrossFilter {
+    pub q: str
+    pub state: str
+    pub severity: str
+    pub sort: str
+    pub from: Option<i64>
+    pub to: Option<i64>
+}
+
+priv fn int_csv(ids: [i64]) -> str {
+    let out = std.text.with_capacity(ids.len() * 6)
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        std.text.push_i64(mut out, ids[i])
+    }
+    out
+}
+
+priv fn search_term(q: str) -> str {
+    let lowered = std.text.lower(std.text.trim(q))
+    arbo.core.token.prefix_of(lowered, 100)
+}
+
+priv fn across_order_sql(sort: str) -> str {
+    if sort == "newest" {
+        "i.started_at DESC, i.id DESC"
+    } else if sort == "oldest" {
+        "i.started_at ASC, i.id ASC"
+    } else if sort == "warning_first" {
+        "(i.severity = 'critical') ASC, i.started_at DESC, i.id DESC"
+    } else if sort == "project" {
+        "(SELECT name FROM projects WHERE id = i.project_id) COLLATE NOCASE, i.started_at DESC, i.id DESC"
+    } else if sort == "project_desc" {
+        "(SELECT name FROM projects WHERE id = i.project_id) COLLATE NOCASE DESC, i.started_at DESC, i.id DESC"
+    } else {
+        "(i.severity = 'critical') DESC, i.started_at DESC, i.id DESC"
+    }
+}
+
+priv fn across_state_sql(state: str) -> str {
+    if state == "resolved" {
+        "i.resolved_at IS NOT NULL"
+    } else if state == "all" {
+        "1"
+    } else {
+        "i.resolved_at IS NULL"
+    }
+}
+
+/// Loads persisted incident engine state for `(kind_str, id)` inside `tx`.
+pub fn load_source_tx(
+    mut tx: sql.Tx,
+    kind_str: str,
+    id: i64,
+) -> Option<RawSourceRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawSourceRow>(sql"""
+        SELECT fail_streak, open_incident_id, down_since
+        FROM incident_sources
+        WHERE source_kind = $kind_str AND source_id = $id
+    """)?
+}
+
+/// Upserts persisted incident engine state for `(kind_str, id)` inside `tx`.
+pub fn save_source_tx(
+    mut tx: sql.Tx,
+    kind_str: str,
+    id: i64,
+    fail_streak: i64,
+    open_incident_id: Option<i64>,
+    down_since: Option<i64>,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO incident_sources (source_kind, source_id, fail_streak, open_incident_id, down_since)
+        VALUES ($kind_str, $id, $fail_streak, $open_incident_id, $down_since)
+        ON CONFLICT (source_kind, source_id) DO UPDATE SET
+            fail_streak = excluded.fail_streak,
+            open_incident_id = excluded.open_incident_id,
+            down_since = excluded.down_since
+    """)?
+}
+
+/// Deletes `incident_sources` row for `(kind_str, id)` inside `tx`.
+pub fn forget_source_tx(
+    mut tx: sql.Tx,
+    kind_str: str,
+    id: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        DELETE FROM incident_sources WHERE source_kind = $kind_str AND source_id = $id
+    """)?
+}
+
+/// Inserts a row into `status_updates` inside `tx`.
+pub fn insert_update_tx(mut tx: sql.Tx, row: NewUpdateRow) needs { sql.Db } fails { sql.Error } {
+    let incident_id = row.incident_id
+    let label = row.label
+    let message = row.message
+    let author_id = row.author_id
+    let author_key = row.author_key
+    let created_at = row.created_at
+    let _ = tx.exec(sql"""
+        INSERT INTO status_updates (incident_id, label, message, author_id, author_key, created_at)
+        VALUES ($incident_id, $label, $message, $author_id, $author_key, $created_at)
+    """)?
+}
+
+/// Opens a new automatic incident, links its source item, and writes the initial update.
+pub fn open_auto_tx(mut tx: sql.Tx, row: NewAutoIncident) -> i64 needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let title = row.title
+    let severity = row.severity
+    let cause = row.cause
+    let now = row.now
+    let source_kind = row.source_kind
+    let source_id = row.source_id
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO incidents (project_id, origin, title, severity, cause, started_at)
+        VALUES ($project_id, 'auto', $title, $severity, $cause, $now)
+        RETURNING id
+    """)?
+    let _ = tx.exec(sql"""
+        INSERT INTO incident_items (incident_id, source_kind, source_id)
+        VALUES ($id, $source_kind, $source_id)
+    """)?
+    insert_update_tx(mut tx, NewUpdateRow {
+        incident_id: id,
+        label: "investigating",
+        message: "Detected: $cause.",
+        author_id: .None,
+        author_key: .None,
+        created_at: now,
+    })?
+    id
+}
+
+/// Marks an incident resolved if still open and appends a system `resolved` update.
+pub fn resolve_with_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    message: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        UPDATE incidents SET resolved_at = $now WHERE id = $id AND resolved_at IS NULL
+    """)?
+    insert_update_tx(mut tx, NewUpdateRow {
+        incident_id: id,
+        label: "resolved",
+        message: message.clone(),
+        author_id: .None,
+        author_key: .None,
+        created_at: now,
+    })?
+}
+
+/// Closes an automatic incident with `message` (or `"Recovered after ..."` when `None`).
+pub fn resolve_auto_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    message: Option<str>,
+    now: i64,
+) -> Option<RawStartSeverityRow> needs { sql.Db } fails { sql.Error } {
+    let .Some(info) = tx.query_opt<RawStartSeverityRow>(sql"""
+        SELECT started_at, severity FROM incidents WHERE id = $id
+    """)? else {
+        return .None
+    }
+    let dur = std.i64.saturating_sub(now, info.started_at)
+    let body = match message {
+        .Some(m) => m.clone(),
+        .None => "Recovered after ${arbo.core.time.duration(dur)}.",
+    }
+    resolve_with_tx(mut tx, id, body, now)?
+    .Some(info)
+}
+
+/// Closes an automatic incident resolved by hand and resets its source's streak and open link.
+pub fn release_auto_tx(
+    mut tx: sql.Tx,
+    id: i64,
+    now: i64,
+) -> Option<RawStartSeverityRow> needs { sql.Db } fails { sql.Error } {
+    let .Some(info) = tx.query_opt<RawStartSeverityRow>(sql"""
+        SELECT started_at, severity FROM incidents WHERE id = $id
+    """)? else {
+        return .None
+    }
+    let _ = tx.exec(sql"""
+        UPDATE incidents SET resolved_at = $now WHERE id = $id AND resolved_at IS NULL
+    """)?
+    let _ = tx.exec(sql"""
+        UPDATE incident_sources
+        SET fail_streak = 0, open_incident_id = NULL, down_since = NULL
+        WHERE open_incident_id = $id
+    """)?
+    .Some(info)
+}
+
+/// Reads `(origin, resolved_at)` for an incident scoped to `project_id`.
+pub fn origin_and_end_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    incident_id: i64,
+) -> Option<RawOriginEndRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RawOriginEndRow>(sql"""
+        SELECT origin, resolved_at FROM incidents WHERE id = $incident_id AND project_id = $project_id
+    """)?
+}
+
+/// Appends a status update and resolves an open manual incident when `label == "resolved"`.
+pub fn add_update_tx(
+    mut tx: sql.Tx,
+    row: NewUpdateRow,
+    origin: str,
+    was_resolved: bool,
+) needs { sql.Db } fails { sql.Error } {
+    let incident_id = row.incident_id
+    let is_resolve = row.label == "resolved"
+    let created_at = row.created_at
+    insert_update_tx(mut tx, row)?
+    if is_resolve && origin == "manual" && !was_resolved {
+        let _ = tx.exec(sql"""
+            UPDATE incidents SET resolved_at = $created_at WHERE id = $incident_id
+        """)?
+    }
+}
+
+/// Opens a manual incident, attaches validated items, and inserts its opening `investigating` update.
+pub fn open_manual_tx(
+    mut tx: sql.Tx,
+    row: NewManualIncident,
+    items: [(str, i64)],
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let title = row.title
+    let severity = row.severity
+    let now = row.now
+    let author_id = row.author_id
+    let author_key = row.author_key
+    let message = row.message
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO incidents (project_id, origin, title, severity, started_at, created_by)
+        VALUES ($project_id, 'manual', $title, $severity, $now, $author_id)
+        RETURNING id
+    """)?
+    for i in 0..items.len() {
+        let it = items[i]
+        let sk = it.0
+        let sid = it.1
+        let _ = tx.exec(sql"""
+            INSERT OR IGNORE INTO incident_items (incident_id, source_kind, source_id)
+            VALUES ($id, $sk, $sid)
+        """)?
+    }
+    insert_update_tx(mut tx, NewUpdateRow {
+        incident_id: id,
+        label: "investigating",
+        message: message.clone(),
+        author_id,
+        author_key: author_key.clone(),
+        created_at: now,
+    })?
+    id
+}
+
+/// Sets or clears an incident's exclusion classification (`planned`, `false_alarm`, or `None`).
+pub fn set_class_tx(
+    mut tx: sql.Tx,
+    incident_id: i64,
+    class_col: Option<str>,
+    by: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let at_opt: Option<i64> = if class_col is .Some(_) { .Some(now) } else { .None }
+    let by_opt: Option<str> = if class_col is .Some(_) { .Some(by.clone()) } else { .None }
+    let _ = tx.exec(sql"""
+        UPDATE incidents
+        SET excluded = $class_col, excluded_at = $at_opt, excluded_by = $by_opt
+        WHERE id = $incident_id
+    """)?
+}
+
+/// Lists newest `caps.PROJECT_INCIDENTS` incidents for `project_id`.
+pub fn list(
+    project_id: i64,
+    open: Option<bool>,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Vec<RawIncidentRow> needs { sql.Db } fails { sql.Error } {
+    let filter = match open {
+        .Some(true) => "i.resolved_at IS NULL",
+        .Some(false) => "i.resolved_at IS NOT NULL",
+        .None => "1",
+    }
+    let limit = arbo.core.caps.PROJECT_INCIDENTS
+    sql"""
+        SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+               (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+               i.excluded, i.excluded_at, i.excluded_by
+        FROM incidents i
+        WHERE i.project_id = $project_id
+          AND ${sql.unsafe_raw(filter)}
+          AND ($from IS NULL OR i.resolved_at IS NULL OR i.resolved_at > $from)
+          AND ($to IS NULL OR i.started_at < $to)
+        ORDER BY i.started_at DESC, i.id DESC
+        LIMIT $limit
+    """.query_as<RawIncidentRow>()?
+}
+
+/// Finds one incident scoped to `project_id`.
+pub fn find(project_id: i64, id: i64) -> Option<RawIncidentRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+               (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+               i.excluded, i.excluded_at, i.excluded_by
+        FROM incidents i
+        WHERE i.project_id = $project_id AND i.id = $id
+    """.query_opt<RawIncidentRow>()?
+}
+
+/// Selection window for public incidents touching public monitors or heartbeats.
+@derive(Copy, Eq, Show)
+pub enum Touching {
+    Window { since: i64 }
+    Open
+    ResolvedSince { since: i64 }
+    Before { cursor: Option<(i64, i64)> }
+    Between { from: i64, to: i64 }
+}
+
+priv fn touching_source_clause(mon_ids: [i64], hb_ids: [i64]) -> str {
+    let m_empty = mon_ids.is_empty()
+    let h_empty = hb_ids.is_empty()
+    if !m_empty && !h_empty {
+        let m_csv = int_csv(mon_ids)
+        let h_csv = int_csv(hb_ids)
+        "((it.source_kind = 'monitor' AND it.source_id IN ($m_csv)) OR (it.source_kind = 'heartbeat' AND it.source_id IN ($h_csv)))"
+    } else if !m_empty {
+        let m_csv = int_csv(mon_ids)
+        "(it.source_kind = 'monitor' AND it.source_id IN ($m_csv))"
+    } else {
+        let h_csv = int_csv(hb_ids)
+        "(it.source_kind = 'heartbeat' AND it.source_id IN ($h_csv))"
+    }
+}
+
+/// Non-excluded incidents in `project_id` touching one of `mon_ids` or `hb_ids`, newest first.
+pub fn touching(
+    project_id: i64,
+    mon_ids: [i64],
+    hb_ids: [i64],
+    which: Touching,
+    limit: i64,
+) -> Vec<RawIncidentRow> needs { sql.Db } fails { sql.Error } {
+    if mon_ids.is_empty() && hb_ids.is_empty() {
+        return []
+    }
+    let src_sql = touching_source_clause(mon_ids, hb_ids)
+    match which {
+        .Window { since } => sql"""
+            SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+                   (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+                   i.excluded, i.excluded_at, i.excluded_by
+            FROM incidents i
+            WHERE i.project_id = $project_id
+              AND i.excluded IS NULL
+              AND (i.started_at >= $since OR i.resolved_at IS NULL)
+              AND EXISTS (
+                  SELECT 1 FROM incident_items it
+                  WHERE it.incident_id = i.id AND ${sql.unsafe_raw(src_sql)}
+              )
+            ORDER BY i.started_at DESC, i.id DESC
+            LIMIT $limit
+        """.query_as<RawIncidentRow>()?,
+        .Open => sql"""
+            SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+                   (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+                   i.excluded, i.excluded_at, i.excluded_by
+            FROM incidents i
+            WHERE i.project_id = $project_id
+              AND i.excluded IS NULL
+              AND i.resolved_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM incident_items it
+                  WHERE it.incident_id = i.id AND ${sql.unsafe_raw(src_sql)}
+              )
+            ORDER BY i.started_at DESC, i.id DESC
+            LIMIT $limit
+        """.query_as<RawIncidentRow>()?,
+        .ResolvedSince { since } => sql"""
+            SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+                   (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+                   i.excluded, i.excluded_at, i.excluded_by
+            FROM incidents i
+            WHERE i.project_id = $project_id
+              AND i.excluded IS NULL
+              AND i.resolved_at IS NOT NULL
+              AND i.started_at >= $since
+              AND EXISTS (
+                  SELECT 1 FROM incident_items it
+                  WHERE it.incident_id = i.id AND ${sql.unsafe_raw(src_sql)}
+              )
+            ORDER BY i.started_at DESC, i.id DESC
+            LIMIT $limit
+        """.query_as<RawIncidentRow>()?,
+        .Between { from, to } => sql"""
+            SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+                   (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+                   i.excluded, i.excluded_at, i.excluded_by
+            FROM incidents i
+            WHERE i.project_id = $project_id
+              AND i.excluded IS NULL
+              AND i.started_at >= $from
+              AND i.started_at < $to
+              AND EXISTS (
+                  SELECT 1 FROM incident_items it
+                  WHERE it.incident_id = i.id AND ${sql.unsafe_raw(src_sql)}
+              )
+            ORDER BY i.started_at DESC, i.id DESC
+            LIMIT $limit
+        """.query_as<RawIncidentRow>()?,
+        .Before { cursor } => {
+            let (ct, cid) = cursor ?? (std.i64.MAX, std.i64.MAX)
+            sql"""
+                SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+                       (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+                       i.excluded, i.excluded_at, i.excluded_by
+                FROM incidents i
+                WHERE i.project_id = $project_id
+                  AND i.excluded IS NULL
+                  AND (i.started_at < $ct OR (i.started_at = $ct AND i.id < $cid))
+                  AND EXISTS (
+                      SELECT 1 FROM incident_items it
+                      WHERE it.incident_id = i.id AND ${sql.unsafe_raw(src_sql)}
+                  )
+                ORDER BY i.started_at DESC, i.id DESC
+                LIMIT $limit
+            """.query_as<RawIncidentRow>()?
+        }
+    }
+}
+
+/// Counts status updates on `incident_id` inside `tx`.
+pub fn count_updates_tx(mut tx: sql.Tx, incident_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM status_updates WHERE incident_id = $incident_id")?
+}
+
+/// True when `project_id` has reached `caps.OPEN_MANUAL_PER_PROJECT` open manual incidents.
+pub fn manual_full(project_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let open = sql"""
+        SELECT count(*) FROM incidents
+        WHERE project_id = $project_id AND origin = 'manual' AND resolved_at IS NULL
+    """.scalar<i64>()?
+    open >= arbo.core.caps.OPEN_MANUAL_PER_PROJECT
+}
+
+/// True inside `tx` when `project_id` has reached `caps.OPEN_MANUAL_PER_PROJECT` open manual incidents.
+pub fn manual_full_tx(mut tx: sql.Tx, project_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let open = tx.scalar<i64>(sql"""
+        SELECT count(*) FROM incidents
+        WHERE project_id = $project_id AND origin = 'manual' AND resolved_at IS NULL
+    """)?
+    open >= arbo.core.caps.OPEN_MANUAL_PER_PROJECT
+}
+
+/// Lists items attached to `incident_id` inside `tx`.
+pub fn items_tx(mut tx: sql.Tx, incident_id: i64) -> Vec<RawIncidentItemRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SOURCES_PER_PROJECT
+    tx.query_as<RawIncidentItemRow>(sql"""
+        SELECT incident_id, source_kind, source_id
+        FROM incident_items
+        WHERE incident_id = $incident_id
+        LIMIT $cap
+    """)?
+}
+
+/// Lists items attached to `incident_ids` (at most `caps.SOURCES_PER_PROJECT` per incident).
+pub fn items_of(incident_ids: [i64]) -> Vec<RawIncidentItemRow> needs { sql.Db } fails { sql.Error } {
+    if incident_ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(incident_ids)
+    let cap = arbo.core.caps.SOURCES_PER_PROJECT
+    sql"""
+        SELECT incident_id, source_kind, source_id
+        FROM (
+            SELECT *, row_number() OVER (PARTITION BY incident_id) AS rn
+            FROM incident_items
+            WHERE incident_id IN (${sql.unsafe_raw(csv)})
+        )
+        WHERE rn <= $cap
+    """.query_as<RawIncidentItemRow>()?
+}
+
+/// Lists newest `per_incident` updates for each id in `incident_ids`, newest first.
+pub fn updates_of(incident_ids: [i64], per_incident: i64) -> Vec<RawUpdateRow> needs { sql.Db } fails { sql.Error } {
+    if incident_ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(incident_ids)
+    sql"""
+        SELECT s.incident_id, s.label, s.message, u.email AS author_email, s.created_at, s.author_key
+        FROM (
+            SELECT *, row_number() OVER (PARTITION BY incident_id ORDER BY created_at DESC, id DESC) AS rn
+            FROM status_updates
+            WHERE incident_id IN (${sql.unsafe_raw(csv)})
+        ) s
+        LEFT JOIN users u ON u.id = s.author_id
+        WHERE s.rn <= $per_incident
+        ORDER BY s.created_at DESC, s.id DESC
+    """.query_as<RawUpdateRow>()?
+}
+
+/// Lists open incident item states for `project_id`.
+pub fn states_for(project_id: i64) -> Vec<RawStateRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.OPEN_ITEMS
+    sql"""
+        SELECT it.source_kind, it.source_id, i.origin
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE i.project_id = $project_id AND i.resolved_at IS NULL
+        LIMIT $cap
+    """.query_as<RawStateRow>()?
+}
+
+/// Lists automatic, non-excluded incident intervals for `project_id` overlapping `[since, +inf)`.
+pub fn auto_intervals(project_id: i64, since: i64) -> Vec<RawAutoIntervalRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SPANS
+    sql"""
+        SELECT it.source_kind, it.source_id, i.started_at, i.resolved_at
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE i.project_id = $project_id
+          AND i.origin = 'auto'
+          AND i.excluded IS NULL
+          AND (i.resolved_at IS NULL OR i.resolved_at >= $since)
+        ORDER BY i.started_at DESC, i.id DESC
+        LIMIT $cap
+    """.query_as<RawAutoIntervalRow>()?
+}
+
+/// Lists automatic, non-excluded spans for one item overlapping `[since, until)`.
+pub fn source_spans(
+    kind_str: str,
+    id: i64,
+    since: i64,
+    until: i64,
+) -> Vec<RawSpanRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.SPANS
+    sql"""
+        SELECT i.started_at, i.resolved_at
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE it.source_kind = $kind_str
+          AND it.source_id = $id
+          AND i.origin = 'auto'
+          AND i.excluded IS NULL
+          AND (i.resolved_at IS NULL OR i.resolved_at >= $since)
+          AND i.started_at < $until
+        ORDER BY i.started_at DESC, i.id DESC
+        LIMIT $cap
+    """.query_as<RawSpanRow>()?
+}
+
+/// Aggregate automatic, non-excluded incident stats for one item overlapping `[since, until)`.
+pub fn period_stats(
+    kind_str: str,
+    id: i64,
+    since: i64,
+    until: i64,
+) -> RawPeriodStatsRow needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT count(*) AS incidents,
+               coalesce(sum(min(coalesce(i.resolved_at, $until), $until) - max(i.started_at, $since)), 0) AS down_s,
+               max(coalesce(i.resolved_at, $until) - i.started_at) AS longest_s,
+               CAST(avg(coalesce(i.resolved_at, $until) - i.started_at) AS INTEGER) AS average_s
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE it.source_kind = $kind_str
+          AND it.source_id = $id
+          AND i.origin = 'auto'
+          AND i.excluded IS NULL
+          AND coalesce(i.resolved_at, $until) > $since
+          AND i.started_at < $until
+    """.query_opt<RawPeriodStatsRow>()?
+    row ?? RawPeriodStatsRow { incidents: 0, down_s: 0, longest_s: .None, average_s: .None }
+}
+
+/// Newest automatic, non-excluded incident for one item.
+pub fn last_auto(kind_str: str, id: i64) -> Option<RawSpanRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT i.started_at, i.resolved_at
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE it.source_kind = $kind_str
+          AND it.source_id = $id
+          AND i.origin = 'auto'
+          AND i.excluded IS NULL
+        ORDER BY i.started_at DESC, i.id DESC
+        LIMIT 1
+    """.query_opt<RawSpanRow>()?
+}
+
+/// Counts open incidents in `project_id`.
+pub fn open_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT count(*) FROM incidents WHERE project_id = $project_id AND resolved_at IS NULL
+    """.scalar<i64>()?
+}
+
+/// Returns ids among `ids` of `kind_str` that are down with `auto_incident` switched off.
+pub fn down_without_incident_for_kind(
+    kind_str: str,
+    ids: [i64],
+) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() {
+        return []
+    }
+    let csv = int_csv(ids)
+    let rows = sql"""
+        SELECT source_id
+        FROM incident_sources
+        WHERE source_kind = $kind_str
+          AND down_since IS NOT NULL
+          AND open_incident_id IS NULL
+          AND source_id IN (${sql.unsafe_raw(csv)})
+    """.query_as<RawIdRow>()?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].source_id)
+    }
+    out
+}
+
+/// Lists each project with an open incident on an item and whether any is automatic.
+pub fn open_item_projects() -> Vec<RawOpenProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT i.project_id, max(i.origin = 'auto') AS has_auto
+        FROM incidents i
+        JOIN incident_items it ON it.incident_id = i.id
+        WHERE i.resolved_at IS NULL
+        GROUP BY i.project_id
+    """.query_as<RawOpenProjectRow>()?
+}
+
+/// Lists all sources currently down without an open incident (`auto_incident` off).
+pub fn down_sources_without_incident() -> Vec<RawSourceRefRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT source_kind, source_id
+        FROM incident_sources
+        WHERE down_since IS NOT NULL AND open_incident_id IS NULL
+    """.query_as<RawSourceRefRow>()?
+}
+
+/// Reads one page of incidents across every project (or projects owned by `owner`).
+pub fn across(
+    owner: Option<i64>,
+    f: AcrossFilter,
+    limit: i64,
+    offset: i64,
+) -> Vec<RawIncidentWithProjectRow> needs { sql.Db } fails { sql.Error } {
+    let state_sql = across_state_sql(f.state)
+    let order_sql = across_order_sql(f.sort)
+    let q = search_term(f.q)
+    let severity = f.severity
+    let from = f.from
+    let to = f.to
+    sql"""
+        SELECT i.id, i.origin, i.title, i.severity, i.cause, i.started_at, i.resolved_at,
+               (SELECT label FROM status_updates WHERE incident_id = i.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_label,
+               i.excluded, i.excluded_at, i.excluded_by, i.project_id
+        FROM incidents i
+        WHERE ${sql.unsafe_raw(state_sql)}
+          AND ($owner IS NULL OR i.project_id IN (SELECT id FROM projects WHERE owner_id = $owner))
+          AND ($q = '' OR instr(lower(i.title), $q) > 0 OR ('inc-' || i.id) = $q
+               OR i.project_id IN (SELECT id FROM projects WHERE instr(lower(name), $q) > 0))
+          AND ($severity = '' OR i.severity = $severity)
+          AND ($from IS NULL OR i.resolved_at IS NULL OR i.resolved_at > $from)
+          AND ($to IS NULL OR i.started_at < $to)
+        ORDER BY ${sql.unsafe_raw(order_sql)}
+        LIMIT $limit OFFSET $offset
+    """.query_as<RawIncidentWithProjectRow>()?
+}
+
+/// Counts total incidents matching `f` across every project (or projects owned by `owner`).
+pub fn count_across(owner: Option<i64>, f: AcrossFilter) -> i64 needs { sql.Db } fails { sql.Error } {
+    let state_sql = across_state_sql(f.state)
+    let q = search_term(f.q)
+    let severity = f.severity
+    let from = f.from
+    let to = f.to
+    sql"""
+        SELECT count(*)
+        FROM incidents i
+        WHERE ${sql.unsafe_raw(state_sql)}
+          AND ($owner IS NULL OR i.project_id IN (SELECT id FROM projects WHERE owner_id = $owner))
+          AND ($q = '' OR instr(lower(i.title), $q) > 0 OR ('inc-' || i.id) = $q
+               OR i.project_id IN (SELECT id FROM projects WHERE instr(lower(name), $q) > 0))
+          AND ($severity = '' OR i.severity = $severity)
+          AND ($from IS NULL OR i.resolved_at IS NULL OR i.resolved_at > $from)
+          AND ($to IS NULL OR i.started_at < $to)
+    """.scalar<i64>()?
+}

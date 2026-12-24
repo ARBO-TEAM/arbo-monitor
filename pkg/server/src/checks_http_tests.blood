@@ -1,0 +1,868 @@
+namespace arbo.server.app
+
+priv const C_BASE: str = "http://localhost:7466"
+
+priv fn c_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer CSeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(4200)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(c_next_seed(state), n)
+    }
+}
+
+priv fn c_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7466,
+        base_url: C_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@localhost>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn c_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 20, 30, 40, 50, 60, 70]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn c_cookie_pair(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn c_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn c_ui_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$C_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", C_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn c_v1_req(method: http.Method, path: str, bearer: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$C_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let req = base.with_header("Authorization", "Bearer $bearer")?
+    let with_ct = if method is .Get | .Head | .Options {
+        req
+    } else {
+        req.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_ct
+    } else {
+        with_ct.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn c_login(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let body = "{\"email\":\"$email\",\"password\":\"$password\"}"
+    let res = http.Call.execute(c_ui_req(.Post, "/api/ui/login", "", body)?)?
+    assert res.status == 204
+    c_cookie_pair(res)
+}
+
+priv fn c_invite_token(link: str) -> str {
+    let pair = std.text.split_once(link, "/invite/") catch {
+        NotFound { .. } => return ""
+    }
+    pair.after
+}
+
+priv fn c_data_i64(json: str, field: str) -> i64 fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_i64()?
+}
+
+priv fn c_data_str(json: str, field: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_str()?
+}
+
+priv fn c_has_error_field(json: str, field: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let found = c.field("error").get_field("fields") catch {
+        std.json.Bad { .. } => return false,
+    }
+    match found {
+        .Some(fields) => {
+            let f = fields.get_field(field) catch {
+                std.json.Bad { .. } => return false,
+            }
+            f is .Some(_)
+        }
+        .None => false,
+    }
+}
+
+priv fn c_count_char(s: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ch {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn c_bucket(idx: u64, total: i64, ok: i64, avg_ms: i64) -> arbo.server.checks.chart.Bucket {
+    arbo.server.checks.chart.Bucket { index: idx, total, ok, avg_ms: .Some(avg_ms) }
+}
+
+priv fn c_repeat_str(count: u64, unit: str) -> str {
+    let out = std.text.with_capacity(count * unit.len())
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn c_setup_users_and_projects() -> (str, str, str, str, str, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let admin = c_login("admin@example.com", "admin-pass-123")?
+    let tl1_inv = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/admin/users", admin, "{\"email\":\"tl1@example.com\",\"role\":\"tl\"}")?)?)?
+    let tl1_tok = c_invite_token(c_data_str(tl1_inv, "link")?)
+    assert http.Call.execute(c_ui_req(.Post, "/api/ui/invites/$tl1_tok", "", "{\"password\":\"tl1-pass-123\",\"password_confirm\":\"tl1-pass-123\"}")?)?.status == 204
+    let tl1 = c_login("tl1@example.com", "tl1-pass-123")?
+
+    let sup_inv = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/admin/users", admin, "{\"email\":\"sup@example.com\",\"role\":\"supervisor\"}")?)?)?
+    let sup_tok = c_invite_token(c_data_str(sup_inv, "link")?)
+    assert http.Call.execute(c_ui_req(.Post, "/api/ui/invites/$sup_tok", "", "{\"password\":\"sup-pass-123\",\"password_confirm\":\"sup-pass-123\"}")?)?.status == 204
+    let sup = c_login("sup@example.com", "sup-pass-123")?
+
+    let p1 = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects", tl1, "{\"name\":\"Alpha\",\"homepage_url\":\"https://alpha.example\"}")?)?)?
+    let p2 = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Beta\",\"homepage_url\":\"https://beta.example\"}")?)?)?
+    (admin, tl1, sup, c_data_str(p1, "slug")?, c_data_str(p2, "slug")?, p1)
+}
+
+test "checks HTTP CRUD, validation 422, batch rollback, pins cap 6, counts, and delete cascade" {
+    provide { std.sys.Clock.Test, CSeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let state = arbo.server.state.AppState.new(c_config(), c_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let (admin, tl1, sup, slug1, slug2, _) = c_setup_users_and_projects()?
+
+            let opts = http.Call.execute(c_ui_req(.Get, "/api/ui/check-options", tl1, "")?)?
+            assert opts.status == 200
+            let opts_body = c_body(opts)?
+            assert opts_body.contains("\"intervals\"")
+            assert opts_body.contains("\"periods\"")
+            assert opts_body.contains("\"graces\"")
+
+            // 422 field errors for monitor validation (timeout_s renamed from timeout_ms).
+            let bad_mon = "{\"name\":\"Bad\",\"kind\":\"http\",\"url\":\"https://ok.test\",\"interval_s\":\"60\",\"timeout_s\":\"99\",\"expected_status\":\"9xx\",\"fails_to_open\":\"0\",\"headers\":\"Host: evil.com\",\"severity\":\"warning\"}"
+            let bad_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors", tl1, bad_mon)?)?
+            assert bad_res.status == 422
+            let bad_txt = c_body(bad_res)?
+            assert c_has_error_field(bad_txt, "timeout_s")
+            assert c_has_error_field(bad_txt, "expected_status")
+            assert c_has_error_field(bad_txt, "fails_to_open")
+            assert c_has_error_field(bad_txt, "headers")
+
+            // 422 field errors for heartbeat validation.
+            let bad_hb = "{\"name\":\"BadHB\",\"period_s\":\"7\",\"grace_s\":\"999\",\"severity\":\"warning\"}"
+            let bad_hb_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/heartbeats", tl1, bad_hb)?)?
+            assert bad_hb_res.status == 422
+            let bad_hb_txt = c_body(bad_hb_res)?
+            assert c_has_error_field(bad_hb_txt, "period_s")
+            assert c_has_error_field(bad_hb_txt, "grace_s")
+
+            // Create 7 monitors in slug1 and 1 in slug2.
+            let m_ids: Vec<i64> = []
+            for i in 0..7 {
+                let payload = "{\"name\":\"Mon $i\",\"kind\":\"http\",\"url\":\"https://m$i.example/health\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\"}"
+                let r = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors", tl1, payload)?)?
+                assert r.status == 201
+                m_ids.push(c_data_i64(c_body(r)?, "id")?)
+            }
+            let other_mon = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug2/monitors", admin, "{\"name\":\"Other\",\"kind\":\"http\",\"url\":\"https://o.example\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\"}")?)?
+            assert other_mon.status == 201
+            let other_id = c_data_i64(c_body(other_mon)?, "id")?
+
+            // Cross-project monitor 404.
+            assert http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/$other_id", tl1, "")?)?.status == 404
+            assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/$other_id/paused", tl1, "{\"paused\":true}")?)?.status == 404
+
+            // Update and pause/resume.
+            let m0 = m_ids[0]
+            let upd = "{\"name\":\"Mon Zero\",\"kind\":\"http\",\"url\":\"https://m0.example/ok\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"200\",\"severity\":\"critical\"}"
+            assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/$m0", tl1, upd)?)?.status == 204
+            assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/$m0/paused", tl1, "{\"paused\":true}")?)?.status == 204
+            let det0 = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/$m0", tl1, "")?)?)?
+            assert det0.contains("\"state\":\"paused\"")
+            assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/$m0/paused", tl1, "{\"paused\":false}")?)?.status == 204
+
+            // Batch rollback when a cross-project id is mixed in.
+            let mixed = "{\"action\":\"pause\",\"ids\":[${m_ids[1]},$other_id]}"
+            assert http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors/batch", tl1, mixed)?)?.status == 404
+            let det1 = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/${m_ids[1]}", tl1, "")?)?)?
+            assert !det1.contains("\"state\":\"paused\"")
+
+            // Batch pause + resume succeeds atomically.
+            let ok_batch = "{\"action\":\"pause\",\"ids\":[${m_ids[1]},${m_ids[2]}]}"
+            let bp = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors/batch", tl1, ok_batch)?)?
+            assert bp.status == 200
+            assert c_data_i64(c_body(bp)?, "count")? == 2
+            let ok_resume = "{\"action\":\"resume\",\"ids\":[${m_ids[1]},${m_ids[2]}]}"
+            assert http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors/batch", tl1, ok_resume)?)?.status == 200
+
+            // Supervisor can pin up to 6 monitors; the 7th returns 422.
+            for i in 0..6 {
+                assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/${m_ids[i]}/pin", sup, "")?)?.status == 204
+            }
+            let pin7 = http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/${m_ids[6]}/pin", sup, "")?)?
+            assert pin7.status == 422
+            assert http.Call.execute(c_ui_req(.Delete, "/api/ui/projects/$slug1/monitors/${m_ids[0]}/pin", sup, "")?)?.status == 204
+            assert http.Call.execute(c_ui_req(.Put, "/api/ui/projects/$slug1/monitors/${m_ids[6]}/pin", sup, "")?)?.status == 204
+
+            // Create heartbeat and check tab counts wired into projects.blood.
+            let hb_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/heartbeats", tl1, "{\"name\":\"Nightly\",\"period_s\":\"3600\",\"grace_s\":\"300\",\"severity\":\"warning\"}")?)?
+            assert hb_res.status == 201
+            let hb_id = c_data_i64(c_body(hb_res)?, "id")?
+
+            let head = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1", tl1, "")?)?)?
+            let hc = std.json.Cursor.new(std.bytes.of_str(head).view_of()).field("data")?.field("counts")?
+            assert hc.field("monitors")?.as_i64()? == 7
+            assert hc.field("heartbeats")?.as_i64()? == 1
+
+            let ov = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/overview", tl1, "")?)?)?
+            assert ov.contains("\"monitors\"")
+            assert ov.contains("\"heartbeats\"")
+            assert ov.contains("\"chart\"")
+
+            // Batch delete removes monitor 6.
+            let bd = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors/batch", tl1, "{\"action\":\"delete\",\"ids\":[${m_ids[6]}]}")?)?
+            assert bd.status == 200
+            assert c_data_i64(c_body(bd)?, "count")? == 1
+            assert http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/${m_ids[6]}", tl1, "")?)?.status == 404
+
+            // Deleting a project clears daily_summaries via forget_project_tx.
+            let _ = sql"INSERT INTO daily_summaries (source_kind, source_id, day, checks_total, checks_ok, downtime_s) VALUES (${"monitor"}, $m0, ${"2023-11-13"}, 10, 10, 0)".exec()?
+            let _ = sql"INSERT INTO daily_summaries (source_kind, source_id, day, checks_total, checks_ok, downtime_s) VALUES (${"heartbeat"}, $hb_id, ${"2023-11-13"}, 4, 4, 0)".exec()?
+            assert sql"SELECT count(*) FROM daily_summaries".scalar<i64>()? == 2
+            assert http.Call.execute(c_ui_req(.Delete, "/api/ui/projects/$slug1", admin, "{\"confirm\":\"Alpha\"}")?)?.status == 204
+            assert sql"SELECT count(*) FROM daily_summaries".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "SEC-22 redaction and /api/v1 key scope isolation on monitors and heartbeats" {
+    provide { std.sys.Clock.Test, CSeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let state = arbo.server.state.AppState.new(c_config(), c_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let (admin, tl1, sup, slug1, slug2, _) = c_setup_users_and_projects()?
+
+            // Project secret value must never leak to anyone.
+            let sec_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/secrets", tl1, "{\"name\":\"API_TOK\",\"value\":\"ultra-secret-val-999\"}")?)?
+            assert sec_res.status == 201
+            let sid = c_data_i64(c_body(sec_res)?, "id")?
+
+            let mon_json = "{\"name\":\"Hook\",\"kind\":\"http\",\"url\":\"https://api.example.test/health?token=qsec#fsec\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\",\"method\":\"POST\",\"headers\":\"X-Api-Key: hdr-secret-1\\nX-Trace: hdr-secret-2\",\"body\":\"secret-payload-body\",\"auth_kind\":\"basic\",\"auth_secret_id\":$sid,\"auth_user\":\"svc-account\"}"
+            let m_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/monitors", tl1, mon_json)?)?
+            assert m_res.status == 201
+            let mid = c_data_i64(c_body(m_res)?, "id")?
+
+            let h_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/heartbeats", tl1, "{\"name\":\"Sync\",\"period_s\":\"3600\",\"grace_s\":\"300\",\"severity\":\"warning\"}")?)?
+            assert h_res.status == 201
+            let hid = c_data_i64(c_body(h_res)?, "id")?
+
+            let k_ref = c_data_str(c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl1, "{\"name\":\"rf\",\"scope\":\"ref_ids\"}")?)?)?, "key")?
+            let k_read = c_data_str(c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl1, "{\"name\":\"rd\",\"scope\":\"read\"}")?)?)?, "key")?
+            let k_write = c_data_str(c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl1, "{\"name\":\"wr\",\"scope\":\"write\"}")?)?)?, "key")?
+
+            // Owner and super_admin see full monitor config and ping_url, never project_secrets.value.
+            let owner_det = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/$mid", tl1, "")?)?)?
+            assert owner_det.contains("?token=qsec#fsec")
+            assert owner_det.contains("hdr-secret-1")
+            assert owner_det.contains("secret-payload-body")
+            assert owner_det.contains("svc-account")
+            assert !owner_det.contains("ultra-secret-val-999")
+
+            let admin_hb = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/heartbeats/$hid", admin, "")?)?)?
+            assert admin_hb.contains("/ping/")
+
+            // Supervisor sees redacted monitor fields and null ping_url.
+            let sup_det = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/monitors/$mid", sup, "")?)?)?
+            assert sup_det.contains("https://api.example.test/health?(hidden)")
+            assert sup_det.contains("X-Api-Key: (hidden)\\nX-Trace: (hidden)")
+            assert sup_det.contains("\"body\":\"(hidden)\"")
+            assert sup_det.contains("\"auth_user\":\"(hidden)\"")
+            assert !sup_det.contains("qsec")
+            assert !sup_det.contains("hdr-secret-1")
+            assert !sup_det.contains("secret-payload-body")
+            assert !sup_det.contains("svc-account")
+            assert !sup_det.contains("ultra-secret-val-999")
+
+            let sup_hb = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug1/heartbeats/$hid", sup, "")?)?)?
+            assert sup_hb.contains("\"ping_url\":null")
+
+            // Read API key sees the exact same SEC-22 redaction.
+            let rk_det = c_body(http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug1/monitors/$mid", k_read, "", "")?)?)?
+            assert rk_det.contains("https://api.example.test/health?(hidden)")
+            assert rk_det.contains("X-Api-Key: (hidden)")
+            assert rk_det.contains("\"body\":\"(hidden)\"")
+            assert rk_det.contains("\"auth_user\":\"(hidden)\"")
+            assert !rk_det.contains("qsec")
+            assert !rk_det.contains("ultra-secret-val-999")
+
+            let rk_hb = c_body(http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug1/heartbeats/$hid", k_read, "", "")?)?)?
+            assert rk_hb.contains("\"ping_url\":null")
+
+            // API key scope matrix and cross-slug 404 ignoring session cookie.
+            assert http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug1/monitors", k_ref, "", "")?)?.status == 403
+            assert http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug1/heartbeats", k_ref, "", "")?)?.status == 403
+            assert http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug1/monitors", k_read, "", "")?)?.status == 200
+            assert http.Call.execute(c_v1_req(.Post, "/api/v1/projects/$slug1/monitors", k_read, "", "{\"name\":\"X\",\"kind\":\"http\",\"url\":\"https://x.test\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\"}")?)?.status == 403
+            assert http.Call.execute(c_v1_req(.Put, "/api/v1/projects/$slug1/monitors/$mid/paused", k_read, "", "{\"paused\":true}")?)?.status == 403
+            assert http.Call.execute(c_v1_req(.Delete, "/api/v1/projects/$slug1/monitors/$mid", k_read, "", "")?)?.status == 403
+            assert http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug2/monitors", k_read, admin, "")?)?.status == 404
+            assert http.Call.execute(c_v1_req(.Get, "/api/v1/projects/$slug2/heartbeats", k_write, admin, "")?)?.status == 404
+            assert http.Call.execute(c_v1_req(.Put, "/api/v1/projects/$slug1/monitors/$mid/pin", k_write, admin, "")?)?.status == 404
+
+            // Write key can create, pause, and delete monitors and heartbeats.
+            let wk_m = http.Call.execute(c_v1_req(.Post, "/api/v1/projects/$slug1/monitors", k_write, "", "{\"name\":\"WK\",\"kind\":\"http\",\"url\":\"https://wk.test\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\"}")?)?
+            assert wk_m.status == 201
+            let wk_mid = c_data_i64(c_body(wk_m)?, "id")?
+            assert http.Call.execute(c_v1_req(.Put, "/api/v1/projects/$slug1/monitors/$wk_mid/paused", k_write, "", "{\"paused\":true}")?)?.status == 204
+            assert http.Call.execute(c_v1_req(.Delete, "/api/v1/projects/$slug1/monitors/$wk_mid", k_write, "", "")?)?.status == 204
+
+            let wk_h = http.Call.execute(c_v1_req(.Post, "/api/v1/projects/$slug1/heartbeats", k_write, "", "{\"name\":\"WKH\",\"period_s\":\"3600\",\"grace_s\":\"300\",\"severity\":\"warning\"}")?)?
+            assert wk_h.status == 201
+            let wk_hid = c_data_i64(c_body(wk_h)?, "id")?
+            assert http.Call.execute(c_v1_req(.Delete, "/api/v1/projects/$slug1/heartbeats/$wk_hid", k_write, "", "")?)?.status == 204
+        }
+    }
+}
+
+test "ping endpoints support GET/HEAD/POST, separate buckets, UTF-8 1 KiB fail truncation, and >128 KiB body" {
+    provide { std.sys.Clock.Test, CSeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let state = arbo.server.state.AppState.new(c_config(), c_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let admin = c_login("admin@example.com", "admin-pass-123")?
+            let p = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Jobs\",\"homepage_url\":\"https://jobs.example\"}")?)?)?
+            let slug = c_data_str(p, "slug")?
+            let hb_r = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug/heartbeats", admin, "{\"name\":\"ETL\",\"period_s\":\"3600\",\"grace_s\":\"300\",\"severity\":\"warning\"}")?)?
+            let hid = c_data_i64(c_body(hb_r)?, "id")?
+            let det = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug/heartbeats/$hid", admin, "")?)?)?
+            let ping_url = c_data_str(det, "ping_url")?
+
+            // Unknown token -> 404.
+            let unk = http.Call.execute(http.ClientRequest.get("$C_BASE/ping/does-not-exist"))?
+            assert unk.status == 404
+            assert c_body(unk)? == "not found"
+
+            // First OK ping succeeds, immediate second OK ping in same second -> 429 with Retry-After.
+            let ok1 = http.Call.execute(http.ClientRequest.get(ping_url))?
+            assert ok1.status == 200
+            assert c_body(ok1)? == "OK"
+            let rl1 = http.Call.execute(http.ClientRequest.head(ping_url))?
+            assert rl1.status == 429
+            assert rl1.header("retry-after") is .Some(_)
+
+            // Separate `pingfail:` bucket allows `/fail` in the exact same second.
+            let fail_body = c_repeat_str(1023, "a")
+            fail_body.push("ézzz")
+            let f1 = http.Call.execute(http.ClientRequest.post("$ping_url/fail").with_text_body(fail_body))?
+            assert f1.status == 200
+            assert c_body(f1)? == "OK"
+            let f2 = http.Call.execute(http.ClientRequest.get("$ping_url/fail"))?
+            assert f2.status == 429
+            assert c_body(f2)? == "slow down"
+            assert f2.header("retry-after") is .Some(_)
+
+            // Truncated cause stops at 1023 bytes (drops split 2-byte UTF-8 'é' cleanly).
+            let stored_cause = sql"SELECT cause FROM pings WHERE heartbeat_id = $hid AND kind = 'fail' ORDER BY id DESC LIMIT 1".scalar<str>()?
+            assert stored_cause.len() == 1023
+            std.bytes.validate_utf8(std.bytes.of_str(stored_cause).view_of())?
+
+            // Next second accepts >128 KiB POST /ping/{token} body (bypasses 128 KiB limit).
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000 })
+            let big_body = c_repeat_str(135_000, "x")
+            let big_ok = http.Call.execute(http.ClientRequest.post(ping_url).with_text_body(big_body))?
+            assert big_ok.status == 200
+            assert c_body(big_ok)? == "OK"
+        }
+    }
+}
+
+test "charts, sparklines, series, and retention preserve daily_summaries while sweeping >7d raw rows" {
+    let gap = arbo.server.checks.chart.day([c_bucket(0, 2, 2, 100), c_bucket(1, 2, 2, 50), c_bucket(3, 2, 2, 100)])
+    assert c_count_char(gap.path, 'M') == 2
+    assert c_count_char(gap.path, 'L') == 1
+
+    let weighted = arbo.server.checks.chart.day([c_bucket(0, 3, 3, 100), c_bucket(5, 1, 0, 500)])
+    assert weighted.uptime == .Some("75.00%")
+    assert weighted.mean_ms == .Some(200)
+    assert weighted.fails.len() == 1
+
+    let empty_day = arbo.server.checks.chart.day([])
+    assert empty_day.path.is_empty() && empty_day.uptime is .None && empty_day.mean_ms is .None
+
+    assert arbo.server.checks.chart.summary(["up", "down", "issue"], "monitor").1 == "1 of 3 monitors is down."
+    assert arbo.server.checks.chart.summary(["up", "issue"], "monitor").1 == "1 of 2 monitors has an open issue."
+    assert arbo.server.checks.chart.summary(["up", "maintenance", "issue"], "monitor").0 == "issue"
+    assert arbo.server.checks.chart.summary(["up", "maintenance"], "monitor").1 == "1 of 2 monitors is in maintenance."
+    assert arbo.server.checks.chart.summary(["up", "unknown"], "monitor").1 == "All 2 monitors are up."
+    assert arbo.server.checks.chart.summary(["unknown"], "heartbeat").1 == "Waiting for the first check of 1 heartbeat."
+    assert arbo.server.checks.chart.summary(["paused", "paused"], "monitor").0 == "paused"
+    assert arbo.server.checks.chart.summary(["up", "paused", "up"], "monitor").1 == "2 up and 1 paused."
+
+    let stat_wait = arbo.server.checks.chart.next_ping_stat(.Some(1_000 + 3 * 3_600 + 960), 1_000, 0)
+    assert stat_wait.value == "in 3h 16m"
+    assert stat_wait.tone == "plain"
+    let stat_late = arbo.server.checks.chart.next_ping_stat(.Some(960), 1_000, 0)
+    assert stat_late.value == "Late by 40s"
+    assert stat_late.sub == "ARBO is opening an incident"
+    assert stat_late.tone == "down"
+    let stat_missed = arbo.server.checks.chart.next_ping_stat(.None, 1_000, 0)
+    assert stat_missed.value == "Missed"
+
+    let w_day = arbo.server.checks.chart.Window.new(.Day, 1_700_000_999, 0)
+    assert (w_day.from % 900) == 0 && w_day.buckets == 96
+    let w_month = arbo.server.checks.chart.Window.new(.Month, 1_700_000_999, 0)
+    assert (w_month.from % 86_400) == 0 && w_month.buckets == 30
+
+    provide { std.sys.Clock.Fixed, CSeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let admin_u = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", 1_700_000_000)?
+        let p = arbo.server.projects.create(
+            admin_u,
+            arbo.server.projects.ProjectInput {
+                name: "Charts",
+                owner_email: "",
+                description: "",
+                homepage_url: "https://charts.example",
+                icon: "",
+            },
+            1_700_000_000,
+        )?
+        let m_in = arbo.server.checks.input.MonitorInput.defaults()
+        m_in.name = "Web"
+        m_in.url = "https://web.example"
+        let .Done { id: mid } = arbo.server.checks.create_monitor(p.id, m_in, 1_700_000_000)? else {
+            assert false
+            return
+        }
+        let now = 1_700_006_400i64
+        let today = arbo.core.time.day_start(now)
+        let yesterday = today - 86_400
+        let old_ts = now - (8 * 86_400)
+        // Old check (>7d) and yesterday check (rolled up) and today check (live slots).
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms) VALUES ($mid, $old_ts, 1, 200, 120)".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms) VALUES ($mid, ${yesterday + 3600}, 1, 200, 80)".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms) VALUES ($mid, ${yesterday + 7200}, 0, 500, 240)".exec()?
+        let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms) VALUES ($mid, ${today + 900}, 1, 200, 50)".exec()?
+        // Expired session should be purged by retention.run.
+        let _ = sql"INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (${admin_u.id}, ${"expired-hash"}, ${now - 10})".exec()?
+
+        let rep = arbo.server.checks.retention.run(now)?
+        assert rep.days_rolled_up == 1
+        assert rep.raw_deleted >= 2
+        assert rep.expired_deleted == 1
+
+        let y_label = arbo.core.time.day(yesterday)
+        let sum_total = sql"SELECT checks_total FROM daily_summaries WHERE source_kind = 'monitor' AND source_id = $mid AND day = $y_label".scalar<i64>()?
+        let sum_ok = sql"SELECT checks_ok FROM daily_summaries WHERE source_kind = 'monitor' AND source_id = $mid AND day = $y_label".scalar<i64>()?
+        assert sum_total == 2 && sum_ok == 1
+        assert sql"SELECT count(*) FROM check_results WHERE checked_at < ${now - arbo.server.checks.retention.RAW_KEEP_S}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 0
+        assert arbo.server.settings.get_raw("rollup_through")? == .Some(std.text.show(yesterday))
+
+        let .Some(mon) = arbo.server.checks.find_monitor(p.id, mid)? else {
+            assert false
+            return
+        }
+        let month_s = arbo.server.checks.series.monitor_series(mon, .Month, now, 0)?
+        assert month_s.total >= 3
+        let sparks = arbo.server.checks.series.last_day_sparklines(p.id, now)?
+        assert sparks.get_cloned(mid) is .Some(_)
+        let ov_chart = arbo.server.checks.series.project_overview_chart(p.id, .None, now, 0)?
+        assert ov_chart.lines.len() == 1
+    }
+}
+
+priv struct OrderTrace {
+    events: Vec<str>
+    write_txs: u64
+    queries: u64
+}
+
+priv fn c_new_trace_slot() -> std.sync.Shared<std.sync.Mutex<OrderTrace>> {
+    std.sync.Shared.new_mutex<OrderTrace>(OrderTrace {
+        events: [],
+        write_txs: 0,
+        queries: 0,
+    })
+}
+
+priv fn c_trace_event(slot: view std.sync.Shared<std.sync.Mutex<OrderTrace>>, tag: str) {
+    std.sync.Shared.with_mutex<OrderTrace, ()>(slot, |mut t: OrderTrace| {
+        t.events.push(tag.clone())
+    })
+}
+
+priv fn c_trace_query(slot: view std.sync.Shared<std.sync.Mutex<OrderTrace>>, sql_text: str) {
+    std.sync.Shared.with_mutex<OrderTrace, ()>(slot, |mut t: OrderTrace| {
+        t.queries = std.u64.saturating_add(t.queries, 1)
+        if sql_text.contains("UPDATE monitors SET next_check_at") {
+            t.events.push("claim")
+        } else if sql_text.contains("INSERT INTO check_results") {
+            t.events.push("insert")
+        }
+    })
+}
+
+priv fn c_trace_begin(slot: view std.sync.Shared<std.sync.Mutex<OrderTrace>>, mode: sql.TxMode) {
+    std.sync.Shared.with_mutex<OrderTrace, ()>(slot, |mut t: OrderTrace| {
+        if mode is .Immediate | .Exclusive {
+            t.write_txs = std.u64.saturating_add(t.write_txs, 1)
+        }
+    })
+}
+
+priv layer TracingDb(trace: std.sync.Shared<std.sync.Mutex<OrderTrace>>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        c_trace_query(trace, s)
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        c_trace_query(trace, s)
+        sql.Db.exec_script(s)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        c_trace_begin(trace, mode)
+        sql.Db.begin(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+    }
+}
+
+priv layer TracingProber(now: i64, trace: std.sync.Shared<std.sync.Mutex<OrderTrace>>): arbo.server.checks.probe.Prober {
+    fn run_job(_job: arbo.server.checks.probe.Job) -> arbo.server.checks.probe.CheckResult {
+        c_trace_event(trace, "probe")
+        arbo.server.checks.probe.CheckResult {
+            checked_at: now,
+            ok: true,
+            status_code: .Some(200),
+            latency_ms: 12,
+            error: .None,
+            cert_expires_at: .None,
+        }
+    }
+}
+
+test "scheduler enforces zero-query idle, fair-share, claim-before-probe, missed sweep, and 500-monitor batching" {
+    provide { std.sys.Clock.Live, CSeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let now = 1_700_000_000i64
+        let admin_u = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", now)?
+        let p_ids: Vec<i64> = []
+        for i in 0..5 {
+            let p = arbo.server.projects.create(
+                admin_u,
+                arbo.server.projects.ProjectInput {
+                    name: "Bench $i",
+                    owner_email: "",
+                    description: "",
+                    homepage_url: "https://bench$i.example",
+                    icon: "",
+                },
+                now,
+            )?
+            p_ids.push(p.id)
+        }
+
+        // Insert 500 monitors: project 0 gets 400, projects 1..4 get 25 each, all due at `now + 300`.
+        sql.tx_write(|mut tx: sql.Tx| {
+            for i in 0..500 {
+                let pid = if i < 400 { p_ids[0] } else { p_ids[1 + (i - 400) / 25] }
+                let m = arbo.server.checks.input.MonitorInput.defaults()
+                m.name = "M$i"
+                m.url = "https://m$i.example"
+                let _ = arbo.server.checks.store.insert_monitor_tx(mut tx, pid, m, now + 300)?
+            }
+        })?
+
+        let state = arbo.server.state.AppState.new(c_config(), c_sip_key())
+        defer arbo.server.state.AppState.release(move state)
+        arbo.server.checks.refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == now + 300
+
+        let stub_table = arbo.server.checks.probe.StubTable.new(arbo.server.checks.probe.CheckResult {
+            checked_at: now,
+            ok: true,
+            status_code: .Some(200),
+            latency_ms: 15,
+            error: .None,
+            cert_expires_at: .None,
+        })
+
+        // Zero-query idle check enforced by both TickReport and sql.QueryBudget.
+        let idle_used = provide { sql.QueryBudget(100), arbo.server.checks.probe.Prober.Stub(stub_table), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
+            let rep = arbo.server.checks.scheduler.tick_once(state, now)?
+            assert rep.queries_run == 0
+            assert rep.tx_count == 0
+            assert rep.monitors_claimed == 0
+            sql.QueryBudgetCtrl.used()
+        }
+        assert idle_used == 0
+
+        // Fair-share and claim-before-probe check with check_concurrency = 10 when all 500 become due.
+        let _ = sql"UPDATE monitors SET next_check_at = $now".exec()?
+        arbo.server.settings.set("check_concurrency", 10)?
+        arbo.server.checks.refresh_due_caches(state)?
+        let fair_trace = c_new_trace_slot()
+        defer std.sync.Shared.release_mutex<OrderTrace>(move fair_trace)
+        provide { TracingDb(fair_trace), TracingProber(now, fair_trace), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
+            let fair_rep = arbo.server.checks.scheduler.tick_once(state, now)?
+            assert fair_rep.monitors_claimed == 10
+            assert fair_rep.monitors_committed == 10
+            let p0_checked = sql"SELECT count(*) FROM check_results r JOIN monitors m ON m.id = r.monitor_id WHERE m.project_id = ${p_ids[0]}".scalar<i64>()?
+            let other_checked = sql"SELECT count(*) FROM check_results r JOIN monitors m ON m.id = r.monitor_id WHERE m.project_id != ${p_ids[0]}".scalar<i64>()?
+            assert p0_checked == 5
+            assert other_checked == 5
+        }
+        std.sync.Shared.with_mutex<OrderTrace, ()>(fair_trace, |mut t: OrderTrace| {
+            assert t.write_txs == 2
+            let first_probe = for i in 0..t.events.len() {
+                if t.events[i] == "probe" { break i }
+            } else {
+                0u64
+            }
+            let claims_before_probe: u64 = 0
+            for i in 0..first_probe {
+                if t.events[i] == "claim" { claims_before_probe += 1 }
+            }
+            assert claims_before_probe == 10
+            let probes: u64 = 0
+            let inserts_after_probes: u64 = 0
+            for i in first_probe..t.events.len() {
+                if t.events[i] == "probe" {
+                    probes += 1
+                } else if t.events[i] == "insert" {
+                    assert probes == 10
+                    inserts_after_probes += 1
+                }
+            }
+            assert probes == 10
+            assert inserts_after_probes == 10
+        })
+
+        // 500-monitor micro-benchmark with check_concurrency = 500 and micro-batch commits (<= 16 per tx).
+        let _ = sql"DELETE FROM check_results".exec()?
+        let _ = sql"UPDATE monitors SET next_check_at = $now".exec()?
+        arbo.server.settings.set("check_concurrency", 500)?
+        arbo.server.checks.refresh_due_caches(state)?
+        let bench_trace = c_new_trace_slot()
+        defer std.sync.Shared.release_mutex<OrderTrace>(move bench_trace)
+        let (bench_rep, elapsed_ms) = provide { TracingDb(bench_trace), arbo.server.checks.probe.Prober.Stub(stub_table), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
+            let t0 = std.sys.Clock.now()
+            let rep = arbo.server.checks.scheduler.tick_once(state, now)?
+            let t1 = std.sys.Clock.now()
+            let ms = std.u64.saturating_sub(t1, t0) / 1_000_000
+            (rep, ms)
+        }
+        let real_write_txs = std.sync.Shared.with_mutex<OrderTrace, u64>(bench_trace, |mut t: OrderTrace| -> u64 {
+            t.write_txs
+        })
+        assert bench_rep.monitors_claimed == 500
+        assert bench_rep.monitors_committed == 500
+        assert bench_rep.tx_count == 33
+        assert real_write_txs == 33
+        assert sql"SELECT count(*) FROM check_results".scalar<i64>()? == 500
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == now + 60
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("BENCH_500_MONITORS idle_queries=$idle_used claimed=${bench_rep.monitors_claimed} committed=${bench_rep.monitors_committed} tx_count=$real_write_txs elapsed_ms=$elapsed_ms")
+        }
+
+        // Missed heartbeat sweep runs when now >= next_heartbeat_at and returns cache to idle.
+        let hb_in = arbo.server.checks.input.HeartbeatInput.defaults()
+        hb_in.name = "LateJob"
+        let .Some(hb_id) = arbo.server.checks.create_heartbeat(p_ids[0], hb_in, now)? else {
+            assert false
+            return
+        }
+        let _ = sql"UPDATE heartbeats SET deadline_at = ${now - 5} WHERE id = $hb_id".exec()?
+        arbo.server.checks.refresh_due_caches(state)?
+        let sweep_rep = provide { arbo.server.checks.probe.Prober.Stub(stub_table), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
+            arbo.server.checks.scheduler.tick_once(state, now)?
+        }
+        assert sweep_rep.heartbeats_swept == 1
+        assert sql"SELECT deadline_at FROM heartbeats WHERE id = $hb_id".scalar_opt<i64>()? is .None
+        assert arbo.server.state.atomic_get_i64(state.next_heartbeat_at) == std.i64.MAX
+        let post_idle = provide { sql.QueryBudget(100), arbo.server.checks.probe.Prober.Stub(stub_table), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
+            let r = arbo.server.checks.scheduler.tick_once(state, now)?
+            assert r.queries_run == 0
+            sql.QueryBudgetCtrl.used()
+        }
+        assert post_idle == 0
+    }
+}
+
+test "JSON wire contract encodes chart dots, column rows, periods, places, email last_error, and system server rows as expected" {
+    let dot_json = std.json.encode(arbo.server.checks.chart.Dot { x: 1.5, y: 2.5 })
+    assert dot_json == "[1.5,2.5]"
+    let dot_back = std.json.decode<arbo.server.checks.chart.Dot>(dot_json)?
+    assert dot_back.x == 1.5 && dot_back.y == 2.5
+
+    let row_json = std.json.encode(arbo.server.checks.chart.ColumnRow { name: "API", text: "12 ms", tone: "ok" })
+    assert row_json == "[\"API\",\"12 ms\",\"ok\"]"
+    let row_back = std.json.decode<arbo.server.checks.chart.ColumnRow>(row_json)?
+    assert row_back.name == "API" && row_back.text == "12 ms" && row_back.tone == "ok"
+
+    let place_json = std.json.encode(arbo.server.checks.locations.PlaceLastView { checked_at: 100, ok: true, error: .None })
+    assert place_json == "[100,true,null]"
+    let place_back = std.json.decode<arbo.server.checks.locations.PlaceLastView>(place_json)?
+    assert place_back.checked_at == 100 && place_back.ok && place_back.error is .None
+
+    let place_err_json = std.json.encode(arbo.server.checks.locations.PlaceLastView { checked_at: 101, ok: false, error: .Some("timeout") })
+    assert place_err_json == "[101,false,\"timeout\"]"
+    let place_err_back = std.json.decode<arbo.server.checks.locations.PlaceLastView>(place_err_json)?
+    assert place_err_back.checked_at == 101 && !place_err_back.ok && place_err_back.error == .Some("timeout")
+
+    let email_err_json = std.json.encode(arbo.server.outbox.EmailError { message: "smtp down", at: 200 })
+    assert email_err_json == "[\"smtp down\",200]"
+    let email_err_back = std.json.decode<arbo.server.outbox.EmailError>(email_err_json)?
+    assert email_err_back.message == "smtp down" && email_err_back.at == 200
+
+    provide { std.sys.Clock.Test, CSeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let state = arbo.server.state.AppState.new(c_config(), c_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let admin = c_login("admin@example.com", "admin-pass-123")?
+            let p_body = c_body(http.Call.execute(c_ui_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Wire\",\"homepage_url\":\"https://wire.example\"}")?)?)?
+            let slug = c_data_str(p_body, "slug")?
+            let loc_res = http.Call.execute(c_ui_req(.Post, "/api/ui/admin/locations", admin, "{\"name\":\"SG\"}")?)?
+            assert loc_res.status == 201
+            let loc_id = c_data_i64(c_body(loc_res)?, "id")?
+
+            let m_res = http.Call.execute(c_ui_req(.Post, "/api/ui/projects/$slug/monitors", admin, "{\"name\":\"API\",\"kind\":\"http\",\"url\":\"https://api.example\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"warning\",\"location_ids\":[$loc_id]}")?)?
+            assert m_res.status == 201
+            let mid = c_data_i64(c_body(m_res)?, "id")?
+            let _ = sql"INSERT INTO check_results (monitor_id, checked_at, ok, status_code, latency_ms) VALUES ($mid, ${t0 - 60}, 1, 200, 42)".exec()?
+            let _ = sql"INSERT INTO outbox (channel, recipient, subject, body, next_attempt_at, created_at, failed_at, last_error) VALUES (${"email"}, ${"a@b.test"}, ${"s"}, ${""}, $t0, $t0, $t0, ${"boom"})".exec()?
+
+            let det = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug/monitors/$mid", admin, "")?)?)?
+            let det_data = std.json.Cursor.new(std.bytes.of_str(det).view_of()).field("data")?
+            let dots_c = det_data.field("insight")?.field("chart")?.field("dots")?
+            let first_dot = dots_c.next_elem()?
+            assert first_dot is .Some(d) && d.kind()? is .Array
+            let periods_c = det_data.field("insight")?.field("periods")?
+            let first_period = periods_c.next_elem()?
+            let .Some(per) = first_period else {
+                assert false
+                return
+            }
+            assert per.get_field("availability")? is .Some(_)
+            assert per.get_field("downtime_s")? is .Some(_)
+            assert per.get_field("average_s")? is .Some(_)
+            assert per.get_field("uptime")? is .None
+            let places_c = det_data.field("places")?
+            let first_place = places_c.next_elem()?
+            let .Some(pl) = first_place else {
+                assert false
+                return
+            }
+            assert pl.field("last")?.kind()? is .Array
+
+            let ov = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/projects/$slug/overview", admin, "")?)?)?
+            let ov_cols = std.json.Cursor.new(std.bytes.of_str(ov).view_of()).field("data")?.field("chart")?.field("columns")?
+            let first_col = ov_cols.next_elem()?
+            let .Some(col) = first_col else {
+                assert false
+                return
+            }
+            let rows_c = col.field("rows")?
+            let first_row = rows_c.next_elem()?
+            assert first_row is .Some(rw) && rw.kind()? is .Array
+
+            let sys = c_body(http.Call.execute(c_ui_req(.Get, "/api/ui/admin/system", admin, "")?)?)?
+            let sys_data = std.json.Cursor.new(std.bytes.of_str(sys).view_of()).field("data")?
+            let srv_c = sys_data.field("server")?
+            let first_srv = srv_c.next_elem()?
+            assert first_srv is .Some(sv) && sv.kind()? is .Array
+            let last_err = sys_data.field("email")?.field("last_error")?
+            assert last_err.kind()? is .Array
+            assert sys.contains("[\"boom\",$t0]")
+        }
+    }
+}

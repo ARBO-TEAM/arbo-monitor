@@ -1,0 +1,67 @@
+namespace arbo.core.incidents
+
+/// Default confirmation count for monitors: failed checks in a row needed to open an incident.
+pub const FAILS_TO_OPEN: u32 = 2
+
+/// Valid monitor confirmation count (1..=99). Heartbeats ignore it.
+pub type FailsToOpen = u32 where self >= 1 && self <= 99
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceKind {
+    Monitor
+    Heartbeat
+}
+
+/// Pure per-source incident state. `open` means an automatic incident is open,
+/// or the source is down with `auto_incident` switched off.
+@derive(Copy, Eq, Show, Default)
+pub struct SourceState {
+    pub fail_streak: u32 = 0
+    pub open: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Signal {
+    CheckOk
+    CheckFailed { cause: str }
+    HeartbeatMissed
+    FailPing { cause: str }
+    Ping
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Open
+    Resolve
+}
+
+/// Applies one check or heartbeat signal to the current state.
+/// Pure and allocation-free.
+pub fn step(s: SourceState, sig: Signal, fails_to_open: FailsToOpen) -> (SourceState, Option<Effect>) {
+    if s.open {
+        match sig {
+            .CheckOk | .Ping => (SourceState { fail_streak: 0, open: false }, .Some(.Resolve))
+            .CheckFailed { .. } | .HeartbeatMissed | .FailPing { .. } => (s, .None)
+        }
+    } else {
+        match sig {
+            .CheckFailed { .. } => {
+                let streak = if s.fail_streak < std.u32.MAX {
+                    s.fail_streak + 1
+                } else {
+                    std.u32.MAX
+                }
+                if streak >= fails_to_open {
+                    (SourceState { fail_streak: streak, open: true }, .Some(.Open))
+                } else {
+                    (SourceState { fail_streak: streak, open: false }, .None)
+                }
+            }
+            .HeartbeatMissed | .FailPing { .. } => (
+                SourceState { fail_streak: 0, open: true },
+                .Some(.Open),
+            )
+            .CheckOk | .Ping => (SourceState { fail_streak: 0, open: false }, .None)
+        }
+    }
+}

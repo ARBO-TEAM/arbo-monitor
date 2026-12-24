@@ -1,0 +1,89 @@
+namespace arbo.core.incidents
+
+priv fn state(fail_streak: u32, open: bool) -> SourceState {
+    SourceState { fail_streak, open }
+}
+
+priv fn failed() -> Signal {
+    Signal.CheckFailed { cause: "HTTP 503" }
+}
+
+priv fn fail_ping() -> Signal {
+    Signal.FailPing { cause: "exit 1" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_zero_alloc(s: SourceState, sig: Signal, fails_to_open: FailsToOpen) -> (SourceState, Option<Effect>) {
+    step(s, sig, fails_to_open)
+}
+
+test "spec 12.3 transition table" {
+    let f = failed()
+    let fp = fail_ping()
+    let n = FailsToOpen(FAILS_TO_OPEN)
+
+    assert step(state(0, false), f, n) == (state(1, false), .None)
+    assert step(state(1, false), f, n) == (state(2, true), .Some(.Open))
+    assert step(state(1, false), .CheckOk, n) == (state(0, false), .None)
+    assert step(state(0, false), .HeartbeatMissed, n) == (state(0, true), .Some(.Open))
+    assert step(state(0, false), fp, n) == (state(0, true), .Some(.Open))
+    assert step(state(0, false), .Ping, n) == (state(0, false), .None)
+    assert step(state(2, true), f, n) == (state(2, true), .None)
+    assert step(state(0, true), .HeartbeatMissed, n) == (state(0, true), .None)
+    assert step(state(0, true), fp, n) == (state(0, true), .None)
+    assert step(state(2, true), .CheckOk, n) == (state(0, false), .Some(.Resolve))
+    assert step(state(0, true), .Ping, n) == (state(0, false), .Some(.Resolve))
+    assert step(state(0, false), .CheckOk, n) == (state(0, false), .None)
+}
+
+test "one blip between passes never opens" {
+    let n = FailsToOpen(FAILS_TO_OPEN)
+    let f = failed()
+    let s = SourceState.default()
+
+    let (s1, e1) = step(s, f, n)
+    assert e1 == .None
+    let (s2, e2) = step(s1, .CheckOk, n)
+    assert e2 == .None
+    let (s3, e3) = step(s2, f, n)
+    assert e3 == .None
+    let (s4, e4) = step(s3, .CheckOk, n)
+    assert e4 == .None
+    let (_, e5) = step(s4, f, n)
+    assert e5 == .None
+}
+
+test "monitor opens after its own fails_to_open count" {
+    let f = failed()
+    assert step(state(0, false), f, FailsToOpen(1)) == (state(1, true), .Some(.Open))
+
+    let three = FailsToOpen(3)
+    let (s1, e1) = step(SourceState.default(), f, three)
+    assert e1 == .None && s1 == state(1, false)
+    let (s2, e2) = step(s1, f, three)
+    assert e2 == .None && s2 == state(2, false)
+    assert step(s2, f, three) == (state(3, true), .Some(.Open))
+}
+
+test "step performs zero heap allocations" {
+    let long_fail = Signal.CheckFailed {
+        cause: "upstream gateway timed out after 10000 ms waiting for TLS handshake",
+    }
+    let long_ping = Signal.FailPing {
+        cause: "cron job exited with non-zero status code 137 out of memory",
+    }
+    let n = FailsToOpen(2)
+
+    let (s1, e1) = step_zero_alloc(state(0, false), long_fail, n)
+    assert s1 == state(1, false) && e1 == .None
+    let (s2, e2) = step_zero_alloc(s1, long_fail, n)
+    assert s2 == state(2, true) && e2 == .Some(.Open)
+    let (s3, e3) = step_zero_alloc(s2, long_fail, n)
+    assert s3 == state(2, true) && e3 == .None
+    let (s4, e4) = step_zero_alloc(s3, .CheckOk, n)
+    assert s4 == state(0, false) && e4 == .Some(.Resolve)
+    let (s5, e5) = step_zero_alloc(s4, long_ping, n)
+    assert s5 == state(0, true) && e5 == .Some(.Open)
+    let (s6, e6) = step_zero_alloc(s5, .Ping, n)
+    assert s6 == state(0, false) && e6 == .Some(.Resolve)
+}

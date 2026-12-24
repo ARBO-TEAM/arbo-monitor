@@ -1,0 +1,461 @@
+namespace arbo.server.reports
+
+priv const SECS_PER_DAY: i64 = 86_400
+
+/// Summary metrics for one monitor or heartbeat.
+/// Intentionally omits URL, headers, body, auth metadata, and secret references.
+@derive(Show)
+pub struct SourceLine {
+    pub kind: arbo.core.incidents.SourceKind
+    pub id: i64
+    pub name: str
+    pub created_at: i64
+    pub availability: Option<f64>
+    pub downtime_s: i64
+    pub incidents: i64
+    pub mttr_s: Option<i64>
+    pub span_s: i64
+}
+
+/// Mean time between failures: uptime divided by outage count (`None` with zero outages).
+pub fn SourceLine.mtbf_s(s: SourceLine) -> Option<i64> {
+    if s.incidents <= 0 {
+        return .None
+    }
+    let up = std.i64.saturating_sub(s.span_s, s.downtime_s)
+    let clamped = if up < 0 { 0i64 } else { up }
+    .Some(clamped / s.incidents)
+}
+
+/// One day's aggregated availability across systems that existed on that day.
+@derive(Show)
+pub struct DayLine {
+    pub day: str
+    pub availability: Option<f64>
+    pub downtime_s: i64
+}
+
+/// One incident line included in a summary report.
+@derive(Eq, Show)
+pub struct IncidentLine {
+    pub id: i64
+    pub title: str
+    pub cause: Option<str>
+    pub items: Vec<str>
+    pub latest: Option<(str, str, i64)>
+    pub severity: str
+    pub automatic: bool
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub excluded: Option<str>
+}
+
+/// True when the incident counts as downtime (automatic and not reclassified).
+pub fn IncidentLine.outage(i: IncidentLine) -> bool {
+    i.automatic && i.excluded is .None
+}
+
+/// Maintenance window entry shown in a summary report.
+@derive(Eq, Show)
+pub struct WindowLine {
+    pub title: str
+    pub starts_at: i64
+    pub ends_at: i64
+}
+
+/// Data backing a project summary PDF report.
+@derive(Show)
+pub struct Summary {
+    pub project: str
+    pub range: arbo.server.reports.period.Range
+    pub off: i64
+    pub now: i64
+    pub sources: Vec<SourceLine>
+    pub days: Vec<DayLine>
+    pub incidents: Vec<IncidentLine>
+    pub windows: Vec<WindowLine>
+    pub windows_total: i64
+}
+
+/// Data backing a single-incident PDF report.
+@derive(Eq, Show)
+pub struct IncidentReport {
+    pub project: str
+    pub incident: arbo.server.incidents.IncidentRow
+    pub items: Vec<str>
+    pub updates: Vec<arbo.server.incidents.StatusUpdateRow>
+    pub off: i64
+    pub now: i64
+}
+
+priv fn find_item_name(
+    names: [(arbo.server.incidents.ItemRef, str)],
+    target: arbo.server.incidents.ItemRef,
+) -> Option<str> {
+    for i in 0..names.len() {
+        if names[i].0 == target {
+            return .Some(names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn kind_label_cap(kind: arbo.core.incidents.SourceKind) -> str {
+    match kind {
+        .Monitor => "Monitor",
+        .Heartbeat => "Heartbeat",
+    }
+}
+
+/// Computes daily availability and downtime across all systems' outage spans.
+pub fn by_day(
+    sources: [(i64, Vec<arbo.server.incidents.Span>)],
+    range: arbo.server.reports.period.Range,
+    off: i64,
+) -> Vec<DayLine> {
+    let out: Vec<DayLine> = []
+    let lo = range.from
+    while lo < range.to {
+        let next = std.i64.saturating_add(lo, SECS_PER_DAY)
+        let hi = if next < range.to { next } else { range.to }
+        let watched: i64 = 0
+        let down: i64 = 0
+        for i in 0..sources.len() {
+            let entry = sources[i]
+            let start = if lo > entry.0 { lo } else { entry.0 }
+            if start >= hi {
+                continue
+            }
+            let avail = std.i64.saturating_sub(hi, start)
+            watched = std.i64.saturating_add(watched, avail)
+            let spans = entry.1
+            let d: i64 = 0
+            for j in 0..spans.len() {
+                let sp = spans[j]
+                let s = if sp.start > start { sp.start } else { start }
+                let e = if sp.end < hi { sp.end } else { hi }
+                let overlap = std.i64.saturating_sub(e, s)
+                if overlap > 0 {
+                    d = std.i64.saturating_add(d, overlap)
+                }
+            }
+            let clamped = if d < avail { d } else { avail }
+            down = std.i64.saturating_add(down, clamped)
+        }
+        let availability: Option<f64> = if watched > 0 {
+            .Some(100.0 * (1.0 - std.i64.to_f64(down) / std.i64.to_f64(watched)))
+        } else {
+            .None
+        }
+        out.push(DayLine {
+            day: arbo.core.time.day_at(lo, off),
+            availability,
+            downtime_s: down,
+        })
+        lo = hi
+    }
+    out
+}
+
+/// Union duration of maintenance windows overlapping `range` (overlapping windows count once).
+pub fn maintenance_s(windows: [WindowLine], range: arbo.server.reports.period.Range) -> i64 {
+    let spans: Vec<(i64, i64)> = []
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let s = if w.starts_at > range.from { w.starts_at } else { range.from }
+        let e = if w.ends_at < range.to { w.ends_at } else { range.to }
+        if e > s {
+            spans.push((s, e))
+        }
+    }
+    spans.sort_by(|a: (i64, i64), b: (i64, i64)| -> std.Ordering {
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let total: i64 = 0
+    let reach = std.i64.MIN
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let from = if sp.0 > reach { sp.0 } else { reach }
+        if sp.1 > from {
+            total = std.i64.saturating_add(total, std.i64.saturating_sub(sp.1, from))
+        }
+        if sp.1 > reach {
+            reach = sp.1
+        }
+    }
+    total
+}
+
+/// Time-weighted project availability across all sources.
+pub fn overall(sources: [SourceLine]) -> Option<f64> {
+    let span: i64 = 0
+    let down: i64 = 0
+    for i in 0..sources.len() {
+        let s = sources[i]
+        span = std.i64.saturating_add(span, s.span_s)
+        let d = if s.downtime_s < s.span_s { s.downtime_s } else { s.span_s }
+        down = std.i64.saturating_add(down, d)
+    }
+    if span > 0 {
+        .Some(100.0 * (1.0 - std.i64.to_f64(down) / std.i64.to_f64(span)))
+    } else {
+        .None
+    }
+}
+
+/// Outage-weighted mean time to resolve across all sources.
+pub fn mean_repair(sources: [SourceLine]) -> Option<i64> {
+    let n: i64 = 0
+    let total: i64 = 0
+    for i in 0..sources.len() {
+        let s = sources[i]
+        if s.mttr_s is .Some(m) {
+            n = std.i64.saturating_add(n, s.incidents)
+            total = std.i64.saturating_add(total, std.i64.saturating_mul(m, s.incidents))
+        }
+    }
+    if n > 0 { .Some(total / n) } else { .None }
+}
+
+/// Gathers all summary data for `project` over `range` without reading monitor URLs or secrets.
+pub fn gather_summary(
+    project: arbo.server.projects.Project,
+    range: arbo.server.reports.period.Range,
+    now: i64,
+    off: i64,
+) -> Summary needs { sql.Db } fails { sql.Error } {
+    let monitors = arbo.server.checks.list_monitors(project.id)?
+    let beats = arbo.server.checks.list_heartbeats(project.id)?
+    let sources: Vec<SourceLine> = Vec.with_capacity(monitors.len() + beats.len())
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let ref_item = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+        let p = arbo.server.incidents.availability_between(ref_item, m.created_at, range.from, range.to)?
+        let start = if range.from > m.created_at { range.from } else { m.created_at }
+        let span = std.i64.saturating_sub(range.to, start)
+        sources.push(SourceLine {
+            kind: .Monitor,
+            id: m.id,
+            name: m.name.clone(),
+            created_at: m.created_at,
+            availability: p.availability,
+            downtime_s: p.downtime_s,
+            incidents: p.incidents,
+            mttr_s: p.average_s,
+            span_s: if span < 0 { 0i64 } else { span },
+        })
+    }
+    for i in 0..beats.len() {
+        let h = beats[i]
+        let ref_item = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+        let p = arbo.server.incidents.availability_between(ref_item, h.created_at, range.from, range.to)?
+        let start = if range.from > h.created_at { range.from } else { h.created_at }
+        let span = std.i64.saturating_sub(range.to, start)
+        sources.push(SourceLine {
+            kind: .Heartbeat,
+            id: h.id,
+            name: h.name.clone(),
+            created_at: h.created_at,
+            availability: p.availability,
+            downtime_s: p.downtime_s,
+            incidents: p.incidents,
+            mttr_s: p.average_s,
+            span_s: if span < 0 { 0i64 } else { span },
+        })
+    }
+    let span_map = arbo.server.incidents.history_intervals(project.id, range.from, now)?
+    let day_inputs: Vec<(i64, Vec<arbo.server.incidents.Span>)> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        let s = sources[i]
+        let key = arbo.server.incidents.ItemRef { kind: s.kind, id: s.id }
+        day_inputs.push((s.created_at, span_map.get_cloned(key) ?? []))
+    }
+    let days = by_day(day_inputs.view_of(), range, off)
+
+    let raw_incidents = arbo.server.incidents.list(project.id, .None, .Some(range.from), .Some(range.to))?
+    let incidents: Vec<IncidentLine> = Vec.with_capacity(raw_incidents.len())
+    for i in 0..raw_incidents.len() {
+        let inc = raw_incidents[i]
+        incidents.push(IncidentLine {
+            id: inc.id,
+            title: inc.title.clone(),
+            cause: inc.cause.clone(),
+            items: [],
+            latest: .None,
+            severity: inc.severity.clone(),
+            automatic: inc.origin == "auto",
+            started_at: inc.started_at,
+            resolved_at: inc.resolved_at,
+            excluded: inc.excluded.clone(),
+        })
+    }
+    incidents.sort_by(|a: IncidentLine, b: IncidentLine| -> std.Ordering {
+        let da = std.i64.saturating_sub(a.resolved_at ?? now, a.started_at)
+        let db = std.i64.saturating_sub(b.resolved_at ?? now, b.started_at)
+        if da > db {
+            .Less
+        } else if da < db {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let names = arbo.server.incidents.item_names(project.id)?
+    let shown_cap = arbo.core.caps.REPORT_INCIDENTS.to_u64()
+    let shown = if incidents.len() < shown_cap { incidents.len() } else { shown_cap }
+    for i in 0..shown {
+        let inc_id = incidents[i].id
+        if arbo.server.incidents.find(project.id, inc_id)? is .Some(found) {
+            let refs = found.1
+            let updates = found.2
+            let item_labels: Vec<str> = Vec.with_capacity(refs.len())
+            for j in 0..refs.len() {
+                let r = refs[j]
+                let label = match find_item_name(names.view_of(), r) {
+                    .Some(n) => n,
+                    .None => "Deleted ${arbo.server.incidents.source_kind_str(r.kind)}",
+                }
+                item_labels.push(label)
+            }
+            incidents[i].items = item_labels
+            if !updates.is_empty() {
+                let u = updates[0]
+                incidents[i].latest = .Some((u.label.clone(), u.message.clone(), u.created_at))
+            }
+        }
+    }
+
+    let filter = arbo.server.maintenance.Filter {
+        q: "",
+        state: .None,
+        oldest: true,
+        from: .Some(range.from),
+        to: .Some(range.to),
+    }
+    let (raw_windows, windows_total) = arbo.server.maintenance.page(project.id, 1, filter, now)?
+    let windows: Vec<WindowLine> = Vec.with_capacity(raw_windows.len())
+    for i in 0..raw_windows.len() {
+        let w = raw_windows[i]
+        windows.push(WindowLine {
+            title: w.title.clone(),
+            starts_at: w.starts_at,
+            ends_at: w.ends_at,
+        })
+    }
+    Summary {
+        project: project.name.clone(),
+        range,
+        off,
+        now,
+        sources,
+        days,
+        incidents,
+        windows,
+        windows_total,
+    }
+}
+
+/// Gathers report data for one incident scoped to `project`.
+pub fn gather_incident(
+    project: arbo.server.projects.Project,
+    id: i64,
+    now: i64,
+    off: i64,
+) -> Option<IncidentReport> needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = arbo.server.incidents.find(project.id, id)? else {
+        return .None
+    }
+    let names = arbo.server.incidents.item_names(project.id)?
+    let refs = found.1
+    let items: Vec<str> = Vec.with_capacity(refs.len())
+    for i in 0..refs.len() {
+        let r = refs[i]
+        let label = match find_item_name(names.view_of(), r) {
+            .Some(n) => "${kind_label_cap(r.kind)}: $n",
+            .None => "Deleted ${arbo.server.incidents.source_kind_str(r.kind)}",
+        }
+        items.push(label)
+    }
+    .Some(IncidentReport {
+        project: project.name.clone(),
+        incident: found.0,
+        items,
+        updates: found.2,
+        off,
+        now,
+    })
+}
+
+/// Generates the project summary PDF bytes over `range`.
+pub fn summary_pdf(
+    project: arbo.server.projects.Project,
+    range: arbo.server.reports.period.Range,
+    now: i64,
+    off: i64,
+) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let data = gather_summary(project, range, now, off)?
+    arbo.server.reports.pdf.summary_render(data)
+}
+
+/// Generates one incident PDF including its stored post-mortem, or `None` if absent.
+pub fn incident_pdf(
+    project: arbo.server.projects.Project,
+    id: i64,
+    now: i64,
+    off: i64,
+) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let pm = arbo.server.reports.postmortem.for_report(project.id, id)?
+    incident_pdf_with(project, id, pm, now, off)?
+}
+
+/// Generates one incident PDF with an explicit post-mortem overlay (used before publish commits).
+pub fn incident_pdf_with(
+    project: arbo.server.projects.Project,
+    id: i64,
+    postmortem: Option<(arbo.server.reports.postmortem.Text, bool)>,
+    now: i64,
+    off: i64,
+) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    match gather_incident(project, id, now, off)? {
+        .Some(r) => .Some(arbo.server.reports.pdf.incident_render(r, postmortem)),
+        .None => .None,
+    }
+}
+
+/// Resolves a named preset (`week`, `7d`, `month`, `quarter`) or custom `from`/`to` dates.
+pub fn range_of(
+    period: str,
+    from: str,
+    to: str,
+    now: i64,
+    off: i64,
+) -> Result<arbo.server.reports.period.Range, arbo.server.reports.period.RangeError> {
+    if period == "week" {
+        .Ok(arbo.server.reports.period.last_week(now, off))
+    } else if period == "7d" {
+        .Ok(arbo.server.reports.period.last_7_days(now, off))
+    } else if period == "month" {
+        .Ok(arbo.server.reports.period.last_month(now, off))
+    } else if period == "quarter" {
+        .Ok(arbo.server.reports.period.last_quarter(now, off))
+    } else {
+        arbo.server.reports.period.days(from, to, now, off)
+    }
+}
+
+/// Attachment filename `{slug}-{first}-to-{last}.pdf`.
+pub fn file_name(slug: str, range: arbo.server.reports.period.Range, off: i64) -> str {
+    let first = arbo.core.time.day_at(range.from, off)
+    let last = arbo.core.time.day_at(std.i64.saturating_sub(range.to, 1), off)
+    "$slug-$first-to-$last.pdf"
+}

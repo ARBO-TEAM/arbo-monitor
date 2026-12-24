@@ -1,0 +1,130 @@
+namespace arbo.core.time
+
+@budget(max_heap_allocs: 0)
+priv fn roundtrip_zero_alloc(z: i64) -> i64 {
+    let (y, m, d) = civil_from_days(z)
+    days_from_civil(y, m, d)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_offset_zero_alloc(min: i64) -> bool {
+    valid_offset(min)
+}
+
+test "a day parses on the viewer clock and a bad one does not" {
+    assert parse_day_at("1970-01-02", 0) == .Some(86_400)
+    assert parse_day_at("1970-01-02", 420) == .Some(86_400 - 7 * 3600)
+    assert parse_day_at("2024-02-29", 0) is .Some(_)
+    assert parse_day_at("2026-02-29", 0) == .None
+    assert parse_day_at(" 1970-01-02 \r\n", 0) == .Some(86_400)
+    assert parse_day_at("9999-12-31", 0) is .Some(_)
+
+    let bad_dates = [
+        "",
+        "2026-02-30",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-01-00",
+        "26-01-01",
+        "10000-01-01",
+        "2026-1",
+        "2026-01-02-03",
+        "x-y-z",
+    ]
+    for i in 0..bad_dates.len() {
+        assert parse_day_at(bad_dates[i], 0) == .None
+    }
+    assert parse_day_at("1970-01-02", std.i64.MAX) == .None
+}
+
+test "day range opens bounds for invalid dates" {
+    let (from_s, to_s) = day_range("1970-01-02", "1970-01-03", 0)
+    assert from_s == .Some(86_400)
+    assert to_s == .Some(3 * 86_400)
+
+    let (bad_from, valid_to) = day_range("nope", "1970-01-02", 420)
+    assert bad_from == .None
+    assert valid_to == .Some(2 * 86_400 - 7 * 3600)
+}
+
+test "civil dates and day numbers round trip including negative days and leap years" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert days_from_civil(2000, 3, 1) == 11_017
+    assert civil_from_days(-1) == (1969, 12, 31)
+    assert civil_from_days(11_016) == (2000, 2, 29)
+    assert civil_from_days(19_782) == (2024, 2, 29)
+    assert civil_from_days(-719_468) == (0, 3, 1)
+
+    let days: [i64; 12] = [-800_000, -719_468, -366, -1, 0, 59, 60, 11_016, 19_782, 20_746, 30_000, 100_000]
+    for i in 0..days.len() {
+        assert roundtrip_zero_alloc(days[i]) == days[i]
+    }
+}
+
+test "formats times in the offset and handles negative timestamps" {
+    assert zone(0) == "UTC"
+    assert zone(420) == "UTC+7"
+    assert zone(330) == "UTC+5:30"
+    assert zone(-180) == "UTC-3"
+    assert zone(-45) == "UTC-0:45"
+
+    assert stamp(0, 0) == "1970-01-01 00:00 UTC"
+    assert stamp(-1, 0) == "1969-12-31 23:59 UTC"
+    assert stamp(-3600, 0) == "1969-12-31 23:00 UTC"
+    assert stamp(1_792_161_874, 0) == "2026-10-16 14:44 UTC"
+    assert stamp(1_792_161_874, 420) == "2026-10-16 21:44 UTC+7"
+    assert stamp(1_792_161_874, 330) == "2026-10-16 20:14 UTC+5:30"
+    assert stamp(1_792_108_800 + 3600, -180) == "2026-10-15 22:00 UTC-3"
+    assert day(1_792_137_600) == "2026-10-16"
+    assert day(-86_401) == "1969-12-30"
+    assert local(1_792_161_874, 420) == "2026-10-16 21:44"
+}
+
+test "a day starts at midnight in the offset" {
+    let t = 1_792_108_800 + 2 * 3600
+    assert day_start_at(t, 420) == 1_792_108_800 - 7 * 3600
+    assert day_start_at(t, 0) == 1_792_108_800
+    assert day_start(-1) == -86_400
+    assert day_at(t, -180) == "2026-10-15"
+}
+
+test "a month starts at its first midnight in the offset" {
+    let oct_1 = 1_790_812_800
+    let nov_1 = 1_793_491_200
+    let mid_oct = 1_792_108_800 + 2 * 3600
+    assert month_start_at(mid_oct, 0) == oct_1
+    assert month_start_at(mid_oct, 420) == oct_1 - 7 * 3600
+
+    let late = nov_1 - 4 * 3600
+    assert month_start_at(late, 420) == nov_1 - 7 * 3600
+    assert month_start_at(late, 0) == oct_1
+    assert next_month_at(oct_1, 0) == nov_1
+    assert prev_month_at(nov_1, 0) == oct_1
+    assert month_at(late, 420) == "2026-11"
+    assert month_at(late, 0) == "2026-10"
+}
+
+test "formats durations and ages" {
+    assert duration(-5) == "0s"
+    assert duration(45) == "45s"
+    assert duration(378) == "6m 18s"
+    assert duration(7_440) == "2h 4m"
+    assert duration(3 * 86_400 + 2 * 3600) == "3d 2h"
+    assert ago(100, 100 + 360) == "6m ago"
+    assert ago(100, 110) == "just now"
+    assert ago(200, 100) == "just now"
+    assert ago(0, 7_200) == "2h ago"
+    assert ago(0, 3 * 86_400) == "3d ago"
+}
+
+test "valid offset enforces quarter-hour bounds with zero allocs" {
+    assert valid_offset_zero_alloc(0)
+    assert valid_offset_zero_alloc(-720)
+    assert valid_offset_zero_alloc(840)
+    assert valid_offset_zero_alloc(330)
+    assert valid_offset_zero_alloc(-195)
+    assert !valid_offset_zero_alloc(-735)
+    assert !valid_offset_zero_alloc(855)
+    assert !valid_offset_zero_alloc(10)
+    assert !valid_offset_zero_alloc(std.i64.MIN)
+}

@@ -1,0 +1,675 @@
+namespace arbo.server.checks.input
+
+/// Allowed monitor check intervals in seconds.
+pub const INTERVALS_S: [i64; 4] = [30, 60, 180, 300]
+
+/// Allowed HTTPS certificate expiry warning thresholds in days.
+pub const CERT_WARN_DAYS: [i64; 3] = [7, 14, 30]
+
+/// Allowed monitor authentication modes.
+pub const AUTH_KINDS: [str; 4] = ["none", "bearer", "basic", "header"]
+
+/// Allowed HTTP probe methods. Only `POST` and `PUT` send a request body.
+pub const METHODS: [str; 4] = ["GET", "HEAD", "POST", "PUT"]
+
+/// Maximum custom HTTP headers sent by one monitor.
+pub const MAX_HEADERS: u64 = 20
+
+/// Maximum byte length of a single custom HTTP header value.
+pub const MAX_HEADER_VALUE: u64 = 4096
+
+/// Maximum byte length of a monitor POST/PUT body.
+pub const MAX_BODY_BYTES: u64 = 65_536
+
+/// Display label paired with a duration in seconds.
+@derive(Eq, Show)
+pub struct DurationOption {
+    pub seconds: i64
+    pub label: str
+}
+
+/// Allowed heartbeat expected periods.
+pub const PERIODS_S: [DurationOption; 12] = [
+    DurationOption { seconds: 60, label: "1 minute" },
+    DurationOption { seconds: 300, label: "5 minutes" },
+    DurationOption { seconds: 600, label: "10 minutes" },
+    DurationOption { seconds: 900, label: "15 minutes" },
+    DurationOption { seconds: 1_800, label: "30 minutes" },
+    DurationOption { seconds: 3_600, label: "1 hour" },
+    DurationOption { seconds: 7_200, label: "2 hours" },
+    DurationOption { seconds: 21_600, label: "6 hours" },
+    DurationOption { seconds: 43_200, label: "12 hours" },
+    DurationOption { seconds: 86_400, label: "1 day" },
+    DurationOption { seconds: 604_800, label: "7 days" },
+    DurationOption { seconds: 2_592_000, label: "30 days" },
+]
+
+/// Allowed heartbeat grace windows.
+pub const GRACES_S: [DurationOption; 9] = [
+    DurationOption { seconds: 0, label: "None" },
+    DurationOption { seconds: 60, label: "1 minute" },
+    DurationOption { seconds: 300, label: "5 minutes" },
+    DurationOption { seconds: 900, label: "15 minutes" },
+    DurationOption { seconds: 1_800, label: "30 minutes" },
+    DurationOption { seconds: 3_600, label: "1 hour" },
+    DurationOption { seconds: 7_200, label: "2 hours" },
+    DurationOption { seconds: 21_600, label: "6 hours" },
+    DurationOption { seconds: 86_400, label: "1 day" },
+]
+
+/// Human-readable label for `seconds` in `table`, or `<seconds>s` if unlisted.
+pub fn duration_label(table: [DurationOption], seconds: i64) -> str {
+    for i in 0..table.len() {
+        if table[i].seconds == seconds {
+            return table[i].label.clone()
+        }
+    }
+    "${seconds}s"
+}
+
+/// One parsed custom HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// One field-level validation error entry.
+@derive(Eq, Show)
+pub struct FieldError {
+    pub field: str
+    pub message: str
+}
+
+/// Returns the first error message recorded for `field`, if any.
+pub fn field_error_for(errors: [FieldError], field: str) -> Option<str> {
+    for i in 0..errors.len() {
+        if errors[i].field == field {
+            return .Some(errors[i].message.clone())
+        }
+    }
+    .None
+}
+
+/// Validated monitor form input mirroring Monita `MonitorInput`.
+@derive(Eq, Show)
+pub struct MonitorInput {
+    pub name: str
+    pub kind: str
+    pub url: str
+    pub expected_address: Option<str>
+    pub interval_s: i64
+    pub timeout_ms: i64
+    pub expected_status: str
+    pub keyword: Option<str>
+    pub skip_tls_verify: bool
+    pub severity: str
+    pub is_public: bool
+    pub alert: bool
+    pub auto_incident: bool
+    pub fails_to_open: i64
+    pub method: str
+    pub headers: str
+    pub body: Option<str>
+    pub auth_kind: str
+    pub auth_secret_id: Option<i64>
+    pub auth_user: Option<str>
+    pub auth_header: Option<str>
+    pub cert_warn_days: Option<i64>
+    pub quorum: i64
+    pub location_ids: Vec<i64>
+}
+
+/// Default values for a new HTTP monitor (interval 60s, timeout 10s, 2xx, warning).
+pub fn MonitorInput.defaults() -> MonitorInput {
+    MonitorInput {
+        name: "",
+        kind: "",
+        url: "",
+        expected_address: .None,
+        interval_s: 60,
+        timeout_ms: 10_000,
+        expected_status: "2xx",
+        keyword: .None,
+        skip_tls_verify: false,
+        severity: "warning",
+        is_public: false,
+        alert: true,
+        auto_incident: true,
+        fails_to_open: 2,
+        method: "",
+        headers: "",
+        body: .None,
+        auth_kind: "",
+        auth_secret_id: .None,
+        auth_user: .None,
+        auth_header: .None,
+        cert_warn_days: .None,
+        quorum: 1,
+        location_ids: [],
+    }
+}
+
+/// Effective monitor kind (`http` when empty).
+pub fn MonitorInput.effective_kind(m: MonitorInput) -> str {
+    if m.kind.is_empty() { "http" } else { m.kind.clone() }
+}
+
+/// Effective authentication kind (`none` when empty).
+pub fn MonitorInput.effective_auth_kind(m: MonitorInput) -> str {
+    if m.auth_kind.is_empty() { "none" } else { m.auth_kind.clone() }
+}
+
+/// Effective HTTP method (`GET` when empty).
+pub fn MonitorInput.effective_method(m: MonitorInput) -> str {
+    if m.method.is_empty() { "GET" } else { m.method.clone() }
+}
+
+/// Normalizes `m` for storage: clears HTTP-only fields when kind is not `http`, and clears
+/// `expected_address` when kind is not `dns`.
+pub fn MonitorInput.for_kind(m: MonitorInput) -> MonitorInput {
+    let kind = m.effective_kind().clone()
+    let url = std.text.trim(m.url)
+    let expected_address: Option<str> = if kind == "dns" {
+        match m.expected_address {
+            .Some(raw) => {
+                let t = std.text.trim(raw)
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if kind != "http" {
+        return MonitorInput {
+            name: m.name.clone(),
+            kind,
+            url,
+            expected_address,
+            interval_s: m.interval_s,
+            timeout_ms: m.timeout_ms,
+            expected_status: "2xx",
+            keyword: .None,
+            skip_tls_verify: false,
+            severity: m.severity.clone(),
+            is_public: m.is_public,
+            alert: m.alert,
+            auto_incident: m.auto_incident,
+            fails_to_open: m.fails_to_open,
+            method: "",
+            headers: "",
+            body: .None,
+            auth_kind: "",
+            auth_secret_id: .None,
+            auth_user: .None,
+            auth_header: .None,
+            cert_warn_days: .None,
+            quorum: m.quorum,
+            location_ids: m.location_ids.clone(),
+        }
+    }
+    MonitorInput {
+        name: m.name.clone(),
+        kind,
+        url,
+        expected_address,
+        interval_s: m.interval_s,
+        timeout_ms: m.timeout_ms,
+        expected_status: m.expected_status.clone(),
+        keyword: m.keyword.clone(),
+        skip_tls_verify: m.skip_tls_verify,
+        severity: m.severity.clone(),
+        is_public: m.is_public,
+        alert: m.alert,
+        auto_incident: m.auto_incident,
+        fails_to_open: m.fails_to_open,
+        method: m.method.clone(),
+        headers: m.headers.clone(),
+        body: m.body.clone(),
+        auth_kind: m.auth_kind.clone(),
+        auth_secret_id: m.auth_secret_id,
+        auth_user: m.auth_user.clone(),
+        auth_header: m.auth_header.clone(),
+        cert_warn_days: m.cert_warn_days,
+        quorum: m.quorum,
+        location_ids: m.location_ids.clone(),
+    }
+}
+
+priv fn contains_i64(items: [i64], value: i64) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_https(raw: str) -> bool {
+    if raw.len() < 8 {
+        return false
+    }
+    if std.text.get_view(raw, 0, 8) is .Some(v) {
+        std.text.eq_ignore_ascii_case(v, "https://")
+    } else {
+        false
+    }
+}
+
+priv fn is_header_tchar(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        if !is_header_tchar(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b != '\t' && (b < 0x20 || b == 0x7f) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `Name: value` lines (skipping blank lines), keeping inner colons, refusing `Host` and
+/// `Content-Length`, and enforcing RFC 9110 header name/value bytes, 4 KB values, and max 20 lines.
+pub fn parse_headers(text: str) -> Result<Vec<HeaderPair>, str> {
+    let out: Vec<HeaderPair> = []
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        let pair = std.text.split_once(line, ":") catch {
+            NotFound { .. } => return .Err("Write one header per line, as Name: value."),
+        }
+        let name = std.text.trim(pair.before)
+        let value = std.text.trim(pair.after)
+        if !is_valid_header_name(name) || !is_valid_header_value(value) {
+            return .Err("Write one header per line, as Name: value.")
+        }
+        if std.text.eq_ignore_ascii_case(name, "host")
+            || std.text.eq_ignore_ascii_case(name, "content-length")
+        {
+            return .Err("ARBO sets Host and Content-Length itself; remove them.")
+        }
+        if value.len() > MAX_HEADER_VALUE {
+            return .Err("A header value can be at most 4 KB.")
+        }
+        if out.len() >= MAX_HEADERS {
+            return .Err("Send at most 20 headers.")
+        }
+        out.push(HeaderPair { name, value })
+    }
+    .Ok(out)
+}
+
+/// True when `host` is a valid IPv4/IPv6 literal or DNS/internal hostname (1..=253 bytes).
+pub fn valid_host(host: str) -> bool {
+    let ip_ok = (try {
+        let _ = std.sys.IpAddr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    })
+    if ip_ok {
+        return true
+    }
+    let n = host.len()
+    if n < 1 || n > 253 {
+        return false
+    }
+    let first = host.byte(0)
+    let last = host.byte(n - 1)
+    if first == '.' || first == '-' || last == '-' {
+        return false
+    }
+    for i in 0..n {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_port_nonzero(port_raw: str) -> Option<u16> {
+    if port_raw.is_empty() {
+        return .None
+    }
+    for i in 0..port_raw.len() {
+        if !std.text.is_ascii_digit(port_raw.byte(i)) {
+            return .None
+        }
+    }
+    let val = std.num.parse_u64(port_raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if val >= 1 && val <= 65_535 {
+        .Some(val.to_u16())
+    } else {
+        .None
+    }
+}
+
+/// Splits a validated `host:port` or `[ipv6]:port` target into its host (unbracketed) and port.
+pub fn parse_tcp_target(target: str) -> Option<(str, u16)> {
+    if target.starts_with("[") {
+        let rest_opt = std.text.get_view(target, 1, target.len())
+        let .Some(rest) = rest_opt else {
+            return .None
+        }
+        let rest_owned = std.text.with_capacity(rest.len())
+        rest_owned.push(rest)
+        let pair = std.text.split_once(rest_owned, "]:") catch {
+            NotFound { .. } => return .None,
+        }
+        let ip_ok = (try {
+            let _ = std.sys.Ipv6Addr.parse(pair.before)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        })
+        if !ip_ok {
+            return .None
+        }
+        let port = parse_port_nonzero(pair.after)?
+        return .Some((pair.before, port))
+    }
+    let pair = std.text.rsplit_once(target, ":") catch {
+        NotFound { .. } => return .None,
+    }
+    if pair.before.contains(":") || !valid_host(pair.before) {
+        return .None
+    }
+    let port = parse_port_nonzero(pair.after)?
+    .Some((pair.before, port))
+}
+
+/// True when `target` is `host:port` or `[ipv6]:port` with a port in `1..=65535`.
+pub fn valid_tcp_target(target: str) -> bool {
+    parse_tcp_target(target) is .Some(_)
+}
+
+/// True when `raw` is a class such as `2xx`, a code such as `200`, or a comma list such as `200,204,301`.
+pub fn valid_expected_status(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.is_empty() {
+        return false
+    }
+    let parts = std.text.split(s, ",")
+    for i in 0..parts.len() {
+        let p = std.text.trim(parts[i])
+        if p.len() != 3 {
+            return false
+        }
+        let b0 = p.byte(0)
+        let b1 = p.byte(1)
+        let b2 = p.byte(2)
+        let class_ok = b0 >= '1' && b0 <= '5'
+        let tail_ok = (b1 == 'x' && b2 == 'x') || (std.text.is_ascii_digit(b1) && std.text.is_ascii_digit(b2))
+        if !class_ok || !tail_ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `code` matches an expected status expression (`2xx` or `200,204`).
+pub fn status_matches(expected: str, code: u16) -> bool {
+    let code_i = code.to_u64()
+    if code_i > 999 {
+        return false
+    }
+    let d0 = (48u64 + code_i / 100).to_u8()
+    let d1 = (48u64 + (code_i / 10) % 10).to_u8()
+    let d2 = (48u64 + code_i % 10).to_u8()
+    let parts = std.text.split(expected, ",")
+    for i in 0..parts.len() {
+        let p = std.text.trim(parts[i])
+        if p.len() != 3 {
+            continue
+        }
+        let b0 = p.byte(0)
+        let b1 = p.byte(1)
+        let b2 = p.byte(2)
+        if (b0 == 'x' || b0 == d0) && (b1 == 'x' || b1 == d1) && (b2 == 'x' || b2 == d2) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a redirect from `from` to `to` stays on the same host and port (allowing only an
+/// `http://...:80` -> `https://...:443` upgrade and rejecting `https -> http` downgrades).
+pub fn same_server(from: http.Url, to: http.Url) -> bool {
+    if from.host != to.host {
+        return false
+    }
+    if from.scheme == to.scheme && from.port == to.port {
+        return true
+    }
+    from.scheme is .Http && to.scheme is .Https && from.port == 80 && to.port == 443
+}
+
+/// True when `answered` matches `monitored`'s host and effective port regardless of scheme.
+pub fn same_host(monitored: http.Url, answered: http.Url) -> bool {
+    monitored.host == answered.host && monitored.port == answered.port
+}
+
+priv fn push_err(mut out: Vec<FieldError>, field: str, message: str) {
+    out.push(FieldError { field: field.clone(), message: message.clone() })
+}
+
+priv fn validate_auth(m: MonitorInput, parsed_headers: [HeaderPair], mut out: Vec<FieldError>) {
+    let kind = m.effective_auth_kind()
+    if !contains_str(AUTH_KINDS, kind) {
+        push_err(mut out, "auth_kind", "Pick how the check signs in.")
+        return
+    }
+    if kind == "none" {
+        return
+    }
+    if m.auth_secret_id is .None {
+        push_err(mut out, "auth_secret_id", "Pick a secret.")
+    }
+    let user = m.auth_user ?? ""
+    if kind == "basic" && (user.is_empty() || user.contains(":") || user.len() > 200) {
+        push_err(mut out, "auth_user", "Enter a user name of up to 200 characters, without a colon.")
+    }
+    let header = m.auth_header ?? ""
+    if kind == "header" && parse_headers("$header: x") is .Err(_) {
+        push_err(mut out, "auth_header", "Enter one header name such as X-Api-Key, other than Host or Content-Length.")
+    }
+    let sent = if kind == "header" { header } else { "authorization" }
+    for i in 0..parsed_headers.len() {
+        if std.text.eq_ignore_ascii_case(parsed_headers[i].name, sent) {
+            push_err(mut out, "headers", "Remove the header that Authentication sends, because its value goes in a secret.")
+            break
+        }
+    }
+}
+
+priv fn validate_http(m: MonitorInput, mut out: Vec<FieldError>) {
+    let url = std.text.trim(m.url)
+    if !arbo.core.security.valid_http_url(url) {
+        push_err(mut out, "url", "The URL must start with http:// or https://.")
+    } else if arbo.core.security.has_userinfo(url) {
+        push_err(mut out, "url", "Put the user name and password under Sign in with, not in the URL.")
+    }
+    if !valid_expected_status(m.expected_status) {
+        push_err(mut out, "expected_status", "Use a class such as 2xx, or a list of codes such as 200,204.")
+    }
+    if m.keyword is .Some(kw) && std.text.char_count(kw) > 200 {
+        push_err(mut out, "keyword", "Use at most 200 characters.")
+    }
+    let method = m.effective_method()
+    if !contains_str(METHODS, method) {
+        push_err(mut out, "method", "Pick GET, HEAD, POST or PUT.")
+    }
+    let parsed_headers: Vec<HeaderPair> = match parse_headers(m.headers) {
+        .Ok(hs) => hs,
+        .Err(msg) => {
+            push_err(mut out, "headers", msg)
+            []
+        }
+    }
+    if m.body is .Some(b) {
+        if method != "POST" && method != "PUT" && !b.is_empty() {
+            push_err(mut out, "body", "Only POST and PUT send a body, so pick one of them or clear the body.")
+        } else if b.len() > MAX_BODY_BYTES {
+            push_err(mut out, "body", "The body can be at most 64 KB.")
+        }
+    }
+    validate_auth(m, parsed_headers.view_of(), mut out)
+    if m.cert_warn_days is .Some(days) {
+        if !contains_i64(CERT_WARN_DAYS, days) {
+            push_err(mut out, "cert_warn_days", "Pick 7, 14 or 30 days, or off.")
+        } else if !starts_with_https(url) {
+            push_err(mut out, "cert_warn_days", "Only an https:// URL has a certificate to watch, so turn the warning off.")
+        }
+    }
+}
+
+/// Validates a monitor form, returning field-keyed validation messages (empty when valid).
+pub fn MonitorInput.validate(m: MonitorInput) -> Vec<FieldError> {
+    let out: Vec<FieldError> = []
+    let name = std.text.trim(m.name)
+    if name.is_empty() || std.text.char_count(name) > 80 {
+        push_err(mut out, "name", "Enter a name of up to 80 characters.")
+    }
+    if !contains_i64(INTERVALS_S, m.interval_s) {
+        push_err(mut out, "interval_s", "Pick one of the listed intervals.")
+    }
+    if m.timeout_ms < 1_000 || m.timeout_ms > 30_000 {
+        push_err(mut out, "timeout_ms", "Use 1 to 30 seconds.")
+    }
+    if m.severity != "critical" && m.severity != "warning" {
+        push_err(mut out, "severity", "Pick critical or warning.")
+    }
+    if m.fails_to_open < 1 || m.fails_to_open > 99 {
+        push_err(mut out, "fails_to_open", "Enter a number from 1 to 99.")
+    }
+    let places = std.i64.saturating_add(1, m.location_ids.len().to_i64())
+    if m.quorum < 1 || m.quorum > places {
+        let msg = if places == 1 {
+            "With this server alone, 1 place decides."
+        } else {
+            "Enter a number from 1 to the number of places."
+        }
+        push_err(mut out, "quorum", msg)
+    }
+    let url = std.text.trim(m.url)
+    let kind = m.effective_kind()
+    if kind == "http" {
+        validate_http(m, mut out)
+    } else if kind == "tcp" {
+        if !valid_tcp_target(url) {
+            push_err(mut out, "url", "Enter a host and a port, such as db.internal:5432 or [2001:db8::1]:443.")
+        }
+    } else if kind == "dns" {
+        if !valid_host(url) {
+            push_err(mut out, "url", "Enter a host name, such as api.example.com.")
+        }
+        if m.expected_address is .Some(raw) {
+            let trimmed = std.text.trim(raw)
+            if !trimmed.is_empty() {
+                let ip_ok = (try {
+                    let _ = std.sys.IpAddr.parse(trimmed)?
+                    true
+                } catch {
+                    std.Malformed { .. } => false,
+                })
+                if !ip_ok {
+                    push_err(mut out, "expected_address", "Enter an IPv4 or IPv6 address, such as 203.0.113.10, or leave it empty.")
+                }
+            }
+        }
+    } else if kind == "ping" {
+        if !valid_host(url) {
+            push_err(mut out, "url", "Enter a host name or an address, such as db.internal or 10.0.0.5.")
+        }
+    } else {
+        push_err(mut out, "kind", "Pick HTTP, TCP, DNS or ping.")
+    }
+    out
+}
+
+/// Validated heartbeat form input mirroring Monita `HeartbeatInput`.
+@derive(Eq, Show)
+pub struct HeartbeatInput {
+    pub name: str
+    pub period_s: i64
+    pub grace_s: i64
+    pub severity: str
+    pub is_public: bool
+    pub alert: bool
+    pub auto_incident: bool
+}
+
+/// Default values for a new heartbeat (1 day period, 30 min grace, warning).
+pub fn HeartbeatInput.defaults() -> HeartbeatInput {
+    HeartbeatInput {
+        name: "",
+        period_s: 86_400,
+        grace_s: 1_800,
+        severity: "warning",
+        is_public: false,
+        alert: true,
+        auto_incident: true,
+    }
+}
+
+priv fn has_duration(table: [DurationOption], value: i64) -> bool {
+    for i in 0..table.len() {
+        if table[i].seconds == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a heartbeat form, returning field-keyed validation messages (empty when valid).
+pub fn HeartbeatInput.validate(h: HeartbeatInput) -> Vec<FieldError> {
+    let out: Vec<FieldError> = []
+    let name = std.text.trim(h.name)
+    if name.is_empty() || std.text.char_count(name) > 80 {
+        push_err(mut out, "name", "Enter a name of up to 80 characters.")
+    }
+    if !has_duration(PERIODS_S, h.period_s) {
+        push_err(mut out, "period_s", "Pick one of the listed periods.")
+    }
+    if !has_duration(GRACES_S, h.grace_s) {
+        push_err(mut out, "grace_s", "Pick how late the job can be from the list.")
+    }
+    if h.severity != "critical" && h.severity != "warning" {
+        push_err(mut out, "severity", "Pick critical or warning.")
+    }
+    out
+}

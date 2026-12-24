@@ -1,0 +1,517 @@
+namespace arbo.core.config
+
+pub const DEFAULT_DB_PATH: str = "./data/arbo.db"
+pub const DEFAULT_BIND_HOST: str = "127.0.0.1"
+pub const DEFAULT_BIND_PORT: u16 = 7466
+pub const DEFAULT_TELEGRAM_API: str = "https://api.telegram.org"
+
+@derive(Eq, Show)
+pub struct SettingSpec {
+    pub key: str
+    pub label: str
+}
+
+/// Runtime limit keys displayed on the Limits page, matching Monita `settings::KEYS`.
+pub fn setting_keys() -> Vec<SettingSpec> {
+    [
+        SettingSpec { key: "check_concurrency", label: "Checks at the same time" },
+        SettingSpec { key: "rl_key_per_min", label: "API calls per minute from one key" },
+        SettingSpec { key: "rl_ping_per_s", label: "Pings per second for one heartbeat" },
+        SettingSpec { key: "tickets_per_ref_per_day", label: "Bug reports per user per day" },
+        SettingSpec { key: "tickets_per_project_per_day", label: "Bug reports per project per day" },
+    ]
+}
+
+/// Largest accepted value for a known runtime limit key, or `None` if unknown.
+pub fn max_for_setting(key: str) -> Option<i64> {
+    if key == "check_concurrency" {
+        .Some(500)
+    } else if key == "rl_key_per_min"
+        || key == "rl_ping_per_s"
+        || key == "tickets_per_ref_per_day"
+        || key == "tickets_per_project_per_day"
+    {
+        .Some(1_000_000)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Env {
+    Dev
+    Test
+    Prod
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+/// Parsed instance configuration. `Show` redacts `smtp_url` and `reset_token` as `Some("(set)")`.
+@derive(Eq)
+pub struct Config {
+    pub env: Env
+    pub bind_host: str
+    pub bind_port: u16
+    pub base_url: str
+    pub db_path: str
+    pub backup_dir: Option<str>
+    pub backup_keep: u64
+    pub smtp_url: Option<str>
+    pub mail_from: str
+    pub ping_url: Option<str>
+    pub telegram_api: str
+    pub trust_proxy: bool
+    pub digest_utc_hour: u32
+    pub reset_token: Option<str>
+    pub log_filter: str
+    pub log_json: bool
+}
+
+priv fn push_redacted_opt(mut s: str, opt: Option<str>) {
+    if opt is .Some(_) {
+        s.push("Some(\"(set)\")")
+    } else {
+        s.push("None")
+    }
+}
+
+priv fn push_opt_str(mut s: str, opt: Option<str>) {
+    if opt is .Some(v) {
+        s.push("Some(\"")
+        s.push(v)
+        s.push("\")")
+    } else {
+        s.push("None")
+    }
+}
+
+impl std.Show for Config {
+    fn show(x: Config, mut s: str) {
+        s.push("Config { env: ")
+        Env.show(x.env, mut s)
+        s.push(", bind_host: \"")
+        s.push(x.bind_host)
+        s.push("\", bind_port: ")
+        std.text.push_u64(mut s, x.bind_port.to_u64())
+        s.push(", base_url: \"")
+        s.push(x.base_url)
+        s.push("\", db_path: \"")
+        s.push(x.db_path)
+        s.push("\", backup_dir: ")
+        push_opt_str(mut s, x.backup_dir)
+        s.push(", backup_keep: ")
+        std.text.push_u64(mut s, x.backup_keep)
+        s.push(", smtp_url: ")
+        push_redacted_opt(mut s, x.smtp_url)
+        s.push(", mail_from: \"")
+        s.push(x.mail_from)
+        s.push("\", ping_url: ")
+        push_opt_str(mut s, x.ping_url)
+        s.push(", telegram_api: \"")
+        s.push(x.telegram_api)
+        s.push("\", trust_proxy: ")
+        std.text.push_bool(mut s, x.trust_proxy)
+        s.push(", digest_utc_hour: ")
+        std.text.push_u64(mut s, x.digest_utc_hour.to_u64())
+        s.push(", reset_token: ")
+        push_redacted_opt(mut s, x.reset_token)
+        s.push(", log_filter: \"")
+        s.push(x.log_filter)
+        s.push("\", log_json: ")
+        std.text.push_bool(mut s, x.log_json)
+        s.push(" }")
+    }
+}
+
+/// Mail server saved on the System page. `Show` redacts `password` as `Some("(set)")`.
+@derive(Eq)
+pub struct MailSettings {
+    pub host: str
+    pub port: u16
+    pub security: str
+    pub user: Option<str>
+    pub password: Option<str>
+    pub from: str
+    pub skip_verify: bool
+}
+
+impl std.Show for MailSettings {
+    fn show(x: MailSettings, mut s: str) {
+        s.push("MailSettings { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        std.text.push_u64(mut s, x.port.to_u64())
+        s.push(", security: \"")
+        s.push(x.security)
+        s.push("\", user: ")
+        push_opt_str(mut s, x.user)
+        s.push(", password: ")
+        push_redacted_opt(mut s, x.password)
+        s.push(", from: \"")
+        s.push(x.from)
+        s.push("\", skip_verify: ")
+        std.text.push_bool(mut s, x.skip_verify)
+        s.push(" }")
+    }
+}
+
+priv fn cfg_err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+priv fn trim_non_empty(raw: Option<str>) -> Option<str> {
+    if raw is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn lookup(get: |str| -> Option<str>, primary: str, fallback: str) -> Option<str> {
+    if trim_non_empty(get(primary)) is .Some(v) {
+        return .Some(v)
+    }
+    trim_non_empty(get(fallback))
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    if std.text.get_view(s, 0, plen) is .Some(v) {
+        std.text.eq_ignore_ascii_case(v, prefix)
+    } else {
+        false
+    }
+}
+
+priv fn has_ws_or_control(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if c <= 0x20 || (c >= 0x7F && c <= 0x9F) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_flag(value: Option<str>, key: str, yes: str, no: str) -> bool fails { Error } {
+    let .Some(v) = value else {
+        return false
+    }
+    if v == yes {
+        return true
+    }
+    if v == no {
+        return false
+    }
+    fail cfg_err("$key must be $yes or $no, got \"$v\"")
+}
+
+priv fn parse_num(value: Option<str>, key: str, default: u64) -> u64 fails { Error } {
+    let .Some(v) = value else {
+        return default
+    }
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail cfg_err("$key must be a number")
+    }
+}
+
+priv fn parse_bind(raw: str) -> (str, u16) fails { Error } {
+    let len = raw.len()
+    if len == 0 {
+        fail cfg_err("ARBO_BIND must be host:port")
+    }
+    if raw.byte(0) == '[' {
+        let close = std.text.find(raw, "]") catch {
+            NotFound { .. } => fail cfg_err("ARBO_BIND must be host:port or [ipv6]:port")
+        }
+        if close <= 1 || close + 1 >= len || raw.byte(close + 1) != ':' {
+            fail cfg_err("ARBO_BIND must be host:port or [ipv6]:port")
+        }
+        let host_view = std.text.get_view(raw, 1, close) ?? ""
+        let host = std.text.with_capacity(host_view.len())
+        host.push(host_view)
+        let _ = std.sys.Ipv6Addr.parse(host) catch {
+            std.Malformed { .. } => fail cfg_err("ARBO_BIND has an invalid IPv6 host")
+        }
+        let port_view = std.text.get_view(raw, close + 2, len) ?? ""
+        let port_str = std.text.with_capacity(port_view.len())
+        port_str.push(port_view)
+        let port = std.num.parse_u16(port_str) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail cfg_err("ARBO_BIND must have a valid port")
+        }
+        if port == 0 {
+            fail cfg_err("ARBO_BIND port must be greater than 0")
+        }
+        return (host, port)
+    }
+    let pair = std.text.rsplit_once(raw, ":") catch {
+        NotFound { .. } => fail cfg_err("ARBO_BIND must be host:port")
+    }
+    let host = pair.before
+    if host.is_empty() || has_ws_or_control(host) || host.contains("/") || host.contains("[") || host.contains("]") || host.contains(":") {
+        fail cfg_err("ARBO_BIND must be host:port or [ipv6]:port")
+    }
+    let port = std.num.parse_u16(pair.after) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail cfg_err("ARBO_BIND must have a valid port")
+    }
+    if port == 0 {
+        fail cfg_err("ARBO_BIND port must be greater than 0")
+    }
+    (host, port)
+}
+
+priv fn validate_smtp_url(raw: str) fails { Error } {
+    let msg = "ARBO_SMTP_URL must be a mail server URL such as smtps://user:password@host:465"
+    if has_ws_or_control(raw) {
+        fail cfg_err(msg)
+    }
+    if !starts_with_ignore_ascii_case(raw, "smtp://") && !starts_with_ignore_ascii_case(raw, "smtps://") {
+        fail cfg_err(msg)
+    }
+    let parsed = std.url.parse(raw) catch {
+        std.Malformed { .. } => fail cfg_err(msg)
+    }
+    if (parsed.scheme != "smtp" && parsed.scheme != "smtps") || parsed.host.is_empty() {
+        fail cfg_err(msg)
+    }
+    if parsed.port is .Some(p) && p == 0 {
+        fail cfg_err(msg)
+    }
+}
+
+priv fn validate_mail_from(raw: str) fails { Error } {
+    let msg = "ARBO_MAIL_FROM must be an address such as ARBO <arbo@company.co.id>"
+    if raw.is_empty() || raw.contains("\r") || raw.contains("\n") {
+        fail cfg_err(msg)
+    }
+    for c: u32 in raw.chars() {
+        if c < 0x20 || c == 0x7F {
+            fail cfg_err(msg)
+        }
+    }
+    let addr = if raw.contains("<") || raw.contains(">") {
+        let after_lt = std.text.split_once(raw, "<") catch {
+            NotFound { .. } => fail cfg_err(msg)
+        }
+        if after_lt.after.contains("<") {
+            fail cfg_err(msg)
+        }
+        let inside = std.text.split_once(after_lt.after, ">") catch {
+            NotFound { .. } => fail cfg_err(msg)
+        }
+        if !inside.after.trim().is_empty() || inside.before.contains(">") {
+            fail cfg_err(msg)
+        }
+        inside.before.trim()
+    } else {
+        raw.trim()
+    }
+    if addr.is_empty() || has_ws_or_control(addr) {
+        fail cfg_err(msg)
+    }
+    let parts = std.text.split_once(addr, "@") catch {
+        NotFound { .. } => fail cfg_err(msg)
+    }
+    if parts.before.is_empty() || parts.after.is_empty() || parts.after.contains("@") {
+        fail cfg_err(msg)
+    }
+}
+
+priv fn is_log_level(s: str) -> bool {
+    std.text.eq_ignore_ascii_case(s, "trace")
+        || std.text.eq_ignore_ascii_case(s, "debug")
+        || std.text.eq_ignore_ascii_case(s, "info")
+        || std.text.eq_ignore_ascii_case(s, "warn")
+        || std.text.eq_ignore_ascii_case(s, "error")
+        || std.text.eq_ignore_ascii_case(s, "off")
+}
+
+priv fn is_valid_log_target(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        let punct = b == '_' || b == '-' || b == '.' || b == ':'
+        if !alpha && !digit && !punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_log_filter(raw: str) fails { Error } {
+    let msg = "ARBO_LOG must be a log filter such as info or info,arbo=debug"
+    let parts = std.text.split(raw, ",")
+    if parts.is_empty() {
+        fail cfg_err(msg)
+    }
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            fail cfg_err(msg)
+        }
+        if tok.contains("=") {
+            let pair = std.text.split_once(tok, "=") catch {
+                NotFound { .. } => fail cfg_err(msg)
+            }
+            let target = pair.before.trim()
+            let level = pair.after.trim()
+            if !is_valid_log_target(target) || !is_log_level(level) {
+                fail cfg_err(msg)
+            }
+        } else if !is_log_level(tok) {
+            fail cfg_err(msg)
+        }
+    }
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let end = loop (i: u64 = raw.len()) {
+        if i == 0 || raw.byte(i - 1) != '/' {
+            break i
+        }
+        continue(i - 1)
+    }
+    if std.text.get_view(raw, 0, end) is .Some(v) {
+        let out = std.text.with_capacity(end)
+        out.push(v)
+        out
+    } else {
+        raw.clone()
+    }
+}
+
+/// Parses and validates configuration from a caller-supplied lookup function.
+/// Primary variables use `ARBO_*`; unset or blank values fall back to `MONITA_*`.
+pub fn Config.from_lookup(get: |str| -> Option<str>) -> Config fails { Error } {
+    let env_raw = lookup(get, "ARBO_ENV", "MONITA_ENV")
+    let env = if env_raw is .Some(v) {
+        if v == "dev" {
+            Env.Dev
+        } else if v == "test" {
+            Env.Test
+        } else if v == "prod" {
+            Env.Prod
+        } else {
+            fail cfg_err("ARBO_ENV must be dev, test or prod, got \"$v\"")
+        }
+    } else {
+        fail cfg_err("ARBO_ENV is required: dev, test or prod")
+    }
+
+    let bind_raw = lookup(get, "ARBO_BIND", "MONITA_BIND") ?? "$DEFAULT_BIND_HOST:$DEFAULT_BIND_PORT"
+    let (bind_host, bind_port) = parse_bind(bind_raw)?
+
+    let raw_base = lookup(get, "ARBO_BASE_URL", "MONITA_BASE_URL") ?? "http://localhost:$bind_port"
+    let base_err = "ARBO_BASE_URL must be an origin such as https://arbo.company.co.id"
+    if has_ws_or_control(raw_base)
+        || (!starts_with_ignore_ascii_case(raw_base, "http://") && !starts_with_ignore_ascii_case(raw_base, "https://"))
+    {
+        fail cfg_err(base_err)
+    }
+    let parsed_base = std.url.parse(raw_base) catch {
+        std.Malformed { .. } => fail cfg_err(base_err)
+    }
+    if (parsed_base.scheme != "http" && parsed_base.scheme != "https")
+        || parsed_base.host.is_empty()
+        || parsed_base.path != "/"
+        || parsed_base.query is .Some(_)
+        || parsed_base.fragment is .Some(_)
+        || arbo.core.security.has_userinfo(raw_base)
+    {
+        fail cfg_err(base_err)
+    }
+    let base_url = std.url.Url.origin(parsed_base)
+    if env == .Prod && !base_url.starts_with("https://") {
+        fail cfg_err("ARBO_BASE_URL must start with https:// when ARBO_ENV=prod")
+    }
+
+    let default_from = "ARBO <arbo@${parsed_base.host}>"
+    let digest_num = parse_num(
+        lookup(get, "ARBO_DIGEST_UTC_HOUR", "MONITA_DIGEST_UTC_HOUR"),
+        "ARBO_DIGEST_UTC_HOUR",
+        1,
+    )?
+    if digest_num > 23 {
+        fail cfg_err("ARBO_DIGEST_UTC_HOUR must be 0 to 23")
+    }
+    let digest_utc_hour = digest_num.to_u32()
+
+    let reset_token: Option<str> = if env == .Prod {
+        .None
+    } else {
+        lookup(get, "ARBO_RESET_TOKEN", "MONITA_RESET_TOKEN")
+    }
+
+    let smtp_url = lookup(get, "ARBO_SMTP_URL", "MONITA_SMTP_URL")
+    if smtp_url is .Some(u) {
+        validate_smtp_url(u)?
+    }
+
+    let mail_from = lookup(get, "ARBO_MAIL_FROM", "MONITA_MAIL_FROM") ?? default_from
+    validate_mail_from(mail_from)?
+
+    let ping_url = lookup(get, "ARBO_PING_URL", "MONITA_PING_URL")
+    if ping_url is .Some(u) && !arbo.core.security.valid_http_url(u) {
+        fail cfg_err("ARBO_PING_URL must be an http:// or https:// URL")
+    }
+
+    let telegram_raw = lookup(get, "ARBO_TELEGRAM_API", "MONITA_TELEGRAM_API") ?? DEFAULT_TELEGRAM_API
+    let telegram_api = trim_trailing_slashes(telegram_raw)
+    if !arbo.core.security.valid_http_url(telegram_api) {
+        fail cfg_err("ARBO_TELEGRAM_API must be an http:// or https:// URL")
+    }
+
+    let default_log = if env == .Dev { "info,arbo=debug" } else { "info" }
+    let log_filter = lookup(get, "ARBO_LOG", "MONITA_LOG") ?? default_log
+    validate_log_filter(log_filter)?
+
+    let db_path = lookup(get, "ARBO_DB_PATH", "MONITA_DB_PATH") ?? DEFAULT_DB_PATH
+    let backup_dir = lookup(get, "ARBO_BACKUP_DIR", "MONITA_BACKUP_DIR")
+    let backup_keep = parse_num(
+        lookup(get, "ARBO_BACKUP_KEEP", "MONITA_BACKUP_KEEP"),
+        "ARBO_BACKUP_KEEP",
+        7,
+    )?
+    let trust_proxy = parse_flag(
+        lookup(get, "ARBO_TRUST_PROXY", "MONITA_TRUST_PROXY"),
+        "ARBO_TRUST_PROXY",
+        "true",
+        "false",
+    )?
+    let log_format = lookup(get, "ARBO_LOG_FORMAT", "MONITA_LOG_FORMAT")
+    let log_json = if log_format is .Some(_) {
+        parse_flag(log_format, "ARBO_LOG_FORMAT", "json", "pretty")?
+    } else {
+        env == .Prod
+    }
+
+    Config {
+        env,
+        bind_host,
+        bind_port,
+        base_url,
+        db_path,
+        backup_dir,
+        backup_keep,
+        smtp_url,
+        mail_from,
+        ping_url,
+        telegram_api,
+        trust_proxy,
+        digest_utc_hour,
+        reset_token,
+        log_filter,
+        log_json,
+    }
+}

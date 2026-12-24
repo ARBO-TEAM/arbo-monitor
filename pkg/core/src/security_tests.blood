@@ -1,0 +1,131 @@
+namespace arbo.core.security
+
+test "CSP restricts scripts to self and forbids framing" {
+    assert CSP.contains("default-src 'self'")
+    assert CSP.contains("script-src 'self'")
+    assert CSP.contains("style-src 'self' 'unsafe-inline'")
+    assert CSP.contains("frame-ancestors 'none'")
+    assert CSP.contains("base-uri 'none'")
+    assert CSP.contains("form-action 'self'")
+}
+
+test "a URL needs an http scheme and a host without whitespace or control chars" {
+    assert valid_http_url("https://shop.example/cart")
+    assert valid_http_url("http://10.0.0.5:8080/health")
+    assert valid_http_url("HTTPS://Shop.example/cart")
+
+    let bad_urls = [
+        "http://",
+        "https://:80",
+        "ftp://x.co",
+        "javascript:alert(1)",
+        "x.co",
+        "http:x.co",
+        "https://x.co/a\tb",
+        "https://x.co/\n",
+        " https://x.co",
+        "https://x.co/\r",
+    ]
+    for i in 0..bad_urls.len() {
+        assert !valid_http_url(bad_urls[i])
+    }
+
+    let long = std.text.with_capacity(2010)
+    long.push("https://a.co/")
+    for _ in 0..1990 {
+        long.push("x")
+    }
+    assert long.len() == 2003
+    assert !valid_http_url(long)
+}
+
+test "has_userinfo detects usernames and passwords" {
+    assert has_userinfo("https://user:pass@example.com")
+    assert has_userinfo("https://user@example.com")
+    assert has_userinfo("https://:pass@example.com")
+    assert !has_userinfo("https://example.com/path")
+    assert !has_userinfo("not a url")
+}
+
+test "a blocked page is told both addresses using ARBO branding" {
+    let m = origin_blocked_message(.Some("http://10.0.0.5:7466"), "http://localhost:7466")
+    assert m.contains("This page is at http://10.0.0.5:7466,")
+    assert m.contains("ARBO's address is http://localhost:7466.")
+    assert m.contains("ARBO_BASE_URL")
+    assert origin_blocked_message(.None, "http://localhost:7466") == "Request blocked: wrong origin."
+}
+
+test "a loopback address accepts its other loopback names and nothing else" {
+    let base = "http://localhost:7466"
+    assert origin_ok(.Some(base.clone()), base)
+    assert origin_ok(.Some("http://127.0.0.1:7466"), base)
+    assert origin_ok(.Some("http://[::1]:7466"), base)
+    assert !origin_ok(.Some("http://127.0.0.1:8080"), base)
+    assert !origin_ok(.Some("https://127.0.0.1:7466"), base)
+    assert !origin_ok(.Some("http://evil.example"), base)
+    assert !origin_ok(.None, base)
+
+    let public_base = "https://arbo.example.com"
+    assert origin_ok(.Some(public_base.clone()), public_base)
+    assert !origin_ok(.Some("https://127.0.0.1"), public_base)
+    assert origin_ok(.Some("http://127.0.0.1"), "http://localhost:80")
+    assert origin_ok(.Some("https://[::1]"), "https://localhost:443")
+}
+
+test "path classification helpers match Monita routes" {
+    assert is_private_api_path("/api/ui/monitors")
+    assert !is_private_api_path("/api/ui/public/status")
+    assert is_private_api_path("/api/v1/projects/abc")
+    assert is_private_api_path("/api/v1/ref-ids")
+    assert !is_private_api_path("/api/v1/public/status")
+
+    assert is_machine_csrf_exempt("/api/v1/ref-ids")
+    assert is_machine_csrf_exempt("/ping/abc")
+    assert is_machine_csrf_exempt("/admin/reset-state")
+    assert !is_machine_csrf_exempt("/api/ui/monitors")
+
+    assert is_cors_browser_path("/api/v1/public/status/x")
+    assert is_cors_browser_path("/api/v1/tickets")
+    assert !is_cors_browser_path("/api/v1/ref-ids")
+}
+
+test "accept_encoding is read with its q values" {
+    let header = "gzip, deflate, br;q=0.9, zstd"
+    assert accepts_encoding(header, "zstd")
+    assert accepts_encoding(header, "BR")
+    assert accepts_encoding(header, "gzip")
+    assert !accepts_encoding(header, "compress")
+
+    assert !accepts_encoding("zstd;q=0, gzip", "zstd")
+    assert !accepts_encoding("gzip;q=0.0, br", "gzip")
+    assert !accepts_encoding("gzip;q=0.000", "gzip")
+    assert accepts_encoding("zstd;q=0, gzip", "gzip")
+    assert !accepts_encoding("", "gzip")
+}
+
+test "only same origin or cookieless requests get compressed json" {
+    assert gzip_same_origin_ok(.None, false)
+    assert !gzip_same_origin_ok(.None, true)
+    assert gzip_same_origin_ok(.Some("same-origin"), true)
+    assert gzip_same_origin_ok(.Some("none"), true)
+    assert !gzip_same_origin_ok(.Some("cross-site"), false)
+    assert !gzip_same_origin_ok(.Some("same-site"), false)
+}
+
+test "behind a proxy the right-most forwarded entry of the last line wins" {
+    let one: [str; 1] = ["10.0.0.1, 10.0.0.2, 203.0.113.9"]
+    assert client_ip_from_headers(one, .Some("127.0.0.1"), true) == .Some("203.0.113.9")
+    assert client_ip_from_headers(one, .Some("127.0.0.1"), false) == .Some("127.0.0.1")
+
+    let two: [str; 2] = ["10.0.0.1, 203.0.113.9", "198.51.100.7"]
+    assert client_ip_from_headers(two, .Some("127.0.0.1"), true) == .Some("198.51.100.7")
+
+    let empty: [str; 0] = []
+    assert client_ip_from_headers(empty, .Some("::ffff:10.20.1.5"), false) == .Some("10.20.1.5")
+    assert client_ip_from_headers(empty, .Some("[::ffff:10.20.1.5]"), false) == .Some("10.20.1.5")
+    assert client_ip_from_headers(empty, .Some("2001:db8::1"), false) == .Some("2001:db8::1")
+    assert client_ip_from_headers(empty, .None, true) == .None
+
+    let bad: [str; 1] = ["not-an-ip"]
+    assert client_ip_from_headers(bad, .Some("127.0.0.1"), true) == .Some("127.0.0.1")
+}

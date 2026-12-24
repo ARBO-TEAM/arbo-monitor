@@ -1,0 +1,819 @@
+namespace arbo.server.app
+
+priv const P5_BASE: str = "http://localhost:7466"
+
+priv fn p5_next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer P5SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(5500)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(p5_next_seed(state), n)
+    }
+}
+
+priv fn p5_config() -> arbo.core.config.Config {
+    arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 7466,
+        base_url: P5_BASE,
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@localhost>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+}
+
+priv fn p5_sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [5, 1, 5, 2, 5, 3, 5, 4, 5, 5, 5, 6, 5, 7, 5, 8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn p5_cookie(res: http.ClientResponse) -> str {
+    let .Some(sc) = res.header("set-cookie") else {
+        return ""
+    }
+    let pair = std.text.split_once(sc, ";") catch {
+        NotFound { .. } => std.text.Pair { before: sc.clone(), after: "" }
+    }
+    pair.before
+}
+
+priv fn p5_body(res: http.ClientResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(res.body.view_of())?
+}
+
+priv fn p5_ui_req(method: http.Method, path: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P5_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let with_origin = if method is .Get | .Head | .Options {
+        base
+    } else {
+        base.with_header("Origin", P5_BASE)?.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_origin
+    } else {
+        with_origin.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p5_v1_req(method: http.Method, path: str, bearer: str, cookie: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "$P5_BASE$path"
+    let base = match method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Put => http.ClientRequest.put(url),
+        .Delete => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let req = base.with_header("Authorization", "Bearer $bearer")?
+    let with_ct = if method is .Get | .Head | .Options {
+        req
+    } else {
+        req.with_header("Content-Type", "application/json")?
+    }
+    let with_cookie = if cookie.is_empty() {
+        with_ct
+    } else {
+        with_ct.with_header("Cookie", cookie)?
+    }
+    if body.is_empty() {
+        with_cookie
+    } else {
+        with_cookie.with_text_body(body)
+    }
+}
+
+priv fn p5_login(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let res = http.Call.execute(p5_ui_req(.Post, "/api/ui/login", "", "{\"email\":\"$email\",\"password\":\"$password\"}")?)?
+    assert res.status == 204
+    p5_cookie(res)
+}
+
+priv fn p5_invite_token(link: str) -> str {
+    let pair = std.text.split_once(link, "/invite/") catch {
+        NotFound { .. } => return ""
+    }
+    pair.after
+}
+
+priv fn p5_data_i64(json: str, field: str) -> i64 fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_i64()?
+}
+
+priv fn p5_data_str(json: str, field: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    c.field("data")?.field(field)?.as_str()?
+}
+
+priv fn p5_monitor_input(name: str, fails_to_open: i64, alert: bool, auto_incident: bool) -> arbo.server.checks.input.MonitorInput {
+    let input = arbo.server.checks.input.MonitorInput.defaults()
+    input.name = name.clone()
+    input.url = "https://example.test/health"
+    input.fails_to_open = fails_to_open
+    input.alert = alert
+    input.auto_incident = auto_incident
+    input
+}
+
+priv fn p5_hb_input(name: str, period_s: i64, grace_s: i64) -> arbo.server.checks.input.HeartbeatInput {
+    let input = arbo.server.checks.input.HeartbeatInput.defaults()
+    input.name = name.clone()
+    input.period_s = period_s
+    input.grace_s = grace_s
+    input
+}
+
+priv fn p5_check_res(at: i64, ok: bool, err: Option<str>) -> arbo.server.checks.probe.CheckResult {
+    arbo.server.checks.probe.CheckResult {
+        checked_at: at,
+        ok,
+        status_code: if ok { .Some(200) } else { .Some(500) },
+        latency_ms: 42,
+        error: err.clone(),
+        cert_expires_at: .None,
+    }
+}
+
+priv fn p5_make_project(owner: arbo.server.accounts.User, name: str, now: i64) -> arbo.server.projects.Project needs { sql.Db, std.sys.Random } fails { sql.Error, arbo.server.projects.Error } {
+    arbo.server.projects.create(owner, arbo.server.projects.ProjectInput {
+        name: name.clone(),
+        owner_email: "",
+        description: "",
+        homepage_url: "https://example.test",
+        icon: "",
+    }, now)?
+}
+
+test "maintenance CRUD, validation, state edits, cap 20, in_window, and monitor suppression" {
+    provide { std.sys.Clock.Fixed, P5SeqRandom, sql.sqlite.Memory } {
+        let t0: i64 = 1_700_000_000
+        let _ = init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let p = p5_make_project(admin, "MaintProj", t0)?
+        let other = p5_make_project(admin, "OtherProj", t0)?
+
+        let .Done { id: m1 } = arbo.server.checks.create_monitor(p.id, p5_monitor_input("API", 2, true, true), t0)? else {
+            assert false
+            return
+        }
+        let .Done { id: m_other } = arbo.server.checks.create_monitor(other.id, p5_monitor_input("Foreign", 2, true, true), t0)? else {
+            assert false
+            return
+        }
+        let .Some(hb1) = arbo.server.checks.create_heartbeat(p.id, p5_hb_input("Cron", 300, 60), t0)? else {
+            assert false
+            return
+        }
+
+        let bad_empty = (try {
+            let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+                title: "  ",
+                message: "",
+                starts_at: .Some(t0 + 100),
+                ends_at: .Some(t0 + 200),
+                items: ["monitor:$m_other"],
+            }, t0)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.Invalid { fields } => fields.len() == 2,
+            arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert bad_empty
+
+        let too_long = (try {
+            let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+                title: "Too long",
+                message: "",
+                starts_at: .Some(t0),
+                ends_at: .Some(t0 + 30 * 86_400 + 1),
+                items: ["monitor:$m1"],
+            }, t0)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.Invalid { .. } => true,
+            arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert too_long
+
+        let eq_times = (try {
+            let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+                title: "Zero len",
+                message: "",
+                starts_at: .Some(t0 + 500),
+                ends_at: .Some(t0 + 500),
+                items: ["monitor:$m1"],
+            }, t0)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.Invalid { .. } => true,
+            arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert eq_times
+
+        let w_sched = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+            title: "DB Upgrade",
+            message: "brief pause",
+            starts_at: .Some(t0 + 1000),
+            ends_at: .Some(t0 + 2000),
+            items: ["monitor:$m1", "monitor:$m_other"],
+        }, t0)?
+        let .Some(loaded_sched) = arbo.server.maintenance.one(p.id, w_sched)? else {
+            assert false
+            return
+        }
+        assert loaded_sched.items.len() == 1
+        assert loaded_sched.items[0].id == m1
+
+        arbo.server.maintenance.update(p.id, w_sched, arbo.server.maintenance.WindowInput {
+            title: "DB Upgrade v2",
+            message: "updated",
+            starts_at: .Some(t0 + 1200),
+            ends_at: .Some(t0 + 2400),
+            items: ["monitor:$m1", "heartbeat:$hb1"],
+        }, t0)?
+        let .Some(edited_sched) = arbo.server.maintenance.one(p.id, w_sched)? else {
+            assert false
+            return
+        }
+        assert edited_sched.title == "DB Upgrade v2"
+        assert edited_sched.items.len() == 2
+
+        let end_sched_refused = (try {
+            arbo.server.maintenance.end_now(p.id, w_sched, t0)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.NotActive => true,
+            arbo.server.maintenance.Error.Invalid { .. }
+                | arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert end_sched_refused
+        arbo.server.maintenance.delete(p.id, w_sched, t0)?
+        assert arbo.server.maintenance.one(p.id, w_sched)? is .None
+
+        let w_active = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+            title: "Deploy",
+            message: "rolling",
+            starts_at: .Some(t0 - 50),
+            ends_at: .Some(t0 + 3600),
+            items: ["monitor:$m1", "heartbeat:$hb1"],
+        }, t0)?
+        let .Some(act) = arbo.server.maintenance.one(p.id, w_active)? else {
+            assert false
+            return
+        }
+        assert act.starts_at == t0
+        assert arbo.core.maintenance.state(act.starts_at, act.ends_at, t0) is .Active
+
+        arbo.server.maintenance.update(p.id, w_active, arbo.server.maintenance.WindowInput {
+            title: "Deploy extended",
+            message: "extra",
+            starts_at: .Some(t0 + 500),
+            ends_at: .Some(t0 + 7200),
+            items: ["monitor:$m1"],
+        }, t0)?
+        let .Some(act2) = arbo.server.maintenance.one(p.id, w_active)? else {
+            assert false
+            return
+        }
+        assert act2.starts_at == t0
+        assert act2.ends_at == t0 + 7200
+        assert act2.items.len() == 2
+
+        let del_active_refused = (try {
+            arbo.server.maintenance.delete(p.id, w_active, t0)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.Started => true,
+            arbo.server.maintenance.Error.Invalid { .. }
+                | arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert del_active_refused
+
+        let cov_end = sql.tx(|mut tx: sql.Tx| -> Option<i64> {
+            arbo.server.maintenance.covers_tx(mut tx, .Monitor, m1, t0 + 10)?
+        })?
+        assert cov_end == .Some(t0 + 7200)
+        assert arbo.server.maintenance.covering(p.id, .Monitor, m1, t0 + 10)? is .Some(_)
+        let cov_set = arbo.server.maintenance.covered(p.id, t0 + 10)?
+        assert cov_set.get_cloned(arbo.server.incidents.ItemRef { kind: .Monitor, id: m1 }) == .Some(true)
+        assert arbo.server.maintenance.spans(.Monitor, m1, t0, t0 + 100)?.len() == 1
+
+        let .Some(mon) = arbo.server.checks.find_monitor(p.id, m1)? else {
+            assert false
+            return
+        }
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 10, false, .Some("HTTP 502")), P5_BASE)?
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 20, false, .Some("HTTP 502")), P5_BASE)?
+        assert sql"SELECT count(*) FROM check_results WHERE monitor_id = $m1 AND in_window = 1".scalar<i64>()? == 2
+        assert arbo.server.incidents.open_count(p.id)? == 0
+        assert sql"SELECT fail_streak FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m1".scalar<i64>()? == 2
+
+        arbo.server.maintenance.end_now(p.id, w_active, t0 + 30)?
+        let edit_ended_refused = (try {
+            arbo.server.maintenance.update(p.id, w_active, arbo.server.maintenance.WindowInput {
+                title: "Nope",
+                message: "",
+                starts_at: .Some(t0),
+                ends_at: .Some(t0 + 5000),
+                items: ["monitor:$m1"],
+            }, t0 + 30)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.AlreadyEnded => true,
+            arbo.server.maintenance.Error.Invalid { .. }
+                | arbo.server.maintenance.Error.Full
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert edit_ended_refused
+
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 40, false, .Some("HTTP 503")), P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 1
+        assert sql"SELECT count(*) FROM check_results WHERE monitor_id = $m1 AND in_window = 0".scalar<i64>()? == 1
+
+        for idx in 0..20 {
+            let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+                title: "Win $idx",
+                message: "",
+                starts_at: .Some(t0 + 1000),
+                ends_at: .Some(t0 + 2000),
+                items: ["monitor:$m1"],
+            }, t0 + 30)?
+        }
+        let full_err = (try {
+            let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+                title: "Overflow",
+                message: "",
+                starts_at: .Some(t0 + 1000),
+                ends_at: .Some(t0 + 2000),
+                items: ["monitor:$m1"],
+            }, t0 + 30)?
+            false
+        } catch {
+            arbo.server.maintenance.Error.Full => true,
+            arbo.server.maintenance.Error.Invalid { .. }
+                | arbo.server.maintenance.Error.Started
+                | arbo.server.maintenance.Error.NotActive
+                | arbo.server.maintenance.Error.AlreadyEnded
+                | arbo.server.maintenance.Error.NotFound => false,
+            err => fail err,
+        })
+        assert full_err
+    }
+}
+
+test "heartbeat fail and miss held in maintenance window then open with held cause" {
+    provide { std.sys.Clock.Fixed, P5SeqRandom, sql.sqlite.Memory } {
+        let t0: i64 = 1_700_000_000
+        let _ = init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let p = p5_make_project(admin, "BeatsMaint", t0)?
+
+        let .Some(hb_fail_id) = arbo.server.checks.create_heartbeat(p.id, p5_hb_input("FailJob", 300, 60), t0)? else {
+            assert false
+            return
+        }
+        let .Some(hb_miss_id) = arbo.server.checks.create_heartbeat(p.id, p5_hb_input("MissJob", 60, 0), t0)? else {
+            assert false
+            return
+        }
+        let .Some(hb_fail) = arbo.server.checks.find_heartbeat(p.id, hb_fail_id)? else {
+            assert false
+            return
+        }
+
+        let _ = arbo.server.maintenance.create(p.id, arbo.server.maintenance.WindowInput {
+            title: "Night work",
+            message: "",
+            starts_at: .Some(t0),
+            ends_at: .Some(t0 + 120),
+            items: ["heartbeat:$hb_fail_id", "heartbeat:$hb_miss_id"],
+        }, t0)?
+
+        let limiter = arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([3u8; 16]))
+        let adm = arbo.server.checks.admit_ping(mut limiter, arbo.server.checks.Ping {
+            token: hb_fail.token.clone(),
+            kind: .Fail,
+            source_ip: .Some("127.0.0.1"),
+        }, t0 + 10)?
+        let .Admitted { admitted } = adm else {
+            assert false
+            return
+        }
+        assert arbo.server.checks.record_ping(admitted, .Some("disk full"), t0 + 10, P5_BASE)?
+        assert sql"SELECT in_window FROM pings WHERE heartbeat_id = $hb_fail_id".scalar<i64>()? == 1
+        assert arbo.server.incidents.open_count(p.id)? == 0
+
+        let .Some(held_hb) = arbo.server.checks.find_heartbeat(p.id, hb_fail_id)? else {
+            assert false
+            return
+        }
+        assert held_hb.deadline_at == .Some(t0 + 70)
+
+        assert arbo.server.checks.sweep_missed(t0 + 70, P5_BASE)? == 2
+        assert arbo.server.incidents.open_count(p.id)? == 0
+
+        assert arbo.server.checks.sweep_missed(t0 + 120, P5_BASE)? == 2
+        assert arbo.server.incidents.open_count(p.id)? == 2
+
+        let open_list = arbo.server.incidents.list(p.id, .Some(true), .None, .None)?
+        let saw_disk_full = for i in 0..open_list.len() {
+            if open_list[i].cause == .Some("disk full") {
+                break true
+            }
+        } else {
+            false
+        }
+        let saw_missed = for i in 0..open_list.len() {
+            if open_list[i].title == "MissJob missed its heartbeat" {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_disk_full
+        assert saw_missed
+    }
+}
+
+test "incidents engine caps, hand resolve rearm, reclassify, exclusions, rollup, pause, delete, and forget" {
+    provide { std.sys.Clock.Fixed, P5SeqRandom, sql.sqlite.Memory } {
+        let day0 = arbo.core.time.day_start(1_700_000_000)
+        let t0 = day0 + 3600
+        let _ = init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", day0)?
+        let p = p5_make_project(admin, "IncProj", day0)?
+        let p_quiet = p5_make_project(admin, "QuietProj", day0)?
+
+        let .Done { id: m_id } = arbo.server.checks.create_monitor(p.id, p5_monitor_input("Web", 2, true, true), day0)? else {
+            assert false
+            return
+        }
+        let .Done { id: m_quiet_id } = arbo.server.checks.create_monitor(p_quiet.id, p5_monitor_input("Silent", 1, false, false), day0)? else {
+            assert false
+            return
+        }
+        let .Some(hb_id) = arbo.server.checks.create_heartbeat(p.id, p5_hb_input("Sync", 300, 60), day0)? else {
+            assert false
+            return
+        }
+        let .Some(mon) = arbo.server.checks.find_monitor(p.id, m_id)? else {
+            assert false
+            return
+        }
+        let .Some(mon_q) = arbo.server.checks.find_monitor(p_quiet.id, m_quiet_id)? else {
+            assert false
+            return
+        }
+
+        arbo.server.checks.record_check(mon, p5_check_res(t0, false, .Some("timeout")), P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 0
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 60, false, .Some("timeout")), P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 1
+
+        let open_auto = arbo.server.incidents.list(p.id, .Some(true), .None, .None)?
+        let inc1 = open_auto[0].id
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 660, true, .None), P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 0
+
+        let spans_before = arbo.server.incidents.history_spans(
+            arbo.server.incidents.ItemRef { kind: .Monitor, id: m_id },
+            day0,
+            day0 + 86_400,
+            t0 + 1000,
+        )?
+        assert spans_before.len() == 1
+        let per = arbo.server.incidents.history_per_day(spans_before.view_of(), day0, 1)
+        assert per[0] == 600
+
+        let _ = arbo.server.checks.retention.run(day0 + 86_400 + 100)?
+        assert sql"SELECT downtime_s FROM daily_summaries WHERE source_kind = ${"monitor"} AND source_id = $m_id".scalar<i64>()? == 600
+
+        assert arbo.server.incidents.reclassify(p.id, inc1, .Planned, admin.email, .User { id: admin.id }, t0 + 700, P5_BASE)?
+        let spans_after = arbo.server.incidents.history_spans(
+            arbo.server.incidents.ItemRef { kind: .Monitor, id: m_id },
+            day0,
+            day0 + 86_400,
+            t0 + 1000,
+        )?
+        assert spans_after.is_empty()
+        let rep = arbo.server.incidents.availability_periods(
+            arbo.server.incidents.ItemRef { kind: .Monitor, id: m_id },
+            day0,
+            t0 + 1000,
+            0,
+        )?
+        assert rep.periods[0].incidents == 0
+        assert rep.periods[0].downtime_s == 0
+
+        assert arbo.server.incidents.reclassify(p.id, inc1, .Counted, admin.email, .User { id: admin.id }, t0 + 710, P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 0
+        let .Some(restored) = arbo.server.incidents.find(p.id, inc1)? else {
+            assert false
+            return
+        }
+        assert restored.0.excluded is .None
+        assert restored.0.resolved_at is .Some(_)
+
+        arbo.server.checks.record_check(mon_q, p5_check_res(t0 + 100, false, .Some("refused")), P5_BASE)?
+        assert arbo.server.incidents.open_count(p_quiet.id)? == 0
+        let (down_ids, issue_ids) = arbo.server.incidents.troubled_projects()?
+        assert down_ids.len() == 1 && down_ids[0] == p_quiet.id
+        assert issue_ids.is_empty()
+
+        let alert_off_ev = sql.tx_write(|mut tx: sql.Tx| -> Option<arbo.server.incidents.Event> {
+            arbo.server.incidents.observe_tx(mut tx, mon_q.source(), .CheckOk, t0 + 200)?
+        })?
+        assert alert_off_ev is .None
+
+        let .Some(hb) = arbo.server.checks.find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        let hb_ev = sql.tx_write(|mut tx: sql.Tx| -> Option<arbo.server.incidents.Event> {
+            arbo.server.incidents.observe_tx(mut tx, hb.source(), .HeartbeatMissed, t0 + 400)?
+        })?
+        assert hb_ev is .Some(.Opened { .. })
+        let hb_inc_id = arbo.server.incidents.list(p.id, .Some(true), .None, .None)?[0].id
+
+        assert arbo.server.incidents.post_update(p.id, hb_inc_id, "resolved", "Retired cron", .User { id: admin.id }, t0 + 500, P5_BASE)?
+        assert arbo.server.incidents.open_count(p.id)? == 0
+        let .Some(hb_rearmed) = arbo.server.checks.find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        assert hb_rearmed.deadline_at == .Some(t0 + 500 + 360)
+
+        let closed_err = (try {
+            let _ = arbo.server.incidents.post_update(p.id, hb_inc_id, "investigating", "more", .User { id: admin.id }, t0 + 510, P5_BASE)?
+            false
+        } catch {
+            arbo.server.incidents.UpdateError.Closed => true,
+            arbo.server.incidents.UpdateError.EmptyMessage
+                | arbo.server.incidents.UpdateError.BadLabel
+                | arbo.server.incidents.UpdateError.EmptyTitle
+                | arbo.server.incidents.UpdateError.NoItems
+                | arbo.server.incidents.UpdateError.TitleTooLong
+                | arbo.server.incidents.UpdateError.MessageTooLong
+                | arbo.server.incidents.UpdateError.BadSeverity
+                | arbo.server.incidents.UpdateError.TooManyUpdates
+                | arbo.server.incidents.UpdateError.TooManyOpen => false,
+            err => fail err,
+        })
+        assert closed_err
+
+        let opened_hb_id = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+            project_id: p.id,
+            title: "Cap test",
+            items: ["monitor:$m_id"],
+            severity: "warning",
+            message: "msg 1",
+            author: .User { id: admin.id },
+        }, t0 + 600)?
+        for idx in 2..51 {
+            assert arbo.server.incidents.post_update(p.id, opened_hb_id, "monitoring", "msg $idx", .User { id: admin.id }, t0 + 600 + idx.to_i64(), P5_BASE)?
+        }
+        let upd_full = (try {
+            let _ = arbo.server.incidents.post_update(p.id, opened_hb_id, "resolved", "overflow", .User { id: admin.id }, t0 + 700, P5_BASE)?
+            false
+        } catch {
+            arbo.server.incidents.UpdateError.TooManyUpdates => true,
+            arbo.server.incidents.UpdateError.EmptyMessage
+                | arbo.server.incidents.UpdateError.BadLabel
+                | arbo.server.incidents.UpdateError.EmptyTitle
+                | arbo.server.incidents.UpdateError.NoItems
+                | arbo.server.incidents.UpdateError.TitleTooLong
+                | arbo.server.incidents.UpdateError.MessageTooLong
+                | arbo.server.incidents.UpdateError.BadSeverity
+                | arbo.server.incidents.UpdateError.Closed
+                | arbo.server.incidents.UpdateError.TooManyOpen => false,
+            err => fail err,
+        })
+        assert upd_full
+
+        assert arbo.server.incidents.reclassify(p.id, opened_hb_id, .FalseAlarm, admin.email, .User { id: admin.id }, t0 + 705, P5_BASE)?
+        let .Some(closed_manual) = arbo.server.incidents.find(p.id, opened_hb_id)? else {
+            assert false
+            return
+        }
+        assert closed_manual.0.resolved_at == .Some(t0 + 705)
+        assert closed_manual.0.excluded == .Some("false_alarm")
+
+        for idx in 0..20 {
+            let _ = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: p.id,
+                title: "Manual $idx",
+                items: ["monitor:$m_id"],
+                severity: "critical",
+                message: "open",
+                author: .User { id: admin.id },
+            }, t0 + 800 + idx.to_i64())?
+        }
+        let manual_full = (try {
+            let _ = arbo.server.incidents.open_manual(arbo.server.incidents.NewIncident {
+                project_id: p.id,
+                title: "Manual overflow",
+                items: ["monitor:$m_id"],
+                severity: "warning",
+                message: "nope",
+                author: .User { id: admin.id },
+            }, t0 + 900)?
+            false
+        } catch {
+            arbo.server.incidents.UpdateError.TooManyOpen => true,
+            arbo.server.incidents.UpdateError.EmptyMessage
+                | arbo.server.incidents.UpdateError.BadLabel
+                | arbo.server.incidents.UpdateError.EmptyTitle
+                | arbo.server.incidents.UpdateError.NoItems
+                | arbo.server.incidents.UpdateError.TitleTooLong
+                | arbo.server.incidents.UpdateError.MessageTooLong
+                | arbo.server.incidents.UpdateError.BadSeverity
+                | arbo.server.incidents.UpdateError.Closed
+                | arbo.server.incidents.UpdateError.TooManyUpdates => false,
+            err => fail err,
+        })
+        assert manual_full
+
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 910, false, .Some("500")), P5_BASE)?
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 920, false, .Some("500")), P5_BASE)?
+        assert arbo.server.checks.set_paused(p.id, .Monitor, m_id, true, t0 + 930)?
+        assert sql"SELECT count(*) FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m_id".scalar<i64>()? == 0
+
+        assert arbo.server.checks.set_paused(p.id, .Monitor, m_id, false, t0 + 940)?
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 950, false, .Some("502")), P5_BASE)?
+        arbo.server.checks.record_check(mon, p5_check_res(t0 + 960, false, .Some("502")), P5_BASE)?
+        let del_ev = sql.tx_write(|mut tx: sql.Tx| -> Option<arbo.server.incidents.Event> {
+            arbo.server.incidents.source_deleted_tx(mut tx, mon.source(), t0 + 970)?
+        })?
+        assert del_ev is .Some(.Resolved { ended: .Deleted, .. })
+
+        let (del_down, _) = arbo.server.incidents.troubled_projects()?
+        assert del_down.is_empty()
+        arbo.server.checks.record_check(mon_q, p5_check_res(t0 + 980, false, .Some("down")), P5_BASE)?
+        arbo.server.projects.delete(p_quiet, "QuietProj")?
+        assert sql"SELECT count(*) FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m_quiet_id".scalar<i64>()? == 0
+    }
+}
+
+test "Phase 5A HTTP routes, project filters, tab_counts, and api_v1 scoped RBAC" {
+    provide { std.sys.Clock.Test, P5SeqRandom, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_000_000_000 })
+        let t0 = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = init_database()?
+        let _ = arbo.server.accounts.create_super_admin("admin@example.com", "admin-pass-123", t0)?
+        let state = arbo.server.state.AppState.new(p5_config(), p5_sip_key())
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Fs.Empty, arbo.server.notify.smtp.Mailer.LogOnly, arbo.server.storage.BlobStore.Memory, ArboApp(move state), http.Call.Loopback } {
+            let admin = p5_login("admin@example.com", "admin-pass-123")?
+            let tl_inv = p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/admin/users", admin, "{\"email\":\"tl@example.com\",\"role\":\"tl\"}")?)?)?
+            let tl_tok = p5_invite_token(p5_data_str(tl_inv, "link")?)
+            assert http.Call.execute(p5_ui_req(.Post, "/api/ui/invites/$tl_tok", "", "{\"password\":\"tl-pass-1234\",\"password_confirm\":\"tl-pass-1234\"}")?)?.status == 204
+            let tl = p5_login("tl@example.com", "tl-pass-1234")?
+
+            let sup_inv = p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/admin/users", admin, "{\"email\":\"sup@example.com\",\"role\":\"supervisor\"}")?)?)?
+            let sup_tok = p5_invite_token(p5_data_str(sup_inv, "link")?)
+            assert http.Call.execute(p5_ui_req(.Post, "/api/ui/invites/$sup_tok", "", "{\"password\":\"sup-pass-123\",\"password_confirm\":\"sup-pass-123\"}")?)?.status == 204
+            let sup = p5_login("sup@example.com", "sup-pass-123")?
+
+            let p1 = p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects", tl, "{\"name\":\"Alpha\",\"homepage_url\":\"https://alpha.example\"}")?)?)?
+            let p2 = p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects", admin, "{\"name\":\"Beta\",\"homepage_url\":\"https://beta.example\"}")?)?)?
+            let slug1 = p5_data_str(p1, "slug")?
+            let slug2 = p5_data_str(p2, "slug")?
+
+            let m1 = p5_data_i64(p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/monitors", tl, "{\"name\":\"API\",\"kind\":\"http\",\"url\":\"https://alpha.example\",\"interval_s\":\"60\",\"timeout_s\":\"10\",\"expected_status\":\"2xx\",\"severity\":\"critical\",\"fails_to_open\":\"1\"}")?)?)?, "id")?
+            let hb1 = p5_data_i64(p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/heartbeats", tl, "{\"name\":\"Job\",\"period_s\":\"300\",\"grace_s\":\"60\",\"severity\":\"warning\"}")?)?)?, "id")?
+
+            let k_ref = p5_data_str(p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl, "{\"name\":\"ref\",\"scope\":\"ref_ids\"}")?)?)?, "key")?
+            let k_read = p5_data_str(p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl, "{\"name\":\"rd\",\"scope\":\"read\"}")?)?)?, "key")?
+            let k_write = p5_data_str(p5_body(http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/keys", tl, "{\"name\":\"wr\",\"scope\":\"write\"}")?)?)?, "key")?
+
+            let maint_body = "{\"title\":\"Upgrade\",\"message\":\"short\",\"starts_at\":$t0,\"ends_at\":${t0 + 3600},\"items\":[\"monitor:$m1\",\"heartbeat:$hb1\"]}"
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/maintenance", k_ref, "", "")?)?.status == 403
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/incidents", k_ref, "", "")?)?.status == 403
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/maintenance", k_read, "", "")?)?.status == 200
+            assert http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/maintenance", k_read, "", maint_body)?)?.status == 403
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/incidents", k_read, "", "")?)?.status == 200
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/incident-items", k_read, "", "")?)?.status == 200
+            assert http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/incidents", k_read, "", "{\"title\":\"X\",\"items\":[\"monitor:$m1\"],\"severity\":\"warning\",\"message\":\"m\"}")?)?.status == 403
+
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug2/maintenance", k_write, admin, "")?)?.status == 404
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug2/incidents", k_write, admin, "")?)?.status == 404
+            assert http.Call.execute(p5_ui_req(.Post, "/api/v1/projects/$slug1/maintenance", admin, maint_body)?)?.status == 401
+            assert http.Call.execute(p5_ui_req(.Get, "/api/ui/projects/$slug1/maintenance", sup, "")?)?.status == 200
+            assert http.Call.execute(p5_ui_req(.Post, "/api/ui/projects/$slug1/maintenance", sup, maint_body)?)?.status == 403
+
+            let w_create = http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/maintenance", k_write, "", maint_body)?)?
+            assert w_create.status == 201
+            let wid = p5_data_i64(p5_body(w_create)?, "id")?
+            assert http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/maintenance/$wid", k_read, "", "")?)?.status == 200
+
+            let mon_list = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects/$slug1/monitors", tl, "")?)?)?
+            assert mon_list.contains("\"covered\":true")
+            assert mon_list.contains("\"state\":\"maintenance\"")
+            let mon_detail = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects/$slug1/monitors/$m1", tl, "")?)?)?
+            assert mon_detail.contains("\"title\":\"Upgrade\"")
+            assert mon_detail.contains("\"label\":\"Last 30 days\"")
+
+            let head_maint = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects/$slug1", tl, "")?)?)?
+            let hc_m = std.json.Cursor.new(std.bytes.of_str(head_maint).view_of()).field("data")?.field("counts")?
+            assert hc_m.field("on_hold")?.as_i64()? == 2
+
+            assert http.Call.execute(p5_v1_req(.Put, "/api/v1/projects/$slug1/maintenance/$wid", k_write, "", "{\"title\":\"Upgrade 2\",\"message\":\"m\",\"ends_at\":${t0 + 7200}}")?)?.status == 204
+            assert http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/maintenance/$wid/end", k_write, "", "")?)?.status == 204
+
+            let sched_res = http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/maintenance", k_write, "", "{\"title\":\"Future\",\"message\":\"\",\"starts_at\":${t0 + 3600},\"ends_at\":${t0 + 7200},\"items\":[\"monitor:$m1\"]}")?)?
+            assert sched_res.status == 201
+            let sched_id = p5_data_i64(p5_body(sched_res)?, "id")?
+            assert http.Call.execute(p5_v1_req(.Delete, "/api/v1/projects/$slug1/maintenance/$sched_id", k_write, "", "")?)?.status == 204
+
+            let inc_body = "{\"title\":\"Latency spike\",\"items\":[\"monitor:$m1\"],\"severity\":\"critical\",\"message\":\"Investigating\"}"
+            let inc_create = http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/incidents", k_write, "", inc_body)?)?
+            assert inc_create.status == 201
+            let inc_id = p5_data_i64(p5_body(inc_create)?, "id")?
+
+            let issue_list = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects?state=issue", admin, "")?)?)?
+            assert issue_list.contains("\"slug\":\"$slug1\"")
+            assert !issue_list.contains("\"slug\":\"$slug2\"")
+            let up_list = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects?state=up", admin, "")?)?)?
+            assert !up_list.contains("\"slug\":\"$slug1\"")
+            assert up_list.contains("\"slug\":\"$slug2\"")
+
+            assert http.Call.execute(p5_v1_req(.Post, "/api/v1/projects/$slug1/incidents/$inc_id/updates", k_write, "", "{\"label\":\"identified\",\"message\":\"Bad deploy\"}")?)?.status == 204
+            let detail = p5_body(http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/incidents/$inc_id", k_read, "", "")?)?)?
+            assert detail.contains("\"author_key\":\"wr\"")
+            assert detail.contains("\"API\"")
+
+            assert http.Call.execute(p5_v1_req(.Put, "/api/v1/projects/$slug1/incidents/$inc_id/class", k_write, "", "{\"class\":\"false_alarm\"}")?)?.status == 204
+            let detail2 = p5_body(http.Call.execute(p5_v1_req(.Get, "/api/v1/projects/$slug1/incidents/$inc_id", k_read, "", "")?)?)?
+            assert detail2.contains("\"excluded\":\"false_alarm\"")
+            assert detail2.contains("\"excluded_by\":\"API key wr\"")
+
+            let p1_id = sql"SELECT id FROM projects WHERE slug = $slug1".scalar<i64>()?
+            let .Some(mon_row) = arbo.server.checks.find_monitor(p1_id, m1)? else {
+                assert false
+                return
+            }
+            arbo.server.checks.record_check(mon_row, p5_check_res(t0, false, .Some("500")), P5_BASE)?
+
+            let down_list = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects?state=down", admin, "")?)?)?
+            assert down_list.contains("\"slug\":\"$slug1\"")
+            let head_down = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects/$slug1", tl, "")?)?)?
+            let hc_d = std.json.Cursor.new(std.bytes.of_str(head_down).view_of()).field("data")?.field("counts")?
+            assert hc_d.field("monitors_down")?.as_i64()? == 1
+            assert hc_d.field("incidents")?.as_i64()? == 1
+        }
+    }
+}

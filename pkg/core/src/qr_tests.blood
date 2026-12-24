@@ -1,0 +1,213 @@
+namespace arbo.core.qr
+
+priv fn check_finder_at(m: Matrix, ox: u64, oy: u64) -> bool {
+    for dy in 0u64..7u64 {
+        for dx in 0u64..7u64 {
+            let dist_x = if dx > 3 { dx - 3 } else { 3 - dx }
+            let dist_y = if dy > 3 { dy - 3 } else { 3 - dy }
+            let cheb = if dist_x > dist_y { dist_x } else { dist_y }
+            let want = cheb != 2
+            if m.get(ox + dx, oy + dy) != want {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn contains_str(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let last = hb.len() - nb.len()
+    for i in 0..=last {
+        let match_ok = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if match_ok {
+            return true
+        }
+    }
+    false
+}
+
+test "v1 matrix has valid size, finder corners, dark module, and timing patterns" {
+    let m = encode("HELLO WORLD") catch {
+        Error { .. } => {
+            assert false
+            return
+        }
+    }
+    assert m.size == 21
+    assert check_finder_at(m, 0, 0)
+    assert check_finder_at(m, 14, 0)
+    assert check_finder_at(m, 0, 14)
+    assert m.get(8, 13)
+    for i in 8u64..13u64 {
+        let want = (i & 1) == 0
+        assert m.get(i, 6) == want
+        assert m.get(6, i) == want
+    }
+    assert !m.get(21, 0)
+    assert !m.get(0, 21)
+}
+
+test "reed solomon remainder divides codeword polynomial exactly" {
+    let payload = std.bytes.of_str("HELLO WORLD")
+    let spec = version_spec(1)
+    let data = build_data_codewords(payload.view_of(), spec)
+    let stream = interleave_codewords(data.view_of(), spec)
+    assert data.len() == 16
+    assert stream.len() == 26
+    let div = rs_divisor(spec.ec_per_block)
+    let check = rs_remainder(stream.view_of(), div.view_of())
+    for i in 0..check.len() {
+        assert check[i] == 0u8
+    }
+}
+
+test "format info matches iso 18004 bch vectors for level m" {
+    // ISO/IEC 18004 Table C.1 for EC Level M (00), masks 0..=7.
+    let expected: [u32; 8] = [
+        0x5412, 0x5125, 0x5E7C, 0x5B4B, 0x45F9, 0x40CE, 0x4F97, 0x4AA0,
+    ]
+    for mask in 0u32..8u32 {
+        assert format_bits_for_mask(mask) == expected[mask.to_u64()]
+    }
+    // ISO/IEC 18004 Table D.1 for version 7.
+    assert version_bits(7) == 0x07C94
+}
+
+test "otpauth link encodes cleanly into version 8 with valid svg" {
+    let uri = "otpauth://totp/ARBO:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=ARBO&algorithm=SHA1&digits=6&period=30"
+    assert uri.len() == 125
+    let m = encode(uri) catch {
+        Error { .. } => {
+            assert false
+            return
+        }
+    }
+    // 125 bytes exceeds v7 Level M capacity (122 bytes), so encoder selects v8 (49x49).
+    assert m.size == 49
+    assert check_finder_at(m, 0, 0)
+    assert check_finder_at(m, m.size - 7, 0)
+    assert check_finder_at(m, 0, m.size - 7)
+
+    let short_uri = "otpauth://totp/ARBO:a@x.co?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=ARBO"
+    let m_short = encode(short_uri) catch {
+        Error { .. } => {
+            assert false
+            return
+        }
+    }
+    assert m_short.size == 37
+    assert check_finder_at(m_short, 0, 0)
+    assert check_finder_at(m_short, m_short.size - 7, 0)
+    assert check_finder_at(m_short, 0, m_short.size - 7)
+
+    let doc = svg(uri) catch {
+        Error { .. } => {
+            assert false
+            return
+        }
+    }
+    assert contains_str(doc, "<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert contains_str(doc, "viewBox=\"0 0 228 228\"")
+    assert contains_str(doc, "fill=\"#ffffff\"")
+    assert contains_str(doc, "<path d=\"M")
+    assert contains_str(doc, "fill=\"#000000\"/></svg>")
+}
+
+priv fn check_version_rs(v: u64, byte_len: u64) {
+    let payload = std.text.with_capacity(byte_len)
+    for k in 0..byte_len {
+        payload.push_byte('A' + (k % 26).to_u8())
+    }
+    let spec = version_spec(v)
+    assert spec.size == 17 + 4 * v
+    let bytes = std.bytes.of_str(payload)
+    let data = build_data_codewords(bytes.view_of(), spec)
+    let div = rs_divisor(spec.ec_per_block)
+    let off: u64 = 0
+    for _ in 0..spec.g1_blocks {
+        let blk = data.view_of()[off..(off + spec.g1_data)]
+        off = off + spec.g1_data
+        let ec = rs_remainder(blk, div.view_of())
+        let full: Vec<u8> = []
+        for b in blk { full.push(b) }
+        for b in ec.view_of() { full.push(b) }
+        let syn = rs_remainder(full.view_of(), div.view_of())
+        for b in syn.view_of() { assert b == 0u8 }
+    }
+    for _ in 0..spec.g2_blocks {
+        let blk = data.view_of()[off..(off + spec.g2_data)]
+        off = off + spec.g2_data
+        let ec = rs_remainder(blk, div.view_of())
+        let full: Vec<u8> = []
+        for b in blk { full.push(b) }
+        for b in ec.view_of() { full.push(b) }
+        let syn = rs_remainder(full.view_of(), div.view_of())
+        for b in syn.view_of() { assert b == 0u8 }
+    }
+    assert off == data.len()
+}
+
+priv fn check_version_encode(v: u64, byte_len: u64) {
+    let payload = std.text.with_capacity(byte_len)
+    for k in 0..byte_len {
+        payload.push_byte('A' + (k % 26).to_u8())
+    }
+    let m = encode(payload) catch {
+        Error { .. } => {
+            assert false
+            return
+        }
+    }
+    assert m.size == 17 + 4 * v
+    assert check_finder_at(m, 0, 0)
+    assert check_finder_at(m, m.size - 7, 0)
+    assert check_finder_at(m, 0, m.size - 7)
+}
+
+test "all versions 1 through 10 satisfy reed solomon syndrome at max capacity" {
+    let lens: [u64; 10] = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213]
+    for i in 0u64..10u64 {
+        check_version_rs(i + 1, lens[i])
+    }
+}
+
+test "version 7 and version 10 encode to exact sizes with valid finders" {
+    check_version_encode(7, 122)
+    check_version_encode(10, 213)
+}
+
+test "empty and oversized payloads are refused cleanly" {
+    let empty_err = try {
+        let _ = encode("")?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert empty_err
+
+    let big = std.text.with_capacity(220)
+    for _ in 0..214 {
+        big.push("A")
+    }
+    let big_err = try {
+        let _ = encode(big)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert big_err
+}

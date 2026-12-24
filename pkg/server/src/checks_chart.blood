@@ -1,0 +1,1598 @@
+namespace arbo.server.checks.chart
+
+/// Plot bounds for monitor and heartbeat detail charts (`960 x 240` viewBox).
+pub const LEFT: f64 = 56.0
+pub const RIGHT: f64 = 952.0
+pub const TOP: f64 = 10.0
+pub const BOTTOM: f64 = 212.0
+
+/// Maximum individual lines and heartbeat lanes shown on the overview chart.
+pub const OVERVIEW_LINES: u64 = 5
+pub const OVERVIEW_LANES: u64 = 6
+
+/// 24-hour sparkline geometry (`0 0 160 32` viewBox).
+pub const SPARK_HOURS: u64 = 24
+pub const SPARK_W: f64 = 160.0
+pub const SPARK_H: f64 = 32.0
+
+priv const PL: f64 = 200.0
+priv const PR: f64 = 990.0
+priv const PT: f64 = 10.0
+priv const PB: f64 = 250.0
+priv const LANE_TOP: f64 = 266.0
+priv const LANE_H: f64 = 24.0
+
+/// Time range supported by monitor and heartbeat detail charts.
+@derive(Copy, Eq, Show)
+pub enum Range {
+    Hour
+    Day
+    Week
+    Month
+}
+
+/// Parses a `?range=` query string; unrecognized values default to `Day`.
+pub fn Range.parse(raw: Option<str>) -> Range {
+    match raw {
+        .Some(v) => {
+            if v == "hour" {
+                .Hour
+            } else if v == "week" {
+                .Week
+            } else if v == "month" {
+                .Month
+            } else {
+                .Day
+            }
+        }
+        .None => .Day,
+    }
+}
+
+/// Wire key for `range`.
+pub fn Range.key(r: Range) -> str {
+    match r {
+        .Hour => "hour",
+        .Day => "day",
+        .Week => "week",
+        .Month => "month",
+    }
+}
+
+/// Human label for `range`.
+pub fn Range.label(r: Range) -> str {
+    match r {
+        .Hour => "Hour",
+        .Day => "Day",
+        .Week => "Week",
+        .Month => "Month",
+    }
+}
+
+/// `(step_s, buckets, buckets_per_x_tick)` for `range`.
+pub fn Range.grid(r: Range) -> (i64, u64, u64) {
+    match r {
+        .Hour => (60, 60, 10),
+        .Day => (900, 96, 16),
+        .Week => (3_600, 168, 24),
+        .Month => (86_400, 30, 5),
+    }
+}
+
+/// UTC-aligned chart window ending with the bucket holding `now`. `off` shifts labels only.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub from: i64
+    pub step: i64
+    pub buckets: u64
+    pub off: i64
+}
+
+/// Builds a bucket-aligned window for `range` ending at `now`.
+pub fn Window.new(range: Range, now: i64, off: i64) -> Window {
+    let (step, buckets, _) = range.grid()
+    let rem = std.i64.rem_floor(now, step)
+    let last = std.i64.saturating_sub(now, rem)
+    let span = std.i64.saturating_mul(std.i64.saturating_sub(buckets.to_i64(), 1), step)
+    Window {
+        from: std.i64.saturating_sub(last, span),
+        step,
+        buckets,
+        off,
+    }
+}
+
+/// Exclusive end timestamp of `w`.
+pub fn Window.end(w: Window) -> i64 {
+    std.i64.saturating_add(w.from, std.i64.saturating_mul(w.step, w.buckets.to_i64()))
+}
+
+/// One aggregated bucket of checks or pings.
+@derive(Copy, Eq, Show)
+pub struct Bucket {
+    pub index: u64
+    pub total: i64
+    pub ok: i64
+    pub avg_ms: Option<i64>
+}
+
+/// Plotted `(x, y)` coordinate on a detail chart. Serializes as JSON `[x, y]`.
+@derive(Copy, Show)
+pub struct Dot {
+    pub x: f64
+    pub y: f64
+}
+
+impl std.Json for Dot {
+    fn to_json(d: Dot, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json<f64>(d.x, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<f64>(d.y, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Dot fails { std.json.Bad } {
+        std.Json.from_json_at<Dot>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Dot fails { std.json.Bad } {
+        arbo.server.ui.json_begin_tuple(bytes, mut at, depth)?
+        let x: f64 = std.Json.from_json_at<f64>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let y: f64 = std.Json.from_json_at<f64>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .CloseList, "]")?
+        Dot { x, y }
+    }
+    fn absent() -> Dot fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Dot", found: .Missing }
+    }
+}
+
+/// Rectangle laid over a chart with hover text.
+@derive(Show, std.Json)
+pub struct Mark {
+    pub x: f64
+    pub w: f64
+    pub y: f64
+    pub h: f64
+    pub title: str
+}
+
+/// Axis tick coordinate and formatted label.
+@derive(Show, std.Json)
+pub struct Tick {
+    pub at: f64
+    pub label: str
+}
+
+/// Geometry payload for monitor and heartbeat detail charts (`960 x 240`).
+@derive(Show, std.Json)
+pub struct Chart {
+    pub line: str
+    pub area: str
+    pub dots: Vec<Dot>
+    pub up: Vec<Mark>
+    pub down: Vec<Mark>
+    pub held: Vec<Mark>
+    pub fails: Vec<Mark>
+    pub oks: Vec<Mark>
+    pub hovers: Vec<Mark>
+    pub y_ticks: Vec<Tick>
+    pub x_ticks: Vec<Tick>
+    pub empty: bool
+}
+
+/// One monitor's 24-hour input series for `overview`.
+@derive(Show)
+pub struct MonitorSeries {
+    pub id: i64
+    pub name: str
+    pub state: str
+    pub interval_s: i64
+    pub buckets: Vec<Bucket>
+    pub down: Vec<(i64, i64)>
+    pub pinned: bool
+}
+
+/// One heartbeat's 24-hour input series for `overview`.
+@derive(Show)
+pub struct BeatSeries {
+    pub id: i64
+    pub name: str
+    pub state: str
+    pub buckets: Vec<Bucket>
+    pub down: Vec<(i64, i64)>
+    pub due: i64
+    pub pinned: bool
+}
+
+/// Secondary monitor line drawn faint behind the top `OVERVIEW_LINES`.
+@derive(Show, std.Json)
+pub struct Faint {
+    pub id: i64
+    pub name: str
+    pub path: str
+}
+
+/// Primary monitor response-time line on the overview chart.
+@derive(Show, std.Json)
+pub struct Line {
+    pub id: i64
+    pub name: str
+    pub state: str
+    pub path: str
+    pub mean_ms: Option<i64>
+    pub checks: i64
+    pub failed: i64
+    pub pinned: bool
+}
+
+/// Colored interval rectangle on the overview chart (`ok`, `fail`, or `down`).
+@derive(Show, std.Json)
+pub struct Rect {
+    pub x: f64
+    pub w: f64
+    pub y: f64
+    pub h: f64
+    pub tone: str
+    pub title: str
+}
+
+/// Heartbeat ping lane below the overview latency plot.
+@derive(Show, std.Json)
+pub struct Lane {
+    pub id: Option<i64>
+    pub name: str
+    pub state: str
+    pub pinned: bool
+    pub y: f64
+    pub marks: Vec<Rect>
+}
+
+/// One row inside an overview hover column readout. Serializes as JSON `[name, text, tone]`.
+@derive(Show)
+pub struct ColumnRow {
+    pub name: str
+    pub text: str
+    pub tone: str
+}
+
+impl std.Json for ColumnRow {
+    fn to_json(r: ColumnRow, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json<str>(r.name, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<str>(r.text, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<str>(r.tone, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ColumnRow fails { std.json.Bad } {
+        std.Json.from_json_at<ColumnRow>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ColumnRow fails { std.json.Bad } {
+        arbo.server.ui.json_begin_tuple(bytes, mut at, depth)?
+        let name: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let text: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let tone: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .CloseList, "]")?
+        ColumnRow { name, text, tone }
+    }
+    fn absent() -> ColumnRow fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ColumnRow", found: .Missing }
+    }
+}
+
+/// One 15-minute hover strip spanning all overview lines and lanes.
+@derive(Show, std.Json)
+pub struct Column {
+    pub x: f64
+    pub w: f64
+    pub label: str
+    pub rows: Vec<ColumnRow>
+}
+
+/// Combined 24-hour overview chart for a project or page of projects.
+@derive(Show, std.Json)
+pub struct OverviewChart {
+    pub height: f64
+    pub plot: Vec<f64>
+    pub lines: Vec<Line>
+    pub others: Vec<Faint>
+    pub down: Vec<Rect>
+    pub lanes: Vec<Lane>
+    pub y_ticks: Vec<Tick>
+    pub x_ticks: Vec<Tick>
+    pub columns: Vec<Column>
+    pub paused: u64
+}
+
+/// Returns an empty overview chart placeholder.
+pub fn empty_overview() -> OverviewChart {
+    OverviewChart {
+        height: 0.0,
+        plot: [],
+        lines: [],
+        others: [],
+        down: [],
+        lanes: [],
+        y_ticks: [],
+        x_ticks: [],
+        columns: [],
+        paused: 0,
+    }
+}
+
+/// One monitor's 24-hour sparkline summary.
+@derive(Show, std.Json)
+pub struct Day {
+    pub path: str
+    pub fails: Vec<f64>
+    pub uptime: Option<str>
+    pub mean_ms: Option<i64>
+}
+
+/// Progress toward a heartbeat's next deadline (`0..=100`).
+@derive(Eq, Show, std.Json)
+pub struct Due {
+    pub used: i64
+    pub late: bool
+    pub text: str
+}
+
+/// One detail-page stat card tuple matching Monita `StatView`.
+@derive(Eq, Show, std.Json)
+pub struct Stat {
+    pub label: str
+    pub value: str
+    pub sub: str
+    pub tone: str
+}
+
+/// Formats `v` with one fractional digit (`12.3`).
+pub fn fmt_1dp(v: f64) -> str {
+    fmt_fixed(v, 1)
+}
+
+/// Formats `v` with two fractional digits (`99.50`).
+pub fn fmt_2dp(v: f64) -> str {
+    fmt_fixed(v, 2)
+}
+
+priv fn fmt_fixed(v: f64, places: u64) -> str {
+    let mult: f64 = if places == 1 { 10.0 } else { 100.0 }
+    let div: i64 = if places == 1 { 10 } else { 100 }
+    let rounded = std.f64.round(v * mult)
+    let neg = rounded < 0.0
+    let mag_f = if neg { 0.0 - rounded } else { rounded }
+    let mag = std.f64.to_i64(mag_f)
+    let whole = mag / div
+    let frac = mag % div
+    let out = std.text.with_capacity(16)
+    if neg && mag > 0 {
+        out.push("-")
+    }
+    out.push(std.text.show(whole))
+    out.push(".")
+    if places == 2 && frac < 10 {
+        out.push("0")
+    }
+    out.push(std.text.show(frac))
+    out
+}
+
+priv fn fmt_ms(v: i64) -> str {
+    if v >= 1000 {
+        if (v % 1000) == 0 {
+            "${v / 1000}s"
+        } else {
+            let tenths = v / 100
+            let frac = tenths % 10
+            if frac == 0 {
+                "${v / 1000}s"
+            } else {
+                "${v / 1000}.${frac}s"
+            }
+        }
+    } else {
+        "${v}ms"
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn x_of(w: Window, t: i64) -> f64 {
+    let span = std.i64.to_f64(std.i64.saturating_sub(w.end(), w.from))
+    if span <= 0.0 {
+        return LEFT
+    }
+    let ratio = clamp01(std.i64.to_f64(std.i64.saturating_sub(t, w.from)) / span)
+    LEFT + (RIGHT - LEFT) * ratio
+}
+
+priv fn bucket_x(w: Window, i: u64) -> (f64, f64) {
+    let t0 = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+    let t1 = std.i64.saturating_add(w.from, std.i64.saturating_mul(std.i64.saturating_add(i.to_i64(), 1), w.step))
+    let x = x_of(w, t0)
+    (x, x_of(w, t1) - x)
+}
+
+priv fn when(w: Window, i: u64) -> str {
+    let t = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+    if w.step >= 86_400 {
+        arbo.core.time.day_at(t, w.off)
+    } else {
+        arbo.core.time.local(t, w.off)
+    }
+}
+
+priv fn nice(v: i64) -> i64 {
+    let p: i64 = 1
+    let mults: [i64; 4] = [10, 20, 25, 50]
+    loop {
+        for i in 0..mults.len() {
+            let cand = std.i64.saturating_mul(mults[i], p)
+            if v <= cand {
+                return if cand < 100 { 100 } else { cand }
+            }
+        }
+        let next_p = std.i64.checked_mul(p, 10) catch {
+            std.Overflow { .. } => return if v < 100 { 100 } else { v },
+        }
+        p = next_p
+    }
+}
+
+priv fn plural(n: i64, noun: str) -> str {
+    if n == 1 {
+        noun.clone()
+    } else {
+        "${noun}s"
+    }
+}
+
+priv fn slice_hhmm(stamp: str) -> str {
+    if stamp.len() >= 16 {
+        if std.text.get_view(stamp, 11, 16) is .Some(v) {
+            return v.to_owned()
+        }
+    }
+    "00:00"
+}
+
+priv fn slice_mmdd(stamp: str) -> str {
+    if stamp.len() >= 10 {
+        if std.text.get_view(stamp, 5, 10) is .Some(v) {
+            return v.to_owned()
+        }
+    }
+    "01-01"
+}
+
+priv fn x_ticks(range: Range, w: Window) -> Vec<Tick> {
+    let (_, _, every) = range.grid()
+    let out: Vec<Tick> = []
+    for i in 0..w.buckets {
+        if every > 0 && (i % every) == 0 {
+            let t = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+            let stamp = arbo.core.time.local(t, w.off)
+            let label = if w.step >= 3_600 && !(range is .Day) {
+                slice_mmdd(stamp)
+            } else {
+                slice_hhmm(stamp)
+            }
+            out.push(Tick { at: x_of(w, t), label })
+        }
+    }
+    out
+}
+
+priv fn blank(range: Range, w: Window) -> Chart {
+    Chart {
+        line: "",
+        area: "",
+        dots: [],
+        up: [],
+        down: [],
+        held: [],
+        fails: [],
+        oks: [],
+        hovers: [],
+        y_ticks: [],
+        x_ticks: x_ticks(range, w),
+        empty: true,
+    }
+}
+
+priv fn band(w: Window, s: i64, e: i64, title: str) -> Mark {
+    let x = x_of(w, s)
+    let raw_w = x_of(w, e) - x
+    Mark {
+        x,
+        w: if raw_w < 1.0 { 1.0 } else { raw_w },
+        y: TOP,
+        h: BOTTOM - TOP,
+        title: title.clone(),
+    }
+}
+
+priv fn sort_spans(mut spans: Vec<(i64, i64)>) {
+    let n = spans.len()
+    for i in 1..n {
+        let key = spans[i]
+        let j = i
+        while j > 0 {
+            let prev = spans[j - 1]
+            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 <= key.1) {
+                break
+            }
+            spans[j] = prev
+            j -= 1
+        }
+        spans[j] = key
+    }
+}
+
+priv fn bands(
+    w: Window,
+    covered_from: i64,
+    now: i64,
+    down: [(i64, i64)],
+) -> (Vec<Mark>, Vec<Mark>) {
+    let start = if covered_from > w.from { covered_from } else { w.from }
+    let w_end = w.end()
+    let end = if now < w_end { now } else { w_end }
+    let ups: Vec<Mark> = []
+    let downs: Vec<Mark> = []
+    let spans: Vec<(i64, i64)> = []
+    for i in 0..down.len() {
+        let d = down[i]
+        let s = if d.0 > start { d.0 } else { start }
+        let e = if d.1 < end { d.1 } else { end }
+        if s < e {
+            spans.push((s, e))
+        }
+    }
+    sort_spans(mut spans)
+    let at = start
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.0 > at {
+            ups.push(band(w, at, sp.0, "Up"))
+        }
+        let d_start = if sp.0 > at { sp.0 } else { at }
+        downs.push(band(w, d_start, sp.1, "Down for ${arbo.core.time.duration(std.i64.saturating_sub(sp.1, sp.0))}"))
+        if sp.1 > at {
+            at = sp.1
+        }
+    }
+    if end > at {
+        ups.push(band(w, at, end, "Up"))
+    }
+    (ups, downs)
+}
+
+/// Converts maintenance windows `(start, end, title)` into clipped chart overlay bands.
+pub fn held(w: Window, now: i64, windows: [(i64, i64, str)]) -> Vec<Mark> {
+    let w_end = w.end()
+    let end = if now < w_end { now } else { w_end }
+    let out: Vec<Mark> = []
+    for i in 0..windows.len() {
+        let item = windows[i]
+        let s = if item.0 > w.from { item.0 } else { w.from }
+        let e = if item.1 < end { item.1 } else { end }
+        if s < e {
+            let dur = arbo.core.time.duration(std.i64.saturating_sub(e, s))
+            out.push(band(w, s, e, "Maintenance: ${item.2}, $dur"))
+        }
+    }
+    out
+}
+
+priv fn find_bucket(buckets: [Bucket], idx: u64) -> Option<Bucket> {
+    for i in 0..buckets.len() {
+        if buckets[i].index == idx {
+            return .Some(buckets[i])
+        }
+    }
+    .None
+}
+
+priv fn find_nonzero_bucket(buckets: [Bucket], idx: u64) -> Option<Bucket> {
+    for i in 0..buckets.len() {
+        if buckets[i].index == idx && buckets[i].total > 0 {
+            return .Some(buckets[i])
+        }
+    }
+    .None
+}
+
+/// Builds latency line, area, dots, failure bars, bands, and hover strips for a monitor.
+pub fn latency(
+    range: Range,
+    w: Window,
+    buckets: [Bucket],
+    max_gap: u64,
+    covered_from: i64,
+    now: i64,
+    down: [(i64, i64)],
+) -> Chart {
+    let chart = blank(range, w)
+    let raw_max: i64 = 0
+    for i in 0..buckets.len() {
+        if buckets[i].avg_ms is .Some(v) && v > raw_max {
+            raw_max = v
+        }
+    }
+    let top = nice(raw_max)
+    let top_f = std.i64.to_f64(top)
+    let y_ticks: Vec<Tick> = Vec.with_capacity(5)
+    for k in 0i64..5i64 {
+        let val = (top * k) / 4
+        let ratio = clamp01(std.i64.to_f64(val) / top_f)
+        let py = BOTTOM - (BOTTOM - TOP) * ratio
+        y_ticks.push(Tick { at: py, label: fmt_ms(val) })
+    }
+    chart.y_ticks = y_ticks
+    let (up, dn) = bands(w, covered_from, now, down)
+    chart.up = up
+    chart.down = dn
+
+    let line = std.text.with_capacity(256)
+    let area = std.text.with_capacity(256)
+    let prev: Option<u64> = .None
+    let run_start: f64 = 0.0
+    let last_x: f64 = 0.0
+    let bot_s = fmt_1dp(BOTTOM)
+
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if b.index >= w.buckets {
+            continue
+        }
+        let (bx, bw) = bucket_x(w, b.index)
+        if b.ok < b.total {
+            let fw = if bw < 1.0 { 1.0 } else { bw }
+            let failed = std.i64.saturating_sub(b.total, b.ok)
+            chart.fails.push(Mark {
+                x: bx,
+                w: fw,
+                y: BOTTOM - 6.0,
+                h: 6.0,
+                title: "${when(w, b.index)}: $failed of ${b.total} checks failed",
+            })
+        }
+        let .Some(v) = b.avg_ms else {
+            continue
+        }
+        let ratio = clamp01(std.i64.to_f64(v) / top_f)
+        let px = bx + bw / 2.0
+        let py = BOTTOM - (BOTTOM - TOP) * ratio
+        chart.dots.push(Dot { x: px, y: py })
+        let px_s = fmt_1dp(px)
+        let py_s = fmt_1dp(py)
+        let connected = match prev {
+            .Some(p) => b.index >= p && (b.index - p) <= max_gap,
+            .None => false,
+        }
+        if connected {
+            line.push(" L$px_s $py_s")
+            area.push(" L$px_s $py_s")
+        } else {
+            if prev is .Some(_) {
+                let lx_s = fmt_1dp(last_x)
+                let rs_s = fmt_1dp(run_start)
+                area.push(" L$lx_s $bot_s L$rs_s $bot_s Z")
+            }
+            line.push(" M$px_s $py_s")
+            area.push(" M$px_s $py_s")
+            run_start = px
+        }
+        prev = .Some(b.index)
+        last_x = px
+    }
+    if prev is .Some(_) {
+        let lx_s = fmt_1dp(last_x)
+        let rs_s = fmt_1dp(run_start)
+        area.push(" L$lx_s $bot_s L$rs_s $bot_s Z")
+        chart.empty = false
+    }
+    if chart.dots.len() > 60 {
+        chart.dots.clear()
+    }
+    chart.line = std.text.trim(line)
+    chart.area = std.text.trim(area)
+
+    let hovers: Vec<Mark> = Vec.with_capacity(w.buckets)
+    for i in 0..w.buckets {
+        let (hx, hw) = bucket_x(w, i)
+        let what = match find_nonzero_bucket(buckets, i) {
+            .Some(b) => {
+                let failed = std.i64.saturating_sub(b.total, b.ok)
+                let mean_part = match b.avg_ms {
+                    .Some(mv) => ", mean $mv ms",
+                    .None => "",
+                }
+                let fail_part = if failed > 0 { ", $failed failed" } else { "" }
+                "${b.total} ${plural(b.total, "check")}$mean_part$fail_part"
+            }
+            .None => "No checks",
+        }
+        hovers.push(Mark {
+            x: hx,
+            w: hw,
+            y: TOP,
+            h: BOTTOM - TOP,
+            title: "${when(w, i)}: $what",
+        })
+    }
+    chart.hovers = hovers
+    chart
+}
+
+/// Builds ping bars, up/down bands, and hover strips for a heartbeat.
+pub fn pings(
+    range: Range,
+    w: Window,
+    buckets: [Bucket],
+    covered_from: i64,
+    now: i64,
+    down: [(i64, i64)],
+) -> Chart {
+    let chart = blank(range, w)
+    let (up, dn) = bands(w, covered_from, now, down)
+    chart.up = up
+    chart.down = dn
+    let most_i: i64 = 1
+    for i in 0..buckets.len() {
+        if buckets[i].total > most_i {
+            most_i = buckets[i].total
+        }
+    }
+    let most = std.i64.to_f64(most_i)
+    let full_h = BOTTOM - TOP
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if b.index >= w.buckets || b.total <= 0 {
+            continue
+        }
+        let (bx, bw) = bucket_x(w, b.index)
+        let width_raw = bw * 0.6
+        let width = if width_raw < 2.0 { 2.0 } else { width_raw }
+        let h_raw = full_h * (std.i64.to_f64(b.total) / most)
+        let h_min = full_h * 0.15
+        let h = if h_raw < h_min { h_min } else { h_raw }
+        let failed = std.i64.saturating_sub(b.total, b.ok)
+        let mark = Mark {
+            x: bx + (bw - width) / 2.0,
+            w: width,
+            y: BOTTOM - h,
+            h,
+            title: "${when(w, b.index)}: ${b.ok} ok, $failed failed",
+        }
+        if b.ok < b.total {
+            chart.fails.push(mark)
+        } else {
+            chart.oks.push(mark)
+        }
+    }
+    chart.empty = chart.up.is_empty() && chart.down.is_empty()
+
+    let hovers: Vec<Mark> = Vec.with_capacity(w.buckets)
+    for i in 0..w.buckets {
+        let (hx, hw) = bucket_x(w, i)
+        let what = match find_nonzero_bucket(buckets, i) {
+            .Some(b) => {
+                let failed = std.i64.saturating_sub(b.total, b.ok)
+                let fail_part = if failed > 0 { ", $failed failed" } else { "" }
+                "${b.total} ${plural(b.total, "ping")}$fail_part"
+            }
+            .None => "No pings",
+        }
+        hovers.push(Mark {
+            x: hx,
+            w: hw,
+            y: TOP,
+            h: BOTTOM - TOP,
+            title: "${when(w, i)}: $what",
+        })
+    }
+    chart.hovers = hovers
+    chart
+}
+
+/// Severity ordering for states: `down` (0) through `paused` (5).
+pub fn rank(state: str) -> u8 {
+    if state == "down" {
+        0
+    } else if state == "issue" {
+        1
+    } else if state == "maintenance" {
+        2
+    } else if state == "unknown" {
+        3
+    } else if state == "up" {
+        4
+    } else {
+        5
+    }
+}
+
+priv fn totals(buckets: [Bucket]) -> (i64, i64, Option<i64>) {
+    let checks: i64 = 0
+    let failed: i64 = 0
+    let weighted: i64 = 0
+    let timed: i64 = 0
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        checks = std.i64.saturating_add(checks, b.total)
+        failed = std.i64.saturating_add(failed, std.i64.saturating_sub(b.total, b.ok))
+        if b.avg_ms is .Some(ms) {
+            weighted = std.i64.saturating_add(weighted, std.i64.saturating_mul(ms, b.total))
+            timed = std.i64.saturating_add(timed, b.total)
+        }
+    }
+    let mean: Option<i64> = if timed > 0 { .Some(weighted / timed) } else { .None }
+    (checks, failed, mean)
+}
+
+priv fn monitor_before(a: MonitorSeries, b: MonitorSeries) -> bool {
+    if a.pinned != b.pinned {
+        return a.pinned
+    }
+    let (_, a_fail, a_mean) = totals(a.buckets.view_of())
+    let (_, b_fail, b_mean) = totals(b.buckets.view_of())
+    let a_r0 = rank(a.state)
+    let b_r0 = rank(b.state)
+    let a_r = if a.buckets.is_empty() && a_r0 > 1 { 5u8 } else { a_r0 }
+    let b_r = if b.buckets.is_empty() && b_r0 > 1 { 5u8 } else { b_r0 }
+    if a_r != b_r {
+        return a_r < b_r
+    }
+    if a_fail != b_fail {
+        return a_fail > b_fail
+    }
+    let am = a_mean ?? -1
+    let bm = b_mean ?? -1
+    if am != bm {
+        return am > bm
+    }
+    std.text.lower(a.name) < std.text.lower(b.name)
+}
+
+/// Sorts monitors for the overview chart: pinned first, worst state, most failures, slowest, name.
+pub fn order_monitors(mut v: Vec<MonitorSeries>) {
+    let n = v.len()
+    for i in 1..n {
+        let key = v[i].clone()
+        let j = i
+        while j > 0 {
+            if !monitor_before(key, v[j - 1]) {
+                break
+            }
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = key
+    }
+}
+
+priv fn span_sum(spans: [(i64, i64)]) -> i64 {
+    let total: i64 = 0
+    for i in 0..spans.len() {
+        total = std.i64.saturating_add(total, std.i64.saturating_sub(spans[i].1, spans[i].0))
+    }
+    total
+}
+
+priv fn beat_before(a: BeatSeries, b: BeatSeries) -> bool {
+    if a.pinned != b.pinned {
+        return a.pinned
+    }
+    let a_r = rank(a.state)
+    let b_r = rank(b.state)
+    if a_r != b_r {
+        return a_r < b_r
+    }
+    let (_, a_fail, _) = totals(a.buckets.view_of())
+    let (_, b_fail, _) = totals(b.buckets.view_of())
+    if a_fail != b_fail {
+        return a_fail > b_fail
+    }
+    let a_down = span_sum(a.down.view_of())
+    let b_down = span_sum(b.down.view_of())
+    if a_down != b_down {
+        return a_down > b_down
+    }
+    if a.due != b.due {
+        return a.due > b.due
+    }
+    std.text.lower(a.name) < std.text.lower(b.name)
+}
+
+/// Sorts heartbeats for the overview chart: pinned first, worst state, failures, downtime, due, name.
+pub fn order_beats(mut v: Vec<BeatSeries>) {
+    let n = v.len()
+    for i in 1..n {
+        let key = v[i].clone()
+        let j = i
+        while j > 0 {
+            if !beat_before(key, v[j - 1]) {
+                break
+            }
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = key
+    }
+}
+
+priv fn x_at(w: Window, t: i64) -> f64 {
+    let span = std.i64.to_f64(std.i64.saturating_sub(w.end(), w.from))
+    if span <= 0.0 {
+        return PL
+    }
+    let ratio = clamp01(std.i64.to_f64(std.i64.saturating_sub(t, w.from)) / span)
+    PL + (PR - PL) * ratio
+}
+
+priv fn slot_x(w: Window, i: u64) -> (f64, f64) {
+    let t0 = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+    let t1 = std.i64.saturating_add(w.from, std.i64.saturating_mul(std.i64.saturating_add(i.to_i64(), 1), w.step))
+    let x = x_at(w, t0)
+    (x, x_at(w, t1) - x)
+}
+
+priv fn log_scale_params(lo: i64, hi: i64) -> (f64, f64, f64, f64) {
+    let lo_c = if lo < 1 { 1i64 } else { lo }
+    let hi_c = if hi < 1 { 1i64 } else { hi }
+    let a = std.f64.floor(std.f64.log10(std.i64.to_f64(lo_c)))
+    let floor_v = std.f64.pow(10.0, a)
+    let b0 = std.f64.ceil(std.f64.log10(std.i64.to_f64(hi_c)))
+    let ceil0 = std.f64.pow(10.0, b0)
+    let (b, ceil_v) = if ceil0 <= floor_v {
+        (a + 1.0, floor_v * 10.0)
+    } else {
+        (b0, ceil0)
+    }
+    (a, b, floor_v, ceil_v)
+}
+
+priv fn log_y(a: f64, b: f64, v: i64) -> f64 {
+    let clamped_v = if v < 1 { 1i64 } else { v }
+    let denom = b - a
+    let ratio = if denom <= 0.0 {
+        0.0
+    } else {
+        clamp01((std.f64.log10(std.i64.to_f64(clamped_v)) - a) / denom)
+    }
+    PB - (PB - PT) * ratio
+}
+
+priv fn log_ticks(a: f64, b: f64, floor_v: f64, ceil_v: f64) -> Vec<Tick> {
+    let decades = std.f64.to_i64(std.f64.round(b - a))
+    let steps: Vec<f64> = if decades <= 2 { [1.0, 2.0, 5.0] } else { [1.0] }
+    let out: Vec<Tick> = []
+    let d = floor_v
+    while d <= ceil_v + 0.5 {
+        for i in 0..steps.len() {
+            let v = std.f64.to_i64(std.f64.round(d * steps[i]))
+            if std.i64.to_f64(v) <= ceil_v + 0.5 {
+                out.push(Tick { at: log_y(a, b, v), label: fmt_ms(v) })
+            }
+        }
+        d = d * 10.0
+    }
+    out
+}
+
+priv fn short_name(name: str) -> str {
+    let count = std.text.char_count(name)
+    if count <= 22 {
+        return name.clone()
+    }
+    let out = arbo.core.token.prefix_of(name, 22)
+    out.push("…")
+    out
+}
+
+priv fn down_rect(w: Window, s: i64, e: i64, top: f64, h: f64, name: str, suffix: str) -> Rect {
+    let s_clamped = if s > w.from { s } else { w.from }
+    let w_end = w.end()
+    let e_clamped = if e < w_end { e } else { w_end }
+    let x = x_at(w, s_clamped)
+    let raw_w = x_at(w, e_clamped) - x
+    let dur = arbo.core.time.duration(std.i64.saturating_sub(e, s))
+    Rect {
+        x,
+        w: if raw_w < 1.5 { 1.5 } else { raw_w },
+        y: top,
+        h,
+        tone: "down",
+        title: "$name $suffix $dur",
+    }
+}
+
+priv fn build_line(w: Window, m: MonitorSeries, a: f64, b: f64) -> Line {
+    let step_i = if w.step < 1 { 1i64 } else { w.step }
+    let gap_raw = std.i64.saturating_add(m.interval_s, step_i - 1) / step_i
+    let gap: u64 = if gap_raw < 1 { 1 } else { gap_raw.to_u64() }
+    let path = std.text.with_capacity(128)
+    let prev: Option<u64> = .None
+    for i in 0..m.buckets.len() {
+        let bk = m.buckets[i]
+        if bk.index >= w.buckets {
+            continue
+        }
+        let .Some(v) = bk.avg_ms else {
+            continue
+        }
+        let (x, bw) = slot_x(w, bk.index)
+        let cmd = match prev {
+            .Some(p) => if bk.index >= p && (bk.index - p) <= gap { "L" } else { "M" },
+            .None => "M",
+        }
+        let px_s = fmt_1dp(x + bw / 2.0)
+        let py_s = fmt_1dp(log_y(a, b, v))
+        if !path.is_empty() {
+            path.push(" ")
+        }
+        path.push("$cmd$px_s $py_s")
+        prev = .Some(bk.index)
+    }
+    let (checks, failed, mean_ms) = totals(m.buckets.view_of())
+    Line {
+        id: m.id,
+        name: m.name.clone(),
+        state: m.state.clone(),
+        path,
+        mean_ms,
+        checks,
+        failed,
+        pinned: m.pinned,
+    }
+}
+
+priv struct LaneSlot {
+    at: u64
+    tone: str
+    text: str
+}
+
+priv struct BuiltLane {
+    lane: Lane
+    slots: Vec<LaneSlot>
+}
+
+priv fn build_lane(
+    w: Window,
+    n: u64,
+    id: Option<i64>,
+    name: str,
+    state: str,
+    pinned: bool,
+    beats: [BeatSeries],
+) -> BuiltLane {
+    let top = LANE_TOP + LANE_H * std.u64.to_f64(n)
+    let marks: Vec<Rect> = []
+    let slots: Vec<LaneSlot> = []
+    for i in 0..beats.len() {
+        let bt = beats[i]
+        for j in 0..bt.down.len() {
+            let sp = bt.down[j]
+            marks.push(down_rect(w, sp.0, sp.1, top + 3.0, LANE_H - 6.0, bt.name, "missed or failed for"))
+        }
+    }
+    for i in 0..w.buckets {
+        let ok: i64 = 0
+        let total: i64 = 0
+        for j in 0..beats.len() {
+            if find_bucket(beats[j].buckets.view_of(), i) is .Some(bk) {
+                ok = std.i64.saturating_add(ok, bk.ok)
+                total = std.i64.saturating_add(total, bk.total)
+            }
+        }
+        if total == 0 {
+            continue
+        }
+        let (x, bw) = slot_x(w, i)
+        let size0 = bw - 1.0
+        let size1 = if size0 < 8.0 { size0 } else { 8.0 }
+        let size = if size1 < 3.0 { 3.0 } else { size1 }
+        let failed = std.i64.saturating_sub(total, ok)
+        let text = if failed > 0 {
+            "$failed failed of $total pings"
+        } else {
+            "$total ok"
+        }
+        let tone = if failed > 0 { "fail" } else { "ok" }
+        slots.push(LaneSlot { at: i, tone: tone.clone(), text: text.clone() })
+        marks.push(Rect {
+            x: x + (bw - size) / 2.0,
+            w: size,
+            y: top + (LANE_H - size) / 2.0,
+            h: size,
+            tone,
+            title: "$name: $text",
+        })
+    }
+    BuiltLane {
+        lane: Lane {
+            id,
+            name: name.clone(),
+            state: state.clone(),
+            pinned,
+            y: top,
+            marks,
+        },
+        slots,
+    }
+}
+
+priv fn build_lanes(w: Window, beats: [BeatSeries]) -> Vec<BuiltLane> {
+    let take = if beats.len() < OVERVIEW_LANES { beats.len() } else { OVERVIEW_LANES }
+    let out: Vec<BuiltLane> = []
+    for i in 0..take {
+        let bt = beats[i]
+        out.push(build_lane(
+            w,
+            i,
+            .Some(bt.id),
+            short_name(bt.name),
+            bt.state,
+            bt.pinned,
+            [bt.clone()],
+        ))
+    }
+    if beats.len() > take {
+        let rest: Vec<BeatSeries> = []
+        let worst = "up"
+        let worst_rank = rank(worst)
+        for i in take..beats.len() {
+            let bt = beats[i]
+            let r = rank(bt.state)
+            if i == take || r < worst_rank {
+                worst = bt.state.clone()
+                worst_rank = r
+            }
+            rest.push(bt.clone())
+        }
+        out.push(build_lane(
+            w,
+            out.len(),
+            .None,
+            "${rest.len()} more",
+            worst,
+            false,
+            rest.view_of(),
+        ))
+    }
+    out
+}
+
+priv fn down_in_slot(spans: [(i64, i64)], start: i64, end: i64) -> bool {
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.0 < end && sp.1 > start {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_lane_slot(slots: [LaneSlot], at: u64) -> Option<LaneSlot> {
+    for i in 0..slots.len() {
+        if slots[i].at == at {
+            return .Some(slots[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn build_columns(
+    w: Window,
+    shown: [MonitorSeries],
+    others: [MonitorSeries],
+    lanes: [BuiltLane],
+) -> Vec<Column> {
+    let out: Vec<Column> = Vec.with_capacity(w.buckets)
+    for i in 0..w.buckets {
+        let (x, bw) = slot_x(w, i)
+        let start = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+        let end = std.i64.saturating_add(start, w.step)
+        let rows: Vec<ColumnRow> = []
+        for j in 0..shown.len() {
+            let m = shown[j]
+            let (text, tone) = match find_bucket(m.buckets.view_of(), i) {
+                .Some(b) => {
+                    if b.ok < b.total {
+                        ("${std.i64.saturating_sub(b.total, b.ok)} of ${b.total} failed", "fail")
+                    } else if b.avg_ms is .Some(v) {
+                        ("$v ms", "ok")
+                    } else if down_in_slot(m.down.view_of(), start, end) {
+                        ("down, no check", "fail")
+                    } else {
+                        ("no check", "none")
+                    }
+                }
+                .None => {
+                    if down_in_slot(m.down.view_of(), start, end) {
+                        ("down, no check", "fail")
+                    } else {
+                        ("no check", "none")
+                    }
+                }
+            }
+            rows.push(ColumnRow { name: m.name.clone(), text, tone })
+        }
+        let has_val = false
+        let lo: i64 = 0
+        let hi: i64 = 0
+        let down_others: u64 = 0
+        for j in 0..others.len() {
+            let m = others[j]
+            if find_bucket(m.buckets.view_of(), i) is .Some(b) {
+                if b.avg_ms is .Some(v) {
+                    if !has_val {
+                        lo = v
+                        hi = v
+                        has_val = true
+                    } else {
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                }
+            }
+            if down_in_slot(m.down.view_of(), start, end) {
+                down_others += 1
+            }
+        }
+        if has_val {
+            rows.push(ColumnRow {
+                name: "${others.len()} other monitors",
+                text: "$lo to $hi ms",
+                tone: "ok",
+            })
+        }
+        if down_others > 0 {
+            rows.push(ColumnRow {
+                name: "$down_others of ${others.len()} other monitors",
+                text: "down",
+                tone: "fail",
+            })
+        }
+        for j in 0..lanes.len() {
+            if find_lane_slot(lanes[j].slots.view_of(), i) is .Some(ls) {
+                rows.push(ColumnRow {
+                    name: lanes[j].lane.name.clone(),
+                    text: ls.text,
+                    tone: ls.tone,
+                })
+            }
+        }
+        let s_lbl = slice_hhmm(arbo.core.time.local(start, w.off))
+        let e_lbl = slice_hhmm(arbo.core.time.local(end, w.off))
+        out.push(Column {
+            x,
+            w: bw,
+            label: "$s_lbl to $e_lbl",
+            rows,
+        })
+    }
+    out
+}
+
+/// Lays out the 24-hour overview chart. Paused items are counted separately and omitted from lines/lanes.
+pub fn overview(
+    w: Window,
+    monitors: Vec<MonitorSeries>,
+    beats: Vec<BeatSeries>,
+) -> OverviewChart {
+    let paused: u64 = 0
+    let active_m: Vec<MonitorSeries> = []
+    for i in 0..monitors.len() {
+        if monitors[i].state == "paused" {
+            paused += 1
+        } else {
+            active_m.push(monitors[i].clone())
+        }
+    }
+    let active_b: Vec<BeatSeries> = []
+    for i in 0..beats.len() {
+        if beats[i].state == "paused" {
+            paused += 1
+        } else {
+            active_b.push(beats[i].clone())
+        }
+    }
+    order_monitors(mut active_m)
+    order_beats(mut active_b)
+
+    let pinned_count: u64 = 0
+    for i in 0..active_m.len() {
+        if active_m[i].pinned {
+            pinned_count += 1
+        }
+    }
+    let shown_cap = if pinned_count > OVERVIEW_LINES { pinned_count } else { OVERVIEW_LINES }
+    let shown_len = if active_m.len() < shown_cap { active_m.len() } else { shown_cap }
+    let shown: Vec<MonitorSeries> = []
+    let others: Vec<MonitorSeries> = []
+    for i in 0..active_m.len() {
+        if i < shown_len {
+            shown.push(active_m[i].clone())
+        } else {
+            others.push(active_m[i].clone())
+        }
+    }
+
+    let lo = std.i64.MAX
+    let hi: i64 = 0
+    for i in 0..active_m.len() {
+        let bs = active_m[i].buckets.view_of()
+        for j in 0..bs.len() {
+            if bs[j].avg_ms is .Some(v) {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    let (a, b, floor_v, ceil_v) = if hi <= 0 {
+        log_scale_params(10, 1000)
+    } else {
+        log_scale_params(lo, hi)
+    }
+
+    let lines: Vec<Line> = Vec.with_capacity(shown.len())
+    for i in 0..shown.len() {
+        lines.push(build_line(w, shown[i], a, b))
+    }
+    let faint: Vec<Faint> = []
+    for i in 0..others.len() {
+        let built = build_line(w, others[i], a, b)
+        if !built.path.is_empty() {
+            faint.push(Faint {
+                id: others[i].id,
+                name: others[i].name.clone(),
+                path: built.path,
+            })
+        }
+    }
+    let down: Vec<Rect> = []
+    for i in 0..active_m.len() {
+        let m = active_m[i]
+        for j in 0..m.down.len() {
+            let sp = m.down[j]
+            down.push(down_rect(w, sp.0, sp.1, PT, PB - PT, m.name, "down for"))
+        }
+    }
+    let built_lanes = build_lanes(w, active_b.view_of())
+    let lanes: Vec<Lane> = Vec.with_capacity(built_lanes.len())
+    for i in 0..built_lanes.len() {
+        lanes.push(built_lanes[i].lane.clone())
+    }
+    let height = LANE_TOP + LANE_H * std.u64.to_f64(lanes.len()) + 22.0
+    let x_t: Vec<Tick> = []
+    let off_s = std.i64.saturating_mul(w.off, 60)
+    for i in 0..w.buckets {
+        let t = std.i64.saturating_add(w.from, std.i64.saturating_mul(i.to_i64(), w.step))
+        if std.i64.rem_floor(std.i64.saturating_add(t, off_s), 4 * 3_600) == 0 {
+            x_t.push(Tick {
+                at: x_at(w, t),
+                label: slice_hhmm(arbo.core.time.local(t, w.off)),
+            })
+        }
+    }
+    let cols = build_columns(w, shown.view_of(), others.view_of(), built_lanes.view_of())
+    OverviewChart {
+        height,
+        plot: [PL, PT, PR, PB],
+        lines,
+        others: faint,
+        down,
+        lanes,
+        y_ticks: log_ticks(a, b, floor_v, ceil_v),
+        x_ticks: x_t,
+        columns: cols,
+        paused,
+    }
+}
+
+/// Human label for a monitor check interval.
+pub fn interval_label(s: i64) -> str {
+    if s == 30 {
+        "30 seconds"
+    } else if s == 60 {
+        "1 minute"
+    } else if s == 180 {
+        "3 minutes"
+    } else if s == 300 {
+        "5 minutes"
+    } else {
+        "?"
+    }
+}
+
+/// Short summary of the newest check result (`200 in 182ms` or truncated error).
+pub fn check_summary(c: arbo.server.checks.CheckRow) -> str {
+    let latency = match c.latency_ms {
+        .Some(l) => "${l}ms",
+        .None => "",
+    }
+    match (c.status_code, c.error) {
+        (.Some(code), _) => "$code in $latency",
+        (.None, .Some(e)) => arbo.core.token.prefix_of(e, 60),
+        (.None, .None) => latency,
+    }
+}
+
+/// Builds a 24-hour monitor sparkline. Missing hours break the SVG line (`M` instead of `L`).
+pub fn day(buckets: [Bucket]) -> Day {
+    let step = SPARK_W / std.u64.to_f64(SPARK_HOURS - 1)
+    let max_i: i64 = 1
+    for i in 0..buckets.len() {
+        if buckets[i].avg_ms is .Some(v) && v > max_i {
+            max_i = v
+        }
+    }
+    let max_f = std.i64.to_f64(max_i)
+    let path = std.text.with_capacity(128)
+    let prev: Option<u64> = .None
+    let fails: Vec<f64> = []
+    let total: i64 = 0
+    let ok: i64 = 0
+    let weighted: i64 = 0
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        total = std.i64.saturating_add(total, b.total)
+        ok = std.i64.saturating_add(ok, b.ok)
+        if b.avg_ms is .Some(ms) {
+            weighted = std.i64.saturating_add(weighted, std.i64.saturating_mul(ms, b.total))
+        }
+        if b.index >= SPARK_HOURS {
+            continue
+        }
+        if b.ok < b.total {
+            fails.push(std.u64.to_f64(b.index) * step)
+        }
+        if b.avg_ms is .Some(ms) {
+            let x = std.u64.to_f64(b.index) * step
+            let y = SPARK_H - 2.0 - (std.i64.to_f64(ms) / max_f) * (SPARK_H - 4.0)
+            let joined = match prev {
+                .Some(p) => p + 1 == b.index,
+                .None => false,
+            }
+            if !path.is_empty() {
+                path.push(" ")
+            }
+            let cmd = if joined { "L" } else { "M" }
+            path.push("$cmd${fmt_1dp(x)} ${fmt_1dp(y)}")
+            prev = .Some(b.index)
+        }
+    }
+    let uptime: Option<str> = if total > 0 {
+        let pct = std.i64.to_f64(ok) * 100.0 / std.i64.to_f64(total)
+        .Some("${fmt_2dp(pct)}%")
+    } else {
+        .None
+    }
+    let mean_ms: Option<i64> = if total > 0 {
+        .Some(weighted / total)
+    } else {
+        .None
+    }
+    Day { path, fails, uptime, mean_ms }
+}
+
+priv fn count_state(states: [str], target: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..states.len() {
+        if states[i] == target {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn plural_noun(k: u64, noun: str) -> str {
+    if k == 1 { noun.clone() } else { "${noun}s" }
+}
+
+/// Summarizes a project's monitor or heartbeat states with worst-state priority.
+pub fn summary(states: [str], noun: str) -> (str, str) {
+    let n = states.len()
+    let down = count_state(states, "down")
+    let issue = count_state(states, "issue")
+    let maint = count_state(states, "maintenance")
+    let paused = count_state(states, "paused")
+    let unknown = count_state(states, "unknown")
+    let n_word = plural_noun(n, noun)
+    if down > 0 {
+        let verb = if down == 1 { "is" } else { "are" }
+        ("down", "$down of $n $n_word $verb down.")
+    } else if issue > 0 {
+        let verb = if issue == 1 { "has" } else { "have" }
+        ("issue", "$issue of $n $n_word $verb an open issue.")
+    } else if maint > 0 {
+        let verb = if maint == 1 { "is" } else { "are" }
+        ("maintenance", "$maint of $n $n_word $verb in maintenance.")
+    } else if paused == n {
+        ("paused", "All $n $n_word are paused.")
+    } else if unknown + paused == n {
+        ("unknown", "Waiting for the first check of $n $n_word.")
+    } else if paused > 0 {
+        ("up", "${n - paused} up and $paused paused.")
+    } else {
+        ("up", "All $n $n_word are up.")
+    }
+}
+
+/// Computes how much of a heartbeat's deadline window has elapsed (`0..=100`).
+pub fn due(h: arbo.server.checks.Heartbeat, now: i64) -> Due {
+    let from = h.last_ping_at ?? h.created_at
+    match h.deadline_at {
+        .Some(deadline) => {
+            if deadline > now {
+                let span = std.i64.saturating_sub(deadline, from)
+                let denom = if span < 1 { 1i64 } else { span }
+                let raw = std.i64.saturating_mul(std.i64.saturating_sub(now, from), 100) / denom
+                let used = if raw < 0 { 0i64 } else if raw > 100 { 100i64 } else { raw }
+                Due {
+                    used,
+                    late: false,
+                    text: "Due within ${arbo.core.time.duration(std.i64.saturating_sub(deadline, now))}",
+                }
+            } else {
+                Due {
+                    used: 100,
+                    late: true,
+                    text: "Late by ${arbo.core.time.duration(std.i64.saturating_sub(now, deadline))}",
+                }
+            }
+        }
+        .None => Due {
+            used: 100,
+            late: true,
+            text: "Missed its deadline",
+        },
+    }
+}
+
+/// Builds the heartbeat detail page's "Next ping due" stat card.
+pub fn next_ping_stat(deadline: Option<i64>, now: i64, off: i64) -> Stat {
+    let label = "Next ping due"
+    match deadline {
+        .Some(d) => {
+            if d > now {
+                Stat {
+                    label,
+                    value: "in ${arbo.core.time.duration(std.i64.saturating_sub(d, now))}",
+                    sub: "by ${arbo.core.time.local(d, off)}",
+                    tone: "plain",
+                }
+            } else {
+                Stat {
+                    label,
+                    value: "Late by ${arbo.core.time.duration(std.i64.saturating_sub(now, d))}",
+                    sub: "ARBO is opening an incident",
+                    tone: "down",
+                }
+            }
+        }
+        .None => Stat {
+            label,
+            value: "Missed",
+            sub: "the next ping sets a new deadline",
+            tone: "down",
+        },
+    }
+}

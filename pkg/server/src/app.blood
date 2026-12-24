@@ -1,0 +1,326 @@
+namespace arbo.server.app
+
+priv const ROUTE_HEALTHZ: u32 = 1
+priv const ROUTE_RESET_STATE: u32 = 2
+priv const DEFAULT_DRAIN_MS: u64 = 10_000
+priv const TICK_MS: u64 = 1_000
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn parse_bind_ipv4(host: str) -> u32 {
+    if host == "localhost" {
+        return http.LOOPBACK
+    }
+    let parsed = std.sys.Ipv4Addr.parse(host) catch {
+        std.Malformed { .. } => return http.LOOPBACK
+    }
+    std.sys.Ipv4Addr.bits(parsed)
+}
+
+priv fn request_path_text(req: http.Request) -> Option<str> {
+    let text = std.bytes.to_str(req.path()) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn dispatch_route(mut req: http.Request, path: str, state: arbo.server.state.AppState) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, arbo.server.notify.smtp.Mailer, arbo.server.storage.BlobStore } {
+    if http.unmatched_response(req) is .Some(unmatched) {
+        if unmatched.status == 404 {
+            return arbo.server.assets.fallback(
+                req.method(),
+                path,
+                req.header("accept-encoding"),
+                state.static_dir,
+            )
+        }
+        return unmatched
+    }
+    let rid = req.route_id()
+    let now = now_unix_s()
+    if rid == ROUTE_HEALTHZ {
+        let last_tick = arbo.server.state.atomic_get_i64(state.last_tick)
+        arbo.server.health.handle(last_tick, now)
+    } else if rid == ROUTE_RESET_STATE && state.config.env != .Prod {
+        arbo.server.reset_state.handle(req, state)
+    } else if arbo.server.assets.dispatch(rid, req.method(), path, req.header("accept-encoding"), state.static_dir) is .Some(res) {
+        res
+    } else if arbo.server.accounts.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.projects.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.checks.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.checks.locations.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.maintenance.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.incidents.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.notify.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.status.api.dispatch(rid, req, now) is .Some(res) {
+        res
+    } else if arbo.server.changelog.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.home.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.storage.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.tickets.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else if arbo.server.reports.api.dispatch(rid, req, path, state, now) is .Some(res) {
+        res
+    } else {
+        http.Response.status(404)
+    }
+}
+
+/// Core ARBO HTTP application layer with body limit, Origin CSRF, gzip, and security headers.
+pub layer ArboApp(move state: arbo.server.state.AppState): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, arbo.server.notify.smtp.Mailer, arbo.server.storage.BlobStore } {
+    defer arbo.server.state.AppState.release(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+        // SEC-17: the reset route is never registered in prod.
+        if state.config.env != .Prod {
+            b.add(.Post, "/admin/reset-state", ROUTE_RESET_STATE)?
+        }
+        arbo.server.assets.register_routes(mut b)?
+        arbo.server.accounts.api.register_routes(mut b)?
+        arbo.server.projects.api.register_routes(mut b)?
+        arbo.server.checks.api.register_routes(mut b)?
+        arbo.server.checks.locations.api.register_routes(mut b)?
+        arbo.server.maintenance.api.register_routes(mut b)?
+        arbo.server.incidents.api.register_routes(mut b)?
+        arbo.server.notify.api.register_routes(mut b)?
+        arbo.server.status.api.register_routes(mut b)?
+        arbo.server.changelog.api.register_routes(mut b)?
+        arbo.server.home.api.register_routes(mut b)?
+        arbo.server.storage.api.register_routes(mut b)?
+        arbo.server.tickets.api.register_routes(mut b)?
+        arbo.server.reports.api.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(path) = request_path_text(req) else {
+            let bad = http.Response.status(400)
+            arbo.server.middleware.apply_security_headers("", mut bad)
+            return bad
+        }
+        let method = req.method()
+        let accept_encoding = req.header("accept-encoding")
+        let sec_fetch_site = req.header("sec-fetch-site")
+        let has_cookie = req.header("cookie") is .Some(_)
+        let res = if arbo.server.middleware.check_body_limit(path, req.body_bytes().len()) is .Some(too_large) {
+            too_large
+        } else if arbo.server.middleware.check_origin(method, path, req.header("origin"), state.config.base_url) is .Some(blocked) {
+            blocked
+        } else {
+            dispatch_route(mut req, path, state)
+        }
+        arbo.server.middleware.maybe_gzip_json(method, accept_encoding, sec_fetch_site, has_cookie, mut res)
+        arbo.server.middleware.apply_security_headers(path, mut res)
+        res
+    }
+}
+
+/// Ensures SQLite durability pragmas, runs forward migrations, and seeds default settings.
+pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    let applied = arbo.server.schema.apply_init()?
+    arbo.server.settings.seed_defaults()?
+    applied
+}
+
+/// Opens the configured database, binds the HTTP listener, and serves until SIGINT/SIGTERM.
+pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
+    let bind_addr = parse_bind_ipv4(config.bind_host)
+    // Bind before touching the database so a second instance fails cleanly.
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_addr), config.bind_port),
+        std.sys.ListenOptions {},
+    ) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo serve: failed to bind ${config.bind_host}:${config.bind_port}: $err")
+            return 1
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo serve: failed to open signal watcher: $err")
+            return 1
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let sip_key = std.crypto.SipKey.random() catch {
+        _ => {
+            std.sys.Stdio.eprintln("arbo serve: failed to initialize RNG key")
+            return 1
+        }
+    }
+
+    let db_res: Result<u8, sql.Error> = try {
+        provide { sql.sqlite.Open(config.db_path, .{}) } {
+            let _ = init_database()?
+            let static_dir_env: Option<str> = match std.sys.Env.var("ARBO_STATIC_DIR") {
+                .Some(v) => {
+                    let t = v.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => match std.sys.Env.var("MONITA_STATIC_DIR") {
+                    .Some(v) => {
+                        let t = v.trim()
+                        if t.is_empty() { .None } else { .Some(t) }
+                    }
+                    .None => .None,
+                },
+            }
+            let state = arbo.server.state.AppState.with_static_dir(
+                arbo.server.state.AppState.new(config, sip_key),
+                static_dir_env,
+            )
+            let refresh_res: Result<(), sql.Error> = try {
+                arbo.server.checks.refresh_due_caches(state)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if refresh_res is .Err(err) {
+                arbo.server.state.AppState.release(move state)
+                fail err
+            }
+            let tick_slot = std.sync.Shared.share(state.last_tick)
+            let stopping_slot = std.sync.Shared.share(state.stopping)
+            let sched_state = arbo.server.state.AppState.share(state)
+            let tick_count_slot = std.sync.Shared.new_atomic<i64>(0)
+            let daily_day_slot = std.sync.Shared.new_atomic<i64>(-1)
+            defer std.sync.Shared.release_atomic<i64>(move tick_slot)
+            defer std.sync.Shared.release_atomic<bool>(move stopping_slot)
+            defer arbo.server.state.AppState.release(move sched_state)
+            defer std.sync.Shared.release_atomic<i64>(move tick_count_slot)
+            defer std.sync.Shared.release_atomic<i64>(move daily_day_slot)
+
+            arbo.server.state.atomic_set_i64(tick_slot, now_unix_s())
+            let opts = http.ServeOptions {
+                addr: bind_addr,
+                config: http.Config { max_body: arbo.server.multipart.MAX_FORM_BYTES },
+                max_conns: 1024,
+                tick_ms: .Some(TICK_MS),
+                drain_ms: DEFAULT_DRAIN_MS,
+            }
+            let fetch_cfg = http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }
+            let saved_storage_res: Result<arbo.server.storage.Settings, sql.Error> = try {
+                .Ok(arbo.server.storage.saved()?)
+            } catch {
+                err => .Err(err),
+            }
+            let saved_storage = match saved_storage_res {
+                .Ok(s) => s,
+                .Err(err) => {
+                    arbo.server.state.AppState.release(move state)
+                    fail err
+                }
+            }
+            std.sync.Shared.with_mutex<arbo.server.storage.Settings, ()>(
+                state.storage_cfg,
+                |mut s: arbo.server.storage.Settings| {
+                    s = saved_storage.clone()
+                },
+            )
+            let storage_slot = std.sync.Shared.share(state.storage_cfg)
+            let images_root = arbo.server.storage.images_dir(config.db_path)
+            let code: u8 = provide {
+                http.DnsLookup,
+                std.sys.TlsRoots.Live,
+                http.ClientFetch(fetch_cfg),
+                arbo.server.storage.BlobStore.Dynamic(images_root, move storage_slot),
+                arbo.server.checks.probe.Prober.Live,
+                arbo.server.notify.smtp.Mailer.SmtpLive,
+                ArboApp(move state),
+            } {
+                std.sys.Stdio.eprintln("arbo listening on ${config.bind_host}:${config.bind_port} (${config.base_url})")
+                let served: Result<(), str> = try {
+                    // `serve_on_signals` invokes `on_tick` inline on the reactor thread: idle ticks
+                    // execute zero DB queries, while active ticks run one synchronous batch.
+                    http.serve_on_signals(
+                        listener,
+                        signals,
+                        opts,
+                        |_ms: u64| -> http.TickAction {
+                            let tick_now = now_unix_s()
+                            arbo.server.state.atomic_set_i64(tick_slot, tick_now)
+                            let tick_res: Result<(), sql.Error> = try {
+                                let _ = arbo.server.checks.scheduler.tick_once(sched_state, tick_now)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            if tick_res is .Err(err) {
+                                std.sys.Stdio.eprintln("arbo scheduler: tick error: $err")
+                            }
+                            let idx = arbo.server.state.atomic_get_i64(tick_count_slot)
+                            arbo.server.state.atomic_set_i64(tick_count_slot, std.i64.saturating_add(idx, 1))
+                            if (idx % 60) == 0 {
+                                let daily_res: Result<(), sql.Error> = try {
+                                    let _ = arbo.server.checks.scheduler.run_daily_if_due(
+                                        sched_state.config.base_url,
+                                        sched_state.config.db_path,
+                                        sched_state.config.backup_dir,
+                                        sched_state.config.backup_keep,
+                                        tick_now,
+                                        daily_day_slot,
+                                    )?
+                                    .Ok(())
+                                } catch {
+                                    err => .Err(err),
+                                }
+                                if daily_res is .Err(err) {
+                                    std.sys.Stdio.eprintln("arbo scheduler: daily error: $err")
+                                }
+                            }
+                            if arbo.server.state.atomic_get_bool(stopping_slot) {
+                                .Stop
+                            } else {
+                                .Continue
+                            }
+                        },
+                    )?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, path } => .Err("io error: $kind ($path)"),
+                    conflict => .Err("route conflict: $conflict"),
+                }
+                match served {
+                    .Ok(()) => {
+                        arbo.server.state.atomic_set_bool(stopping_slot, true)
+                        0u8
+                    }
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("arbo serve: $msg")
+                        1u8
+                    }
+                }
+            }
+            .Ok(code)
+        }
+    } catch {
+        err => .Err(err)
+    }
+    match db_res {
+        .Ok(code) => code,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("arbo serve: database error: $err")
+            1
+        }
+    }
+}

@@ -1,0 +1,1274 @@
+namespace arbo.server.incidents
+
+priv const MAX_TITLE: u64 = 120
+priv const MAX_MESSAGE: u64 = 10_000
+priv const SECS_PER_DAY: i64 = 86_400
+
+/// Ordered status update labels accepted on open incidents.
+pub const LABELS: [str; 4] = ["investigating", "identified", "monitoring", "resolved"]
+
+/// Wire name for `arbo.core.incidents.SourceKind`.
+pub fn source_kind_str(kind: arbo.core.incidents.SourceKind) -> str {
+    match kind {
+        .Monitor => "monitor",
+        .Heartbeat => "heartbeat",
+    }
+}
+
+/// Parses `"monitor"` or `"heartbeat"` into `SourceKind`.
+pub fn parse_source_kind(raw: str) -> Option<arbo.core.incidents.SourceKind> {
+    if raw == "monitor" {
+        .Some(.Monitor)
+    } else if raw == "heartbeat" {
+        .Some(.Heartbeat)
+    } else {
+        .None
+    }
+}
+
+/// Reference to a monitor or heartbeat belonging to a project.
+@derive(Copy, Eq, Hash, Show)
+pub struct ItemRef {
+    pub kind: arbo.core.incidents.SourceKind
+    pub id: i64
+}
+
+/// Wire identifier (`"monitor:<id>"` or `"heartbeat:<id>"`).
+pub fn ItemRef.key(r: ItemRef) -> str {
+    "${source_kind_str(r.kind)}:${r.id}"
+}
+
+/// Parses a `"monitor:<id>"` or `"heartbeat:<id>"` form value.
+pub fn ItemRef.parse(raw: str) -> Option<ItemRef> {
+    let pair = std.text.split_once(std.text.trim(raw), ":") catch {
+        NotFound { .. } => return .None,
+    }
+    let kind = parse_source_kind(pair.before)?
+    let id = std.num.parse_i64(pair.after) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(ItemRef { kind, id })
+}
+
+/// Author of a manual incident or status update (user session or project API key).
+@derive(Eq, Show)
+pub enum Author {
+    User { id: i64 }
+    Key { name: str }
+}
+
+/// Database `author_id` value for `author`.
+pub fn Author.user_id(a: Author) -> Option<i64> {
+    match a {
+        .User { id } => .Some(id),
+        .Key { .. } => .None,
+    }
+}
+
+/// Database `author_key` value for `author`.
+pub fn Author.key_name(a: Author) -> Option<str> {
+    match a {
+        .User { .. } => .None,
+        .Key { name } => .Some(name.clone()),
+    }
+}
+
+/// Source descriptor passed by `checks` so `incidents` never reads checks tables directly.
+@derive(Eq, Show)
+pub struct Source {
+    pub kind: arbo.core.incidents.SourceKind
+    pub id: i64
+    pub project_id: i64
+    pub name: str
+    pub severity: str
+    pub alert: bool
+    pub auto_incident: bool
+    pub fails_to_open: u32
+}
+
+/// Reason an automatic incident ended. Only `Recovered` means the source is healthy again.
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    Recovered
+    Deleted
+    ByHand
+    Planned
+    FalseAlarm
+}
+
+/// Lifecycle notification event returned to callers for Phase 5B `notify.send_tx`.
+@derive(Eq, Show)
+pub enum Event {
+    Opened {
+        incident_id: i64
+        project_id: i64
+        source_name: str
+        title: str
+        severity: str
+        cause: str
+    }
+    Resolved {
+        incident_id: i64
+        project_id: i64
+        source_name: str
+        severity: str
+        duration_s: i64
+        ended: Ended
+    }
+    Down {
+        project_id: i64
+        kind: arbo.core.incidents.SourceKind
+        source_id: i64
+        source_name: str
+        title: str
+        severity: str
+        cause: str
+    }
+    Up {
+        project_id: i64
+        kind: arbo.core.incidents.SourceKind
+        source_id: i64
+        source_name: str
+        severity: str
+        duration_s: i64
+    }
+}
+
+/// Derived availability pill state for a monitor or heartbeat.
+@derive(Copy, Eq, Show)
+pub enum ItemState {
+    Up
+    Down
+    Issue
+    Maintenance
+}
+
+/// Wire incident representation returned to UI and API callers.
+@derive(Eq, Show, std.Json)
+pub struct IncidentRow {
+    pub id: i64
+    pub origin: str
+    pub title: str
+    pub severity: str
+    pub cause: Option<str>
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub last_label: Option<str>
+    pub excluded: Option<str>
+    pub excluded_at: Option<i64>
+    pub excluded_by: Option<str>
+}
+
+/// Wire status update row returned in incident detail payloads.
+@derive(Eq, Show, std.Json)
+pub struct StatusUpdateRow {
+    pub label: str
+    pub message: str
+    pub author_email: Option<str>
+    pub author_key: Option<str>
+    pub created_at: i64
+}
+
+/// Inclusive-exclusive downtime span `[start, end)` (open incidents use `now` as `end`).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: i64
+    pub end: i64
+}
+
+/// Availability stats over one named window.
+@derive(Show, std.Json)
+pub struct Period {
+    pub label: str
+    pub availability: Option<f64>
+    pub downtime_s: i64
+    pub incidents: i64
+    pub longest_s: Option<i64>
+    pub average_s: Option<i64>
+}
+
+/// Current continuous up/down streak derived from the newest counted automatic incident.
+@derive(Copy, Eq, Show)
+pub struct Streak {
+    pub down: bool
+    pub since: i64
+}
+
+/// Availability report and current streak for one monitor or heartbeat.
+@derive(Show)
+pub struct Report {
+    pub periods: Vec<Period>
+    pub streak: Streak
+}
+
+/// Validated input payload for opening a manual incident.
+@derive(Eq, Show)
+pub struct NewIncident {
+    pub project_id: i64
+    pub title: str
+    pub items: Vec<str>
+    pub severity: str
+    pub message: str
+    pub author: Author
+}
+
+/// Reclassification state of an incident.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    Counted
+    Planned
+    FalseAlarm
+}
+
+/// Parses `"counted"`, `"planned"`, or `"false_alarm"`.
+pub fn Class.parse(raw: str) -> Option<Class> {
+    if raw == "counted" {
+        .Some(.Counted)
+    } else if raw == "planned" {
+        .Some(.Planned)
+    } else if raw == "false_alarm" {
+        .Some(.FalseAlarm)
+    } else {
+        .None
+    }
+}
+
+priv fn class_column(c: Class) -> Option<str> {
+    match c {
+        .Counted => .None,
+        .Planned => .Some("planned"),
+        .FalseAlarm => .Some("false_alarm"),
+    }
+}
+
+/// Validation and cap errors for manual incidents and status updates.
+@derive(Copy, Eq, Show)
+pub enum UpdateError {
+    EmptyMessage
+    BadLabel
+    EmptyTitle
+    NoItems
+    TitleTooLong
+    MessageTooLong
+    BadSeverity
+    Closed
+    TooManyUpdates
+    TooManyOpen
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn UpdateError.message(e: UpdateError) -> str {
+    match e {
+        .EmptyMessage => "Write a message.",
+        .BadLabel => "Pick a label.",
+        .EmptyTitle => "Enter a title.",
+        .NoItems => "Pick at least one monitor or heartbeat.",
+        .TitleTooLong => "The title needs at most 120 characters.",
+        .MessageTooLong => "The message needs at most 10 000 characters.",
+        .BadSeverity => "Pick critical or warning.",
+        .Closed => "A closed incident takes only Resolved updates.",
+        .TooManyUpdates => "An incident takes ${arbo.core.caps.UPDATES_PER_INCIDENT} updates at most.",
+        .TooManyOpen => "${arbo.core.caps.OPEN_MANUAL_PER_PROJECT} manual incidents are open, which is the limit, so resolve one first.",
+    }
+}
+
+/// Filter parameters for cross-project incident listings.
+@derive(Eq, Show)
+pub struct AcrossFilter {
+    pub q: str
+    pub state: str
+    pub severity: str
+    pub sort: str
+    pub from: Option<i64>
+    pub to: Option<i64>
+}
+
+priv fn incident_from_raw(move r: arbo.server.incidents.store.RawIncidentRow) -> IncidentRow {
+    IncidentRow {
+        id: r.id,
+        origin: r.origin,
+        title: r.title,
+        severity: r.severity,
+        cause: r.cause,
+        started_at: r.started_at,
+        resolved_at: r.resolved_at,
+        last_label: r.last_label,
+        excluded: r.excluded,
+        excluded_at: r.excluded_at,
+        excluded_by: r.excluded_by,
+    }
+}
+
+priv fn incident_from_project_raw(move r: arbo.server.incidents.store.RawIncidentWithProjectRow) -> (i64, IncidentRow) {
+    (
+        r.project_id,
+        IncidentRow {
+            id: r.id,
+            origin: r.origin,
+            title: r.title,
+            severity: r.severity,
+            cause: r.cause,
+            started_at: r.started_at,
+            resolved_at: r.resolved_at,
+            last_label: r.last_label,
+            excluded: r.excluded,
+            excluded_at: r.excluded_at,
+            excluded_by: r.excluded_by,
+        },
+    )
+}
+
+priv fn clamp_fails_to_open(raw: u32) -> arbo.core.incidents.FailsToOpen {
+    if raw < 1 {
+        1u32
+    } else if raw > 99 {
+        99u32
+    } else {
+        raw
+    }
+}
+
+priv fn clone_signal(sig: arbo.core.incidents.Signal) -> arbo.core.incidents.Signal {
+    match sig {
+        .CheckOk => .CheckOk,
+        .CheckFailed { cause } => .CheckFailed { cause: cause.clone() },
+        .HeartbeatMissed => .HeartbeatMissed,
+        .FailPing { cause } => .FailPing { cause: cause.clone() },
+        .Ping => .Ping,
+    }
+}
+
+priv fn title_and_cause(source: Source, sig: arbo.core.incidents.Signal) -> (str, str) {
+    match sig {
+        .CheckFailed { cause } => {
+            let n: u32 = clamp_fails_to_open(source.fails_to_open)
+            let detail = if n == 1 {
+                "$cause on 1 check"
+            } else {
+                "$cause after ${n.to_u64()} checks"
+            }
+            ("${source.name} is down", detail)
+        }
+        .HeartbeatMissed => (
+            "${source.name} missed its heartbeat",
+            "No ping within the period and grace time",
+        ),
+        .FailPing { cause } => (
+            "${source.name} reported a failure",
+            cause.clone(),
+        ),
+        .CheckOk | .Ping => ("", ""),
+    }
+}
+
+priv fn load_source_state_tx(
+    mut tx: sql.Tx,
+    kind: arbo.core.incidents.SourceKind,
+    id: i64,
+) -> (arbo.core.incidents.SourceState, Option<i64>, Option<i64>) needs { sql.Db } fails { sql.Error } {
+    match arbo.server.incidents.store.load_source_tx(mut tx, source_kind_str(kind), id)? {
+        .Some(row) => {
+            let streak: u32 = if row.fail_streak < 0 {
+                0u32
+            } else if row.fail_streak > std.u32.MAX.to_i64() {
+                std.u32.MAX
+            } else {
+                row.fail_streak.to_u32()
+            }
+            let open = row.open_incident_id is .Some(_) || row.down_since is .Some(_)
+            (
+                arbo.core.incidents.SourceState { fail_streak: streak, open },
+                row.open_incident_id,
+                row.down_since,
+            )
+        }
+        .None => (arbo.core.incidents.SourceState { fail_streak: 0, open: false }, .None, .None),
+    }
+}
+
+/// Applies one check or heartbeat signal inside the caller's write transaction.
+/// Keeps `fail_streak` while suppressing `Effect.Open` when an active maintenance window covers the source.
+pub fn observe_tx(
+    mut tx: sql.Tx,
+    source: Source,
+    sig: arbo.core.incidents.Signal,
+    now: i64,
+) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let (state, open_id, down_since) = load_source_state_tx(mut tx, source.kind, source.id)?
+    let (step_next, step_effect) = arbo.core.incidents.step(
+        state,
+        clone_signal(sig),
+        clamp_fails_to_open(source.fails_to_open),
+    )
+    let suppressed = step_effect is .Some(.Open)
+        && arbo.server.maintenance.covers_tx(mut tx, source.kind, source.id, now)? is .Some(_)
+    let next = if suppressed {
+        arbo.core.incidents.SourceState { fail_streak: step_next.fail_streak, open: false }
+    } else {
+        step_next
+    }
+    let effect: Option<arbo.core.incidents.Effect> = if suppressed { .None } else { step_effect }
+
+    let opened = open_id
+    let since = down_since
+    let ev: Option<Event> = match effect {
+        .None => .None,
+        .Some(.Open) => {
+            since = .Some(now)
+            let (title, cause) = title_and_cause(source, sig)
+            if source.auto_incident {
+                let id = arbo.server.incidents.store.open_auto_tx(mut tx, arbo.server.incidents.store.NewAutoIncident {
+                    project_id: source.project_id,
+                    source_kind: source_kind_str(source.kind),
+                    source_id: source.id,
+                    title: title.clone(),
+                    severity: source.severity.clone(),
+                    cause: cause.clone(),
+                    now,
+                })?
+                opened = .Some(id)
+                .Some(.Opened {
+                    incident_id: id,
+                    project_id: source.project_id,
+                    source_name: source.name.clone(),
+                    title,
+                    severity: source.severity.clone(),
+                    cause,
+                })
+            } else {
+                .Some(.Down {
+                    project_id: source.project_id,
+                    kind: source.kind,
+                    source_id: source.id,
+                    source_name: source.name.clone(),
+                    title,
+                    severity: source.severity.clone(),
+                    cause,
+                })
+            }
+        }
+        .Some(.Resolve) => {
+            since = .None
+            opened = .None
+            match open_id {
+                .Some(id) => {
+                    match arbo.server.incidents.store.resolve_auto_tx(mut tx, id, .None, now)? {
+                        .Some(info) => .Some(.Resolved {
+                            incident_id: id,
+                            project_id: source.project_id,
+                            source_name: source.name.clone(),
+                            severity: info.severity,
+                            duration_s: std.i64.saturating_sub(now, info.started_at),
+                            ended: .Recovered,
+                        }),
+                        .None => .None,
+                    }
+                }
+                .None => match down_since {
+                    .Some(at) => .Some(.Up {
+                        project_id: source.project_id,
+                        kind: source.kind,
+                        source_id: source.id,
+                        source_name: source.name.clone(),
+                        severity: source.severity.clone(),
+                        duration_s: std.i64.saturating_sub(now, at),
+                    }),
+                    .None => .None,
+                },
+            }
+        }
+    }
+
+    let next_open_id: Option<i64> = if next.open { opened } else { .None }
+    let next_since: Option<i64> = if next.open { since } else { .None }
+    if next != state || next_open_id != open_id || next_since != down_since {
+        arbo.server.incidents.store.save_source_tx(
+            mut tx,
+            source_kind_str(source.kind),
+            source.id,
+            next.fail_streak.to_i64(),
+            next_open_id,
+            next_since,
+        )?
+    }
+    if source.alert { ev } else { .None }
+}
+
+/// Closes an open automatic incident without alerting when a source is paused, and resets its streak.
+pub fn source_paused_tx(
+    mut tx: sql.Tx,
+    source: Source,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let (_, open_id, _) = load_source_state_tx(mut tx, source.kind, source.id)?
+    if open_id is .Some(id) {
+        let _ = arbo.server.incidents.store.resolve_auto_tx(mut tx, id, .Some("Paused by a tech lead."), now)?
+    }
+    arbo.server.incidents.store.forget_source_tx(mut tx, source_kind_str(source.kind), source.id)?
+}
+
+/// Closes an open automatic incident when a source is deleted and returns its resolved event if alerts are on.
+pub fn source_deleted_tx(
+    mut tx: sql.Tx,
+    source: Source,
+    now: i64,
+) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let (_, open_id, _) = load_source_state_tx(mut tx, source.kind, source.id)?
+    let ev: Option<Event> = match open_id {
+        .Some(id) => {
+            match arbo.server.incidents.store.resolve_auto_tx(
+                mut tx,
+                id,
+                .Some("The monitor or heartbeat was deleted."),
+                now,
+            )? {
+                .Some(info) => .Some(.Resolved {
+                    incident_id: id,
+                    project_id: source.project_id,
+                    source_name: source.name.clone(),
+                    severity: info.severity,
+                    duration_s: std.i64.saturating_sub(now, info.started_at),
+                    ended: .Deleted,
+                }),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    arbo.server.incidents.store.forget_source_tx(mut tx, source_kind_str(source.kind), source.id)?
+    if source.alert { ev } else { .None }
+}
+
+/// Forgets persisted fail streaks for `sources` before a project cascades on delete.
+pub fn forget_sources_tx(
+    mut tx: sql.Tx,
+    sources: [(arbo.core.incidents.SourceKind, i64)],
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..sources.len() {
+        let entry = sources[i]
+        arbo.server.incidents.store.forget_source_tx(mut tx, source_kind_str(entry.0), entry.1)?
+    }
+}
+
+/// Reads names of all monitors and heartbeats belonging to `project_id` inside `tx`.
+pub fn item_names_tx(mut tx: sql.Tx, project_id: i64) -> Vec<(ItemRef, str)> needs { sql.Db } fails { sql.Error } {
+    let raw = arbo.server.checks.source_names_tx(mut tx, project_id)?
+    let out: Vec<(ItemRef, str)> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let entry = raw[i]
+        out.push((ItemRef { kind: entry.0, id: entry.1 }, entry.2.clone()))
+    }
+    out
+}
+
+/// Reads names of all monitors and heartbeats belonging to `project_id`.
+pub fn item_names(project_id: i64) -> Vec<(ItemRef, str)> needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Vec<(ItemRef, str)> {
+        item_names_tx(mut tx, project_id)?
+    })?
+}
+
+/// Picks validated project items matching `"kind:id"` strings in `raw_items` (once per source).
+pub fn pick_items(names: [(ItemRef, str)], raw_items: [str]) -> Vec<ItemRef> {
+    let parsed: Vec<ItemRef> = []
+    for i in 0..raw_items.len() {
+        if ItemRef.parse(raw_items[i]) is .Some(r) {
+            parsed.push(r)
+        }
+    }
+    let out: Vec<ItemRef> = []
+    for i in 0..names.len() {
+        let r = names[i].0
+        let matched = for j in 0..parsed.len() {
+            if parsed[j] == r {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out.push(r)
+        }
+    }
+    out
+}
+
+priv fn check_message(message: str) fails { UpdateError } {
+    let n = std.text.char_count(std.text.trim(message))
+    if n == 0 {
+        fail .EmptyMessage
+    }
+    if n > MAX_MESSAGE {
+        fail .MessageTooLong
+    }
+}
+
+priv fn is_valid_label(label: str) -> bool {
+    for i in 0..LABELS.len() {
+        if LABELS[i] == label {
+            return true
+        }
+    }
+    false
+}
+
+/// Labels accepted for an incident update: closed incidents accept only `"resolved"`.
+pub fn allowed_labels(closed: bool) -> Vec<str> {
+    if closed {
+        ["resolved"]
+    } else {
+        ["investigating", "identified", "monitoring", "resolved"]
+    }
+}
+
+/// Opens a manual incident, enforcing `caps.OPEN_MANUAL_PER_PROJECT` and validating project items inside the write tx.
+pub fn open_manual(n: NewIncident, now: i64) -> i64 needs { sql.Db } fails { sql.Error, UpdateError } {
+    let title = std.text.trim(n.title)
+    if title.is_empty() {
+        fail .EmptyTitle
+    }
+    if std.text.char_count(title) > MAX_TITLE {
+        fail .TitleTooLong
+    }
+    if pick_items(item_names(n.project_id)?.view_of(), n.items.view_of()).is_empty() {
+        fail .NoItems
+    }
+    if n.severity != "critical" && n.severity != "warning" {
+        fail .BadSeverity
+    }
+    check_message(n.message)?
+    if arbo.server.incidents.store.manual_full(n.project_id)? {
+        fail .TooManyOpen
+    }
+    let res: Result<i64, UpdateError> = sql.tx_write(|mut tx: sql.Tx| -> Result<i64, UpdateError> {
+        if arbo.server.incidents.store.manual_full_tx(mut tx, n.project_id)? {
+            return .Err(.TooManyOpen)
+        }
+        let items = pick_items(item_names_tx(mut tx, n.project_id)?.view_of(), n.items.view_of())
+        if items.is_empty() {
+            return .Err(.NoItems)
+        }
+        let pairs: Vec<(str, i64)> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            pairs.push((source_kind_str(items[i].kind), items[i].id))
+        }
+        let id = arbo.server.incidents.store.open_manual_tx(
+            mut tx,
+            arbo.server.incidents.store.NewManualIncident {
+                project_id: n.project_id,
+                title: title.clone(),
+                severity: n.severity.clone(),
+                message: std.text.trim(n.message),
+                author_id: n.author.user_id(),
+                author_key: n.author.key_name(),
+                now,
+            },
+            pairs.view_of(),
+        )?
+        .Ok(id)
+    })?
+    match res {
+        .Ok(id) => id,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn resolve_by_hand_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    incident_id: i64,
+    now: i64,
+    ended: Ended,
+) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let .Some(info) = arbo.server.incidents.store.release_auto_tx(mut tx, incident_id, now)? else {
+        return .None
+    }
+    let raw_items = arbo.server.incidents.store.items_tx(mut tx, incident_id)?
+    let first_item: Option<ItemRef> = if raw_items.is_empty() {
+        .None
+    } else {
+        match parse_source_kind(raw_items[0].source_kind) {
+            .Some(k) => .Some(ItemRef { kind: k, id: raw_items[0].source_id }),
+            .None => .None,
+        }
+    }
+    if first_item is .Some(it) {
+        if it.kind is .Heartbeat {
+            arbo.server.checks.rearm_heartbeat_tx(mut tx, it.id, now)?
+        }
+        if !arbo.server.checks.alert_on_tx(mut tx, it.kind, it.id)? {
+            return .None
+        }
+    }
+    let names = item_names_tx(mut tx, project_id)?
+    let source_name = match first_item {
+        .Some(it) => for i in 0..names.len() {
+            if names[i].0 == it {
+                break names[i].1.clone()
+            }
+        } else {
+            "A deleted monitor or heartbeat"
+        },
+        .None => "A deleted monitor or heartbeat",
+    }
+    .Some(.Resolved {
+        incident_id,
+        project_id,
+        source_name,
+        severity: info.severity,
+        duration_s: std.i64.saturating_sub(now, info.started_at),
+        ended,
+    })
+}
+
+/// Posts a status update on an incident. Returns `false` if not found in `project_id`.
+pub fn post_update(
+    project_id: i64,
+    incident_id: i64,
+    label: str,
+    message: str,
+    author: Author,
+    now: i64,
+    base_url: str,
+) -> bool needs { sql.Db } fails { sql.Error, UpdateError } {
+    check_message(message)?
+    let trimmed_msg = std.text.trim(message)
+    if !is_valid_label(label) {
+        fail .BadLabel
+    }
+    let res: Result<bool, UpdateError> = sql.tx_write(|mut tx: sql.Tx| -> Result<bool, UpdateError> {
+        let .Some(oe) = arbo.server.incidents.store.origin_and_end_tx(mut tx, project_id, incident_id)? else {
+            return .Ok(false)
+        }
+        if arbo.server.incidents.store.count_updates_tx(mut tx, incident_id)? >= arbo.core.caps.UPDATES_PER_INCIDENT {
+            return .Err(.TooManyUpdates)
+        }
+        let closed = oe.resolved_at is .Some(_)
+        if closed && label != "resolved" {
+            return .Err(.Closed)
+        }
+        arbo.server.incidents.store.add_update_tx(
+            mut tx,
+            arbo.server.incidents.store.NewUpdateRow {
+                incident_id,
+                label: label.clone(),
+                message: trimmed_msg,
+                author_id: author.user_id(),
+                author_key: author.key_name(),
+                created_at: now,
+            },
+            oe.origin,
+            closed,
+        )?
+        if label == "resolved" && oe.origin == "auto" && !closed {
+            if resolve_by_hand_tx(mut tx, project_id, incident_id, now, .ByHand)? is .Some(ev) {
+                let _ = arbo.server.notify.send_tx(mut tx, ev, base_url, now)?
+            }
+        }
+        .Ok(true)
+    })?
+    match res {
+        .Ok(found) => found,
+        .Err(err) => fail err,
+    }
+}
+
+/// Reclassifies an incident as `planned`, `false_alarm`, or `counted`.
+/// Closing as `planned` or `false_alarm` bypasses the update cap for its closing note and auto-resolves open incidents.
+pub fn reclassify(
+    project_id: i64,
+    incident_id: i64,
+    class: Class,
+    by: str,
+    author: Author,
+    now: i64,
+    base_url: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let .Some(oe) = arbo.server.incidents.store.origin_and_end_tx(mut tx, project_id, incident_id)? else {
+            return false
+        }
+        let closed = oe.resolved_at is .Some(_)
+        let closing = !closed && !(class is .Counted)
+        if closing {
+            let note = match class {
+                .Planned => "Closed as planned work, so it does not count as downtime.",
+                .FalseAlarm | .Counted => "Closed as a false alarm, so it does not count as downtime.",
+            }
+            arbo.server.incidents.store.add_update_tx(
+                mut tx,
+                arbo.server.incidents.store.NewUpdateRow {
+                    incident_id,
+                    label: "resolved",
+                    message: note,
+                    author_id: author.user_id(),
+                    author_key: author.key_name(),
+                    created_at: now,
+                },
+                oe.origin,
+                false,
+            )?
+            if oe.origin == "auto" {
+                let ended: Ended = if class is .Planned { .Planned } else { .FalseAlarm }
+                if resolve_by_hand_tx(mut tx, project_id, incident_id, now, ended)? is .Some(ev) {
+                    let _ = arbo.server.notify.send_tx(mut tx, ev, base_url, now)?
+                }
+            }
+        }
+        arbo.server.incidents.store.set_class_tx(mut tx, incident_id, class_column(class), by, now)?
+        true
+    })?
+}
+
+priv fn add_maintenance_states(
+    project_id: i64,
+    now: i64,
+    mut out: std.Map<ItemRef, ItemState>,
+) needs { sql.Db } fails { sql.Error } {
+    let windows = arbo.server.maintenance.active(project_id, now)?
+    for i in 0..windows.len() {
+        let items = windows[i].items
+        for j in 0..items.len() {
+            let r = items[j]
+            if out.get_cloned(r) is .None {
+                out.insert(r, .Maintenance)
+            }
+        }
+    }
+}
+
+priv fn incident_states_map(project_id: i64) -> std.Map<ItemRef, ItemState> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.incidents.store.states_for(project_id)?
+    let out: std.Map<ItemRef, ItemState> = std.Map.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let .Some(kind) = parse_source_kind(r.source_kind) else {
+            continue
+        }
+        let item = ItemRef { kind, id: r.source_id }
+        let st: ItemState = if r.origin == "auto" { .Down } else { .Issue }
+        if st is .Down || out.get_cloned(item) is .None {
+            out.insert(item, st)
+        }
+    }
+    out
+}
+
+/// Public item states: open automatic incident -> Down, manual -> Issue, active maintenance -> Maintenance.
+pub fn states_for(project_id: i64, now: i64) -> std.Map<ItemRef, ItemState> needs { sql.Db } fails { sql.Error } {
+    let out = incident_states_map(project_id)?
+    add_maintenance_states(project_id, now, mut out)?
+    out
+}
+
+/// Team item states: `states_for` plus sources down with `auto_incident` switched off.
+pub fn team_states_for(project_id: i64, now: i64) -> std.Map<ItemRef, ItemState> needs { sql.Db } fails { sql.Error } {
+    let out = incident_states_map(project_id)?
+    let names = item_names(project_id)?
+    let mon_ids: Vec<i64> = []
+    let hb_ids: Vec<i64> = []
+    for i in 0..names.len() {
+        let r = names[i].0
+        match r.kind {
+            .Monitor => mon_ids.push(r.id),
+            .Heartbeat => hb_ids.push(r.id),
+        }
+    }
+    let quiet_mon = arbo.server.incidents.store.down_without_incident_for_kind("monitor", mon_ids.view_of())?
+    for i in 0..quiet_mon.len() {
+        out.insert(ItemRef { kind: .Monitor, id: quiet_mon[i] }, .Down)
+    }
+    let quiet_hb = arbo.server.incidents.store.down_without_incident_for_kind("heartbeat", hb_ids.view_of())?
+    for i in 0..quiet_hb.len() {
+        out.insert(ItemRef { kind: .Heartbeat, id: quiet_hb[i] }, .Down)
+    }
+    add_maintenance_states(project_id, now, mut out)?
+    out
+}
+
+priv fn dedupe_sorted_ids(move ids: Vec<i64>) -> Vec<i64> {
+    ids.sort()
+    let out: Vec<i64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let v = ids[i]
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn contains_id(ids: [i64], target: i64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `(down_project_ids, issue_project_ids)` sorted and deduplicated (`down` outranks `issue`).
+pub fn troubled_projects() -> (Vec<i64>, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let open = arbo.server.incidents.store.open_item_projects()?
+    let quiet_rows = arbo.server.incidents.store.down_sources_without_incident()?
+    let down_raw: Vec<i64> = []
+    for i in 0..open.len() {
+        if open[i].has_auto == 1 {
+            down_raw.push(open[i].project_id)
+        }
+    }
+    let quiet_refs: Vec<(arbo.core.incidents.SourceKind, i64)> = []
+    for i in 0..quiet_rows.len() {
+        if parse_source_kind(quiet_rows[i].source_kind) is .Some(kind) {
+            quiet_refs.push((kind, quiet_rows[i].source_id))
+        }
+    }
+    if !quiet_refs.is_empty() {
+        let quiet_projects = arbo.server.checks.projects_of(quiet_refs.view_of())?
+        for i in 0..quiet_projects.len() {
+            down_raw.push(quiet_projects[i])
+        }
+    }
+    let down = dedupe_sorted_ids(down_raw)
+    let issue_raw: Vec<i64> = []
+    for i in 0..open.len() {
+        let pid = open[i].project_id
+        if open[i].has_auto != 1 && !contains_id(down.view_of(), pid) {
+            issue_raw.push(pid)
+        }
+    }
+    (down, dedupe_sorted_ids(issue_raw))
+}
+
+/// Counts open incidents in `project_id`.
+pub fn open_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    arbo.server.incidents.store.open_count(project_id)?
+}
+
+/// Lists newest `caps.PROJECT_INCIDENTS` incidents for `project_id`.
+pub fn list(
+    project_id: i64,
+    open: Option<bool>,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Vec<IncidentRow> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.incidents.store.list(project_id, open, from, to)?
+    let out: Vec<IncidentRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(incident_from_raw(rows[i].clone()))
+    }
+    out
+}
+
+/// Finds one incident in `project_id` together with its affected items and status updates.
+pub fn find(
+    project_id: i64,
+    id: i64,
+) -> Option<(IncidentRow, Vec<ItemRef>, Vec<StatusUpdateRow>)> needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = arbo.server.incidents.store.find(project_id, id)? else {
+        return .None
+    }
+    let raw_items = arbo.server.incidents.store.items_of([id])?
+    let items: Vec<ItemRef> = []
+    for i in 0..raw_items.len() {
+        if parse_source_kind(raw_items[i].source_kind) is .Some(kind) {
+            items.push(ItemRef { kind, id: raw_items[i].source_id })
+        }
+    }
+    let raw_updates = arbo.server.incidents.store.updates_of([id], arbo.core.caps.UPDATES_PER_INCIDENT)?
+    let updates: Vec<StatusUpdateRow> = Vec.with_capacity(raw_updates.len())
+    for i in 0..raw_updates.len() {
+        let u = raw_updates[i].clone()
+        updates.push(StatusUpdateRow {
+            label: u.label,
+            message: u.message,
+            author_email: u.author_email,
+            author_key: u.author_key,
+            created_at: u.created_at,
+        })
+    }
+    .Some((incident_from_raw(raw), items, updates))
+}
+
+/// Reads one page of cross-project incidents and the total matching count.
+pub fn across(
+    owner: Option<i64>,
+    f: AcrossFilter,
+    page: i64,
+) -> (Vec<(i64, IncidentRow)>, i64) needs { sql.Db } fails { sql.Error } {
+    let safe_page = if page < 1 { 1i64 } else { page }
+    let offset = std.i64.checked_mul(safe_page - 1, arbo.core.caps.ACROSS_PAGE) catch {
+        std.Overflow { .. } => std.i64.MAX,
+    }
+    let sf = arbo.server.incidents.store.AcrossFilter {
+        q: f.q.clone(),
+        state: f.state.clone(),
+        severity: f.severity.clone(),
+        sort: f.sort.clone(),
+        from: f.from,
+        to: f.to,
+    }
+    let rows = arbo.server.incidents.store.across(owner, sf, arbo.core.caps.ACROSS_PAGE, offset)?
+    let total = arbo.server.incidents.store.count_across(owner, sf)?
+    let out: Vec<(i64, IncidentRow)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(incident_from_project_raw(rows[i].clone()))
+    }
+    (out, total)
+}
+
+/// Automatic, non-excluded downtime spans for `item` overlapping `[since, until)`.
+pub fn history_spans(
+    item: ItemRef,
+    since: i64,
+    until: i64,
+    now: i64,
+) -> Vec<Span> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.incidents.store.source_spans(source_kind_str(item.kind), item.id, since, until)?
+    let out: Vec<Span> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(Span { start: r.started_at, end: r.resolved_at ?? now })
+    }
+    out
+}
+
+/// Automatic, non-excluded downtime spans per item for `project_id` since `since`.
+pub fn history_intervals(
+    project_id: i64,
+    since: i64,
+    now: i64,
+) -> std.Map<ItemRef, Vec<Span>> needs { sql.Db } fails { sql.Error } {
+    let rows = arbo.server.incidents.store.auto_intervals(project_id, since)?
+    let out: std.Map<ItemRef, Vec<Span>> = std.Map.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let .Some(kind) = parse_source_kind(r.source_kind) else {
+            continue
+        }
+        let key = ItemRef { kind, id: r.source_id }
+        let span = Span { start: r.started_at, end: r.resolved_at ?? now }
+        let cur = out.get_cloned(key) ?? []
+        cur.push(span)
+        out.insert(key, cur)
+    }
+    out
+}
+
+/// Seconds of downtime inside each of `days` UTC days starting at `first_day`, capped at 86,400 s/day.
+pub fn history_per_day(intervals: [Span], first_day: i64, days: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(days)
+    for d in 0..days {
+        let off = std.i64.saturating_mul(d.to_i64(), SECS_PER_DAY)
+        let lo = std.i64.saturating_add(first_day, off)
+        let hi = std.i64.saturating_add(lo, SECS_PER_DAY)
+        let total: i64 = 0
+        for i in 0..intervals.len() {
+            let sp = intervals[i]
+            let s = if sp.start > lo { sp.start } else { lo }
+            let e = if sp.end < hi { sp.end } else { hi }
+            let overlap = std.i64.saturating_sub(e, s)
+            if overlap > 0 {
+                total = std.i64.saturating_add(total, overlap)
+            }
+        }
+        out.push(if total > SECS_PER_DAY { SECS_PER_DAY } else { total })
+    }
+    out
+}
+
+priv fn percent_up(down: i64, span: i64) -> Option<f64> {
+    if span <= 0 {
+        return .None
+    }
+    let clamped = if down < 0 {
+        0i64
+    } else if down > span {
+        span
+    } else {
+        down
+    }
+    .Some(100.0 * (1.0 - std.i64.to_f64(clamped) / std.i64.to_f64(span)))
+}
+
+/// Availability over Today, Last 7 days, Last 30 days, Last 365 days, and All time, plus current streak.
+pub fn availability_periods(
+    item: ItemRef,
+    created_at: i64,
+    now: i64,
+    off: i64,
+) -> Report needs { sql.Db } fails { sql.Error } {
+    let labels: [str; 5] = ["Today", "Last 7 days", "Last 30 days", "Last 365 days", "All time"]
+    let sinces: [i64; 5] = [
+        arbo.core.time.day_start_at(now, off),
+        std.i64.saturating_sub(now, 7 * SECS_PER_DAY),
+        std.i64.saturating_sub(now, 30 * SECS_PER_DAY),
+        std.i64.saturating_sub(now, 365 * SECS_PER_DAY),
+        created_at,
+    ]
+    let kind_str = source_kind_str(item.kind)
+    let periods: Vec<Period> = Vec.with_capacity(5)
+    for i in 0..5 {
+        let since = if sinces[i] > created_at { sinces[i] } else { created_at }
+        let st = arbo.server.incidents.store.period_stats(kind_str, item.id, since, now)?
+        periods.push(Period {
+            label: labels[i].clone(),
+            availability: percent_up(st.down_s, std.i64.saturating_sub(now, since)),
+            downtime_s: st.down_s,
+            incidents: st.incidents,
+            longest_s: st.longest_s,
+            average_s: st.average_s,
+        })
+    }
+    let streak: Streak = match arbo.server.incidents.store.last_auto(kind_str, item.id)? {
+        .Some(last) => match last.resolved_at {
+            .Some(ended) => Streak { down: false, since: ended },
+            .None => Streak { down: true, since: last.started_at },
+        },
+        .None => Streak { down: false, since: created_at },
+    }
+    Report { periods, streak }
+}
+
+/// Public status update wire shape (SEC-21: never carries author or internal cause).
+@derive(Eq, Show, std.Json)
+pub struct PublicUpdate {
+    pub label: str
+    pub message: str
+    pub at: i64
+}
+
+/// Public incident domain record (SEC-21: items trimmed to public ones, no cause or author).
+@derive(Eq, Show)
+pub struct PublicIncident {
+    pub id: i64
+    pub title: str
+    pub origin: str
+    pub severity: str
+    pub started_at: i64
+    pub resolved_at: Option<i64>
+    pub items: Vec<ItemRef>
+    pub updates: Vec<PublicUpdate>
+}
+
+priv fn contains_ref(items: [ItemRef], target: ItemRef) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Non-excluded incidents touching `public_items`, newest first, with SEC-21 redaction applied.
+/// Automatic "investigating" updates drop their cause text because it can name internal hosts.
+pub fn history_public(
+    project_id: i64,
+    public_items: [ItemRef],
+    which: arbo.server.incidents.store.Touching,
+    limit: i64,
+) -> Vec<PublicIncident> needs { sql.Db } fails { sql.Error } {
+    if public_items.is_empty() {
+        return []
+    }
+    let mon_ids: Vec<i64> = []
+    let hb_ids: Vec<i64> = []
+    for i in 0..public_items.len() {
+        let it = public_items[i]
+        match it.kind {
+            .Monitor => mon_ids.push(it.id),
+            .Heartbeat => hb_ids.push(it.id),
+        }
+    }
+    let rows = arbo.server.incidents.store.touching(
+        project_id,
+        mon_ids.view_of(),
+        hb_ids.view_of(),
+        which,
+        limit,
+    )?
+    if rows.is_empty() {
+        return []
+    }
+    let ids: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        ids.push(rows[i].id)
+    }
+    let raw_items = arbo.server.incidents.store.items_of(ids.view_of())?
+    let items_by_id: std.Map<i64, Vec<ItemRef>> = std.Map.new()
+    for i in 0..raw_items.len() {
+        let ri = raw_items[i]
+        let .Some(kind) = parse_source_kind(ri.source_kind) else {
+            continue
+        }
+        let r = ItemRef { kind, id: ri.source_id }
+        if !contains_ref(public_items, r) {
+            continue
+        }
+        let cur = items_by_id.get_cloned(ri.incident_id) ?? []
+        cur.push(r)
+        items_by_id.insert(ri.incident_id, cur)
+    }
+    let raw_updates = arbo.server.incidents.store.updates_of(ids.view_of(), arbo.core.caps.PUBLIC_UPDATES)?
+    let updates_by_id: std.Map<i64, Vec<PublicUpdate>> = std.Map.new()
+    for i in 0..raw_updates.len() {
+        let u = raw_updates[i].clone()
+        let is_auto_detected = u.author_email is .None
+            && u.author_key is .None
+            && u.label == "investigating"
+        let msg = if is_auto_detected { "Detected." } else { u.message }
+        let cur = updates_by_id.get_cloned(u.incident_id) ?? []
+        cur.push(PublicUpdate {
+            label: u.label,
+            message: msg,
+            at: u.created_at,
+        })
+        updates_by_id.insert(u.incident_id, cur)
+    }
+    let out: Vec<PublicIncident> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let items = items_by_id.get_cloned(row.id) ?? []
+        let updates = updates_by_id.get_cloned(row.id) ?? []
+        out.push(PublicIncident {
+            id: row.id,
+            title: row.title,
+            origin: row.origin,
+            severity: row.severity,
+            started_at: row.started_at,
+            resolved_at: row.resolved_at,
+            items,
+            updates,
+        })
+    }
+    out
+}
+
+/// Availability for one item over `[since, until)` clamped to `created_at`.
+pub fn availability_between(
+    item: ItemRef,
+    created_at: i64,
+    since: i64,
+    until: i64,
+) -> Period needs { sql.Db } fails { sql.Error } {
+    let start = if since > created_at { since } else { created_at }
+    if start >= until {
+        return Period {
+            label: "",
+            availability: .None,
+            downtime_s: 0,
+            incidents: 0,
+            longest_s: .None,
+            average_s: .None,
+        }
+    }
+    let st = arbo.server.incidents.store.period_stats(source_kind_str(item.kind), item.id, start, until)?
+    Period {
+        label: "",
+        availability: percent_up(st.down_s, std.i64.saturating_sub(until, start)),
+        downtime_s: st.down_s,
+        incidents: st.incidents,
+        longest_s: st.longest_s,
+        average_s: st.average_s,
+    }
+}

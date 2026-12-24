@@ -1,0 +1,458 @@
+namespace arbo.server.accounts
+
+priv const PNG_1X1_DATA_URL: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+priv const BASE_URL: str = "https://arbo.example"
+
+priv fn next_random_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(100)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(next_random_seed(state), n)
+    }
+}
+
+priv fn new_limiter() -> std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>> {
+    let key_bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let key = std.crypto.SipKey.from_bytes(key_bytes)
+    std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(arbo.core.rate_limit.Limiter.with_key(key))
+}
+
+priv fn extract_token_from_link(link: str) -> str {
+    let pair = std.text.split_once(link, "/invite/") catch {
+        NotFound { .. } => return ""
+    }
+    pair.after
+}
+
+priv fn is_err_eq<T>(r: Result<T, Error>, want: Error) -> bool {
+    match r {
+        .Err(got) => got == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn is_too_many<T>(r: Result<T, Error>) -> bool {
+    r is .Err(.TooMany { .. })
+}
+
+priv fn repeat_a(n: u64) -> str {
+    let out = std.text.with_capacity(n)
+    for _ in 0..n {
+        out.push("a")
+    }
+    out
+}
+
+test "normalize_email, email_key, and session_token cookie parsing" {
+    assert normalize_email("  Rina@Company.co.id ")? == "rina@company.co.id"
+
+    let bad_emails: [str; 10] = [
+        "rina",
+        "@company.co.id",
+        "ri na@company.co.id",
+        "oncall@company.co.id.",
+        "a@b..c",
+        "a,b@x.co",
+        "a@-x.co",
+        "jörg@company.co.id",
+        "rina@münchen.de",
+        "a@[1.2.3.4]",
+    ]
+    for i in 0..bad_emails.len() {
+        let bad = bad_emails[i]
+        let res: Result<str, Error> = try { .Ok(normalize_email(bad)?) } catch { err => .Err(err) }
+        assert res == .Err(.InvalidEmail)
+    }
+
+    assert email_key(" Jörg@X.co ") == .Some("jörg@x.co")
+    assert email_key(repeat_a(300)) == .None
+    assert email_key("no-at-sign") == .None
+
+    assert session_token(.Some("a=1; arbo_session=abc; b=2")) == .Some("abc")
+    assert session_token(.Some("arbo_session=")) == .None
+    assert session_token(.None) == .None
+
+    let secure_cookie = session_cookie("tok", true)
+    assert secure_cookie.contains("arbo_session=tok;")
+    assert secure_cookie.contains("HttpOnly")
+    assert secure_cookie.contains("SameSite=Lax")
+    assert secure_cookie.contains("; Secure")
+    assert !session_cookie("tok", false).contains("; Secure")
+    assert clear_cookie().contains("Max-Age=0")
+}
+
+test "argon2id PHC round-trip, wrong password, short password, and param parsing" {
+    provide { SeqRandom } {
+        let default_phc = arbo.server.accounts.password.hash_password("correct-horse-battery")?
+        assert default_phc.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert arbo.server.accounts.password.verify_password("correct-horse-battery", default_phc)
+        assert !arbo.server.accounts.password.verify_password("wrong-password", default_phc)
+        assert !arbo.server.accounts.password.refuse_like_a_check("correct-horse-battery")
+
+        let custom_phc = arbo.server.accounts.password.hash_password_with("unicorns-123", 1024, 1, 1)?
+        assert custom_phc.starts_with("$$argon2id$$v=19$$m=1024,t=1,p=1$$")
+        assert arbo.server.accounts.password.verify_password("unicorns-123", custom_phc)
+        assert !arbo.server.accounts.password.verify_password("unicorns-124", custom_phc)
+
+        let short_res: Result<str, arbo.server.accounts.password.Error> = try {
+            .Ok(arbo.server.accounts.password.hash_password("1234567")?)
+        } catch {
+            err => .Err(err)
+        }
+        assert short_res == .Err(.TooShort)
+        assert !arbo.server.accounts.password.verify_password("whatever", "not-a-phc")
+    }
+}
+
+test "create_super_admin, duplicate check, login, session resolution, logout, and rate limit" {
+    let lim = new_limiter()
+    defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let admin = create_super_admin("Admin@ARBO.Example", "super-secret-pw", 1000)?
+        assert admin.email == "admin@arbo.example"
+        assert admin.role == .SuperAdmin
+        assert admin.is_admin()
+        assert admin.sees_all()
+        assert !admin.is_read_only()
+
+        let dup: Result<User, Error> = try { .Ok(create_super_admin("admin@arbo.example", "another-secret", 1000)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(dup, .EmailTaken)
+
+        let .Session { token } = login(lim, "ADMIN@arbo.example", "super-secret-pw", 1000)? else {
+            assert false
+            return
+        }
+        let .Some(resolved) = resolve_session_user(token, 1000)? else {
+            assert false
+            return
+        }
+        assert resolved.id == admin.id
+        assert resolved.role == .SuperAdmin
+        assert resolve_session_user(token, 1000 + SESSION_TTL_S)? == .None
+
+        logout(token)?
+        assert resolve_session_user(token, 1000)? == .None
+
+        for _ in 0..9 {
+            let bad: Result<SignIn, Error> = try { .Ok(login(lim, "admin@arbo.example", "wrong-password", 2000)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+            assert is_err_eq(bad, .BadCredentials)
+        }
+        let .Session { token: refunded_tok } = login(lim, "admin@arbo.example", "super-secret-pw", 2000)? else {
+            assert false
+            return
+        }
+        assert resolve_session_user(refunded_tok, 2000)? is .Some(_)
+
+        let tenth_bad: Result<SignIn, Error> = try { .Ok(login(lim, "admin@arbo.example", "wrong-password", 2000)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(tenth_bad, .BadCredentials)
+        let locked: Result<SignIn, Error> = try { .Ok(login(lim, "admin@arbo.example", "super-secret-pw", 2000)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_too_many(locked)
+    }
+}
+
+test "invite queues outbox email, accept_invite is single-use, reinvite resets sign-in" {
+    let lim = new_limiter()
+    defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let admin = create_super_admin("admin@arbo.example", "super-secret-pw", 1000)?
+        let link = invite_tl(BASE_URL, "tl@arbo.example", 1000)?
+        assert link.starts_with("$BASE_URL/invite/")
+
+        let outbox_subject = sql"SELECT subject FROM outbox WHERE recipient = ${"tl@arbo.example"}".scalar<str>()?
+        let outbox_body = sql"SELECT body FROM outbox WHERE recipient = ${"tl@arbo.example"}".scalar<str>()?
+        assert outbox_subject == "You are invited to ARBO"
+        assert outbox_body.contains(link)
+
+        let raw1 = extract_token_from_link(link)
+        assert invite_is_usable(raw1, 1000)?
+        assert !invite_is_usable(raw1, 1000 + INVITE_TTL_S)?
+
+        let session1 = accept_invite(raw1, "tl-password-1", 1000)?
+        let .Some(tl) = resolve_session_user(session1, 1000)? else {
+            assert false
+            return
+        }
+        assert tl.role == .Tl
+        assert is_active_tl(tl.id)?
+        assert can_own_projects(tl.id)?
+
+        let second_use: Result<str, Error> = try { .Ok(accept_invite(raw1, "tl-password-2", 1001)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(second_use, .InviteInvalid)
+
+        let tf_setup = tf_start(tl.id, tl.email, 1002)?
+        let .Some(first_code) = arbo.core.totp.code_at(tf_setup.secret, 1002) else {
+            assert false
+            return
+        }
+        let _ = tf_confirm(tl.id, first_code, 1002)?
+        assert tf_status(tl.id)?.on
+
+        let reset = reset_sign_in(BASE_URL, admin.id, tl.id, 1100)?
+        assert reset.email == "tl@arbo.example"
+        assert resolve_session_user(session1, 1100)? == .None
+        assert !tf_status(tl.id)?.on
+
+        let old_pw: Result<SignIn, Error> = try { .Ok(login(lim, "tl@arbo.example", "tl-password-1", 1100)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(old_pw, .BadCredentials)
+
+        let raw2 = extract_token_from_link(reset.link)
+        let session2 = accept_invite(raw2, "tl-password-reset", 1101)?
+        assert resolve_session_user(session2, 1101)? is .Some(_)
+    }
+}
+
+test "admin role rules, owner protection, disable, enable, and non-admin refusal" {
+    let lim = new_limiter()
+    defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let admin = create_super_admin("admin@arbo.example", "admin-password", 1000)?
+        let tl_link = invite_tl(BASE_URL, "owner@arbo.example", 1000)?
+        let tl_session = accept_invite(extract_token_from_link(tl_link), "owner-password", 1001)?
+        let .Some(owner) = resolve_session_user(tl_session, 1001)? else {
+            assert false
+            return
+        }
+
+        let _ = sql"INSERT INTO projects (owner_id, name, slug) VALUES (${owner.id}, ${"Core"}, ${"core"})".exec()?
+
+        let self_role: Result<(), Error> = try { set_role(admin.id, admin.id, .Supervisor, 1002)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(self_role, .Yourself)
+
+        let demote_owner: Result<(), Error> = try { set_role(admin.id, owner.id, .Supervisor, 1002)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(demote_owner, .OwnsProjects)
+
+        let non_admin: Result<(), Error> = try { set_role(owner.id, admin.id, .Tl, 1002)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(non_admin, .NotSuperAdmin)
+
+        let sup_link = invite(BASE_URL, "sup@arbo.example", .Tl, 1002)?
+        let sup_session = accept_invite(extract_token_from_link(sup_link), "sup-password", 1003)?
+        let .Some(sup) = resolve_session_user(sup_session, 1003)? else {
+            assert false
+            return
+        }
+        set_role(admin.id, sup.id, .Supervisor, 1004)?
+        let .Some(updated_sup) = resolve_session_user(sup_session, 1004)? else {
+            assert false
+            return
+        }
+        assert updated_sup.role == .Supervisor
+        assert updated_sup.is_read_only()
+        assert updated_sup.sees_all()
+        assert !can_own_projects(sup.id)?
+
+        disable(admin.id, sup.id, 1005)?
+        assert resolve_session_user(sup_session, 1005)? == .None
+        assert !email_is_active_user("sup@arbo.example")?
+
+        enable(sup.id, 1006)?
+        assert email_is_active_user("sup@arbo.example")?
+        let .Session { .. } = login(lim, "sup@arbo.example", "sup-password", 1006)? else {
+            assert false
+            return
+        }
+        let rows = list_users()?
+        assert rows.len() == 3
+    }
+}
+
+test "totp 2fa lifecycle, replay refusal, recovery code, challenge cap, account budget, and admin clear" {
+    let lim = new_limiter()
+    defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let admin = create_super_admin("admin@arbo.example", "admin-password", 3000)?
+        let user_link = invite_tl(BASE_URL, "alice@arbo.example", 3000)?
+        let user_session = accept_invite(extract_token_from_link(user_link), "alice-password", 3001)?
+        let .Some(alice) = resolve_session_user(user_session, 3001)? else {
+            assert false
+            return
+        }
+
+        let setup = tf_start(alice.id, alice.email, 3000)?
+        assert setup.link.starts_with("otpauth://totp/ARBO:")
+        assert setup.qr.contains("<svg")
+
+        let .Some(code0) = arbo.core.totp.code_at(setup.secret, 3000) else {
+            assert false
+            return
+        }
+        let codes = tf_confirm(alice.id, code0, 3000)?
+        assert codes.len() == 10
+        assert tf_status(alice.id)?.on
+        assert tf_status(alice.id)?.codes_left == 10
+
+        let .Code { challenge: ch1 } = login(lim, "alice@arbo.example", "alice-password", 3000)? else {
+            assert false
+            return
+        }
+        let replay: Result<str, Error> = try { .Ok(login_code(lim, ch1, code0, 3000)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(replay, .WrongCode)
+
+        let rc0 = codes[0]
+        let sess_rc = login_code(lim, ch1, rc0, 3000)?
+        assert resolve_session_user(sess_rc, 3000)? is .Some(_)
+        assert tf_status(alice.id)?.codes_left == 9
+
+        let .Code { challenge: ch2 } = login(lim, "alice@arbo.example", "alice-password", 3030)? else {
+            assert false
+            return
+        }
+        let reused_rc: Result<str, Error> = try { .Ok(login_code(lim, ch2, rc0, 3030)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(reused_rc, .WrongCode)
+
+        // Four more wrong codes hit MAX_CHALLENGE_ATTEMPTS (5) and destroy ch2.
+        for _ in 0..3 {
+            let wrong: Result<str, Error> = try { .Ok(login_code(lim, ch2, "000000", 3030)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+            assert is_err_eq(wrong, .WrongCode)
+        }
+        let fifth: Result<str, Error> = try { .Ok(login_code(lim, ch2, "000000", 3030)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(fifth, .ChallengeGone)
+
+        let .Code { challenge: ch3 } = login(lim, "alice@arbo.example", "alice-password", 3030)? else {
+            assert false
+            return
+        }
+        // One replay + five on ch2 + four on ch3 bring the 2fa:{user} budget to 10.
+        for _ in 0..4 {
+            let wrong: Result<str, Error> = try { .Ok(login_code(lim, ch3, "000000", 3030)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+            assert is_err_eq(wrong, .WrongCode)
+        }
+        let budget_blocked: Result<str, Error> = try { .Ok(login_code(lim, ch3, "000000", 3030)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_too_many(budget_blocked)
+
+        let .Code { challenge: ch4 } = login(lim, "alice@arbo.example", "alice-password", 3060)? else {
+            assert false
+            return
+        }
+        let .Some(valid_now) = arbo.core.totp.code_at(setup.secret, 3060) else {
+            assert false
+            return
+        }
+        let blocked: Result<str, Error> = try { .Ok(login_code(lim, ch4, valid_now, 3060)?) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_too_many(blocked)
+
+        // After the 900-second window resets, the user can turn off their own 2FA with a valid code.
+        let .Some(code_later) = arbo.core.totp.code_at(setup.secret, 4000) else {
+            assert false
+            return
+        }
+        tf_turn_off(lim, alice.id, code_later, 4000)?
+        assert !tf_status(alice.id)?.on
+        assert tf_status(alice.id)?.codes_left == 0
+
+        let setup2 = tf_start(alice.id, alice.email, 4000)?
+        let .Some(code2) = arbo.core.totp.code_at(setup2.secret, 4000) else {
+            assert false
+            return
+        }
+        let _ = tf_confirm(alice.id, code2, 4000)?
+        assert tf_status(alice.id)?.on
+
+        let self_clear: Result<(), Error> = try { turn_off_two_factor(admin.id, admin.id)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(self_clear, .Yourself)
+
+        turn_off_two_factor(admin.id, alice.id)?
+        assert !tf_status(alice.id)?.on
+        assert tf_status(alice.id)?.codes_left == 0
+    }
+}
+
+test "change_password keeps current session, drops others, enforces budget, and avatar round-trips" {
+    let lim = new_limiter()
+    defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let user = create_super_admin("user@arbo.example", "old-password", 5000)?
+        let .Session { token: s1 } = login(lim, "user@arbo.example", "old-password", 5000)? else {
+            assert false
+            return
+        }
+        let .Session { token: s2 } = login(lim, "user@arbo.example", "old-password", 5000)? else {
+            assert false
+            return
+        }
+
+        let bad_cur: Result<(), Error> = try { change_password(lim, user.id, s1, "wrong-old", "new-password", 5000)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(bad_cur, .WrongPassword)
+
+        let short_new: Result<(), Error> = try { change_password(lim, user.id, s1, "old-password", "short", 5000)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_err_eq(short_new, .PasswordTooShort)
+
+        change_password(lim, user.id, s1, "old-password", "new-password-1", 5000)?
+        assert resolve_session_user(s1, 5000)? is .Some(_)
+        assert resolve_session_user(s2, 5000)? == .None
+
+        // Three hits already counted above (bad_cur, short_new, successful change); seven more exhaust the 10-try budget.
+        for _ in 0..7 {
+            let wrong: Result<(), Error> = try { change_password(lim, user.id, s1, "bad-current", "next-password", 5000)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+            assert is_err_eq(wrong, .WrongPassword)
+        }
+        let budget_hit: Result<(), Error> = try { change_password(lim, user.id, s1, "new-password-1", "next-password", 5000)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert is_too_many(budget_hit)
+
+        assert avatar_at(user.id)? == .None
+        assert avatar(user.id)? == .None
+
+        let svg_raw = std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        let svg_b64 = std.enc.base64_str(svg_raw.view_of(), .Standard)
+        let bad_pic: Result<(), Error> = try { set_avatar(user.id, svg_b64, 5100)?; .Ok(()) } catch { sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { assert false; .Err(.Internal { message: "sql" }) }, e => .Err(e) }
+        assert bad_pic is .Err(.BadPicture { .. })
+
+        set_avatar(user.id, PNG_1X1_DATA_URL, 5100)?
+        assert avatar_at(user.id)? == .Some(5100)
+        let .Some(img) = avatar(user.id)? else {
+            assert false
+            return
+        }
+        assert img.mime == "image/png"
+        assert img.data.len() == 70
+
+        set_avatar(user.id, "  ", 5200)?
+        assert avatar_at(user.id)? == .None
+        assert avatar(user.id)? == .None
+    }
+}
+
+test "purge_expired removes expired sessions, invites, challenges, and pending totp secrets" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SeqRandom } {
+        let _ = arbo.server.schema.apply_init()?
+        let u = create_super_admin("purge@arbo.example", "purge-password", 1000)?
+        let _ = tf_start(u.id, u.email, 1000)?
+        let ch_tok = tf_challenge(u.id, 1000)?
+        let inv_link = invite_tl(BASE_URL, "inv@arbo.example", 1000)?
+        let _ = inv_link
+        let sess_tok = new_session(u.id, 1000)?
+
+        assert purge_expired(1000 + 200, 100)? == 0
+        assert purge_expired(1000 + 301, 100)? == 1
+        assert arbo.server.accounts.store.tf_secrets(u.id)? is .Some(_)
+
+        let after_ch = sql"SELECT count(*) FROM sign_in_challenges WHERE token_hash = ${arbo.core.token.hash(ch_tok)}".scalar<i64>()?
+        assert after_ch == 0
+
+        let deleted_later = purge_expired(1000 + SESSION_TTL_S + 1, 100)?
+        assert deleted_later == 3
+        assert resolve_session_user(sess_tok, 1000 + SESSION_TTL_S + 1)? == .None
+        let .Some(sec) = arbo.server.accounts.store.tf_secrets(u.id)? else {
+            assert false
+            return
+        }
+        assert sec.totp_pending == .None
+    }
+}

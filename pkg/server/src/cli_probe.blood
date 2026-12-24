@@ -1,0 +1,460 @@
+namespace arbo.server.cli.probe
+
+/// Maximum checks claimed per poll batch (matches `caps.PROBE_BATCH`).
+pub const MAX_CONCURRENCY: u16 = 50
+/// Default probe concurrency when `--concurrency` is omitted.
+pub const DEFAULT_CONCURRENCY: u16 = 10
+
+priv const USER_AGENT: str = "ARBO-probe/0.1.0"
+priv const REQUEST_TIMEOUT_MS: u64 = 30_000
+priv const BACKOFF_S: u64 = 5
+priv const IDLE_SLEEP_S: u64 = 1
+priv const SIGNAL_SLICE_MS: u64 = 200
+priv const MAX_WORK_BYTES: u64 = 4 * 1024 * 1024
+priv const REFUSED_MSG: str = "The server refused the token, because the location was deleted or the token is wrong."
+
+/// Validated configuration for `arbo probe`. Omits `Show` so `token` is never formatted into logs.
+@derive(Eq)
+pub struct Config {
+    pub server: str
+    pub token: str
+    pub concurrency: u16
+}
+
+@derive(std.Json)
+priv struct ResultsEnvelope {
+    results: Vec<arbo.server.checks.locations.Reported>
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        ""
+    } else {
+        let out = std.text.with_capacity(end)
+        out.push(s[0..end])
+        out
+    }
+}
+
+priv fn env_with_fallback(lookup: |str| -> Option<str>, primary: str, fallback: str) -> Option<str> {
+    if lookup(primary) is .Some(v) {
+        let t = std.text.trim(v)
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if lookup(fallback) is .Some(v) {
+        let t = std.text.trim(v)
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn parse_concurrency(raw: str) -> Result<u16, str> {
+    let trimmed = std.text.trim(raw)
+    let v = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err("--concurrency must be a number from 1 to $MAX_CONCURRENCY.")
+        }
+    }
+    if v < 1 || v > MAX_CONCURRENCY.to_u64() {
+        return .Err("--concurrency must be a number from 1 to $MAX_CONCURRENCY.")
+    }
+    .Ok(v.to_u16())
+}
+
+/// Parses `arbo probe` CLI arguments with `ARBO_PROBE_*` (fallback `MONITA_PROBE_*`) env lookup.
+pub fn parse_args(args: [str], lookup_env: |str| -> Option<str>) -> Result<Config, str> {
+    let server_opt = env_with_fallback(lookup_env, "ARBO_PROBE_SERVER", "MONITA_PROBE_SERVER")
+    let token_opt = env_with_fallback(lookup_env, "ARBO_PROBE_TOKEN", "MONITA_PROBE_TOKEN")
+    let concurrency: u16 = DEFAULT_CONCURRENCY
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--server" {
+            if i + 1 >= args.len() {
+                return .Err("Missing value for --server.")
+            }
+            server_opt = .Some(args[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--server=") {
+            server_opt = .Some(a[9..a.len()].clone())
+            i = i + 1
+        } else if a == "--token" {
+            if i + 1 >= args.len() {
+                return .Err("Missing value for --token.")
+            }
+            token_opt = .Some(args[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("--token=") {
+            token_opt = .Some(a[8..a.len()].clone())
+            i = i + 1
+        } else if a == "--concurrency" {
+            if i + 1 >= args.len() {
+                return .Err("Missing value for --concurrency.")
+            }
+            concurrency = match parse_concurrency(args[i + 1]) {
+                .Ok(c) => c,
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 2
+        } else if a.starts_with("--concurrency=") {
+            concurrency = match parse_concurrency(a[14..a.len()]) {
+                .Ok(c) => c,
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 1
+        } else {
+            return .Err("Unknown flag for arbo probe: $a")
+        }
+    }
+    let server_raw = server_opt ?? ""
+    let server = trim_trailing_slashes(std.text.trim(server_raw))
+    if !arbo.core.security.valid_http_url(server) {
+        return .Err("--server must be a URL such as https://arbo.company.co.id")
+    }
+    let token_raw = token_opt ?? ""
+    let token = std.text.trim(token_raw)
+    if !token.starts_with(arbo.server.checks.locations.TOKEN_PREFIX) {
+        return .Err("The token starts with al_. Copy it from the Locations page.")
+    }
+    .Ok(Config { server, token, concurrency })
+}
+
+priv fn json_opt_str_field(c: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let f_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err("unexpected body field $key"),
+    }
+    let .Some(f) = f_opt else {
+        return .Ok(.None)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err("unexpected body field $key"),
+    }
+    match kind {
+        .Null => .Ok(.None),
+        .Str => {
+            let s = f.as_str() catch {
+                std.json.Bad { .. } => return .Err("unexpected body field $key"),
+            }
+            .Ok(.Some(s))
+        }
+        _ => .Err("unexpected body field $key"),
+    }
+}
+
+priv fn json_opt_auth(c: std.json.Cursor) -> Result<Option<arbo.server.checks.locations.ProbeJobAuth>, str> {
+    let f_opt = c.get_field("auth") catch {
+        std.json.Bad { .. } => return .Err("unexpected auth field"),
+    }
+    let .Some(f) = f_opt else {
+        return .Ok(.None)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err("unexpected auth field"),
+    }
+    match kind {
+        .Null => .Ok(.None),
+        .Object => {
+            let akind = (try {
+                f.field("kind")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("invalid auth.kind"),
+            })
+            let user = match json_opt_str_field(f, "user") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let header = match json_opt_str_field(f, "header") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let secret = (try {
+                f.field("secret")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("invalid auth.secret"),
+            })
+            .Ok(.Some(arbo.server.checks.locations.ProbeJobAuth {
+                kind: akind,
+                user,
+                header,
+                secret,
+            }))
+        }
+        _ => .Err("unexpected auth field"),
+    }
+}
+
+/// Decodes `{"data":{"jobs":[...]}}` returned by `/api/v1/probe/work`.
+pub fn parse_work_jobs(body: [u8]) -> Result<Vec<arbo.server.checks.locations.ProbeJob>, str> {
+    let root = std.json.Cursor.new(body)
+    let arr = (try {
+        root.field("data")?.field("jobs")?
+    } catch {
+        std.json.Bad { .. } => return .Err("work answered with an unexpected body"),
+    })
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return .Err("work answered with an unexpected body"),
+    }
+    if !(kind is .Array) {
+        return .Err("work answered with an unexpected body")
+    }
+    let out: Vec<arbo.server.checks.locations.ProbeJob> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err("work answered with an unexpected body"),
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let monitor_id = (try { elem.field("monitor_id")?.as_i64()? } catch {
+            std.json.Bad { .. } => return .Err("invalid monitor_id in work response"),
+        })
+        let jkind = (try { elem.field("kind")?.as_str()? } catch {
+            std.json.Bad { .. } => return .Err("invalid kind in work response"),
+        })
+        let target = (try { elem.field("target")?.as_str()? } catch {
+            std.json.Bad { .. } => return .Err("invalid target in work response"),
+        })
+        let method = (try { elem.field("method")?.as_str()? } catch {
+            std.json.Bad { .. } => return .Err("invalid method in work response"),
+        })
+        let headers = (try { elem.str_or("headers", "")? } catch {
+            std.json.Bad { .. } => return .Err("invalid headers in work response"),
+        })
+        let jbody = match json_opt_str_field(elem, "body") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let timeout_ms = (try { elem.field("timeout_ms")?.as_i64()? } catch {
+            std.json.Bad { .. } => return .Err("invalid timeout_ms in work response"),
+        })
+        let expected_status = (try { elem.field("expected_status")?.as_str()? } catch {
+            std.json.Bad { .. } => return .Err("invalid expected_status in work response"),
+        })
+        let keyword = match json_opt_str_field(elem, "keyword") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let skip_tls_verify = (try { elem.bool_or("skip_tls_verify", false)? } catch {
+            std.json.Bad { .. } => return .Err("invalid skip_tls_verify in work response"),
+        })
+        let expected_address = match json_opt_str_field(elem, "expected_address") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let auth = match json_opt_auth(elem) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let secret_gone = (try { elem.bool_or("secret_gone", false)? } catch {
+            std.json.Bad { .. } => return .Err("invalid secret_gone in work response"),
+        })
+        out.push(arbo.server.checks.locations.ProbeJob {
+            monitor_id,
+            kind: jkind,
+            target,
+            method,
+            headers,
+            body: jbody,
+            timeout_ms,
+            expected_status,
+            keyword,
+            skip_tls_verify,
+            expected_address,
+            auth,
+            secret_gone,
+        })
+    }
+    .Ok(out)
+}
+
+/// Encodes `{"results":[...]}` for `POST /api/v1/probe/results`.
+pub fn encode_results_body(results: [arbo.server.checks.locations.Reported]) -> str {
+    let copy: Vec<arbo.server.checks.locations.Reported> = Vec.with_capacity(results.len())
+    for i in 0..results.len() {
+        copy.push(results[i].clone())
+    }
+    std.json.encode(ResultsEnvelope { results: copy })
+}
+
+priv enum FetchOutcome {
+    Jobs { jobs: Vec<arbo.server.checks.locations.ProbeJob> }
+    Refused
+    Failed { error: str }
+}
+
+priv fn fetch_work(config: Config) -> FetchOutcome needs { http.Client } {
+    let wait_s = arbo.core.caps.PROBE_WAIT_S
+    let free = config.concurrency.to_u64()
+    let url = "${config.server}/api/v1/probe/work?free=$free&wait=$wait_s"
+    let base = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: REQUEST_TIMEOUT_MS,
+            headers_ms: REQUEST_TIMEOUT_MS,
+            total_ms: REQUEST_TIMEOUT_MS,
+            idle_ms: REQUEST_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_WORK_BYTES)
+    let req_ua = base.with_header("User-Agent", USER_AGENT) catch {
+        err => return .Failed { error: "invalid user-agent header: $err" },
+    }
+    let req = req_ua.with_bearer(config.token) catch {
+        err => return .Failed { error: "invalid token header: $err" },
+    }
+    let res = http.Client.execute(req) catch {
+        err => return .Failed { error: http.ClientError.describe(err) },
+    }
+    if res.status == 401 {
+        return .Refused
+    }
+    if res.status < 200 || res.status > 299 {
+        return .Failed { error: "work answered HTTP ${res.status}" }
+    }
+    match parse_work_jobs(res.body.view_of()) {
+        .Ok(jobs) => .Jobs { jobs },
+        .Err(error) => .Failed { error },
+    }
+}
+
+priv enum PostOutcome {
+    Ok
+    Refused
+    Failed { error: str }
+}
+
+priv fn post_results_batch(
+    config: Config,
+    results: [arbo.server.checks.locations.Reported],
+) -> PostOutcome needs { http.Client } {
+    let url = "${config.server}/api/v1/probe/results"
+    let payload = encode_results_body(results)
+    let base = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: REQUEST_TIMEOUT_MS,
+            headers_ms: REQUEST_TIMEOUT_MS,
+            total_ms: REQUEST_TIMEOUT_MS,
+            idle_ms: REQUEST_TIMEOUT_MS,
+        })
+        .with_text_body(payload)
+    let req_ua = base.with_header("User-Agent", USER_AGENT) catch {
+        err => return .Failed { error: "invalid user-agent header: $err" },
+    }
+    let req_ct = req_ua.with_header("Content-Type", "application/json") catch {
+        err => return .Failed { error: "invalid content-type header: $err" },
+    }
+    let req = req_ct.with_bearer(config.token) catch {
+        err => return .Failed { error: "invalid token header: $err" },
+    }
+    let res = http.Client.execute(req) catch {
+        err => return .Failed { error: http.ClientError.describe(err) },
+    }
+    if res.status == 401 {
+        return .Refused
+    }
+    if res.status < 200 || res.status > 299 {
+        return .Failed { error: "results answered HTTP ${res.status}" }
+    }
+    .Ok
+}
+
+priv fn signal_stopped(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(signals) catch {
+        std.sys.IoError { .. } => return true,
+    }
+    got is .Some(_)
+}
+
+priv fn sleep_or_stop(signals: std.sys.SignalWatcher, total_s: u64) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    let total_ms = std.u64.saturating_mul(total_s, 1000)
+    let spent_ms: u64 = 0
+    while spent_ms < total_ms {
+        if signal_stopped(signals) {
+            return true
+        }
+        let rem = total_ms - spent_ms
+        let step = if rem < SIGNAL_SLICE_MS { rem } else { SIGNAL_SLICE_MS }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.u64.saturating_mul(step, 1_000_000).to_i64() })
+        spent_ms = std.u64.saturating_add(spent_ms, step)
+    }
+    signal_stopped(signals)
+}
+
+/// Runs the `arbo probe` loop until SIGINT/SIGTERM or a 401 token refusal.
+/// Note: in Blood 0.0.22's single-threaded runtime, checks returned in each poll batch execute
+/// sequentially up to `concurrency` jobs per call and finish cleanly before exiting on signal.
+pub fn run(config: Config) -> u8 needs { std.sys.Host } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        err => {
+            std.sys.Stdio.eprintln("arbo probe: failed to open signal watcher: $err")
+            return 1
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide {
+        http.DnsLookup,
+        std.sys.TlsRoots.Live,
+        http.ClientFetch(fetch_cfg),
+        arbo.server.checks.probe.Prober.Live,
+    } {
+        std.sys.Stdio.eprintln("arbo probe: polling ${config.server} (concurrency ${config.concurrency})")
+        loop {
+            if signal_stopped(signals) {
+                break 0u8
+            }
+            match fetch_work(config) {
+                .Refused => {
+                    std.sys.Stdio.eprintln("arbo probe: $REFUSED_MSG")
+                    break 1u8
+                }
+                .Failed { error } => {
+                    std.sys.Stdio.eprintln("arbo probe: could not reach server ($error); retrying in ${BACKOFF_S}s")
+                    if sleep_or_stop(signals, BACKOFF_S) {
+                        break 0u8
+                    }
+                }
+                .Jobs { jobs } => {
+                    if jobs.is_empty() {
+                        if sleep_or_stop(signals, IDLE_SLEEP_S) {
+                            break 0u8
+                        }
+                        continue
+                    }
+                    let results: Vec<arbo.server.checks.locations.Reported> = Vec.with_capacity(jobs.len())
+                    for i in 0..jobs.len() {
+                        let domain_job = arbo.server.checks.locations.job_from_probe_job(jobs[i])
+                        let r = arbo.server.checks.probe.Prober.run_job(domain_job)
+                        results.push(arbo.server.checks.locations.Reported {
+                            monitor_id: domain_job.monitor_id,
+                            ok: r.ok,
+                            status_code: r.status_code,
+                            latency_ms: r.latency_ms,
+                            error: r.error,
+                        })
+                    }
+                    match post_results_batch(config, results.view_of()) {
+                        .Ok => {}
+                        .Refused => {
+                            std.sys.Stdio.eprintln("arbo probe: $REFUSED_MSG")
+                            break 1u8
+                        }
+                        .Failed { error } => {
+                            std.sys.Stdio.eprintln("arbo probe: could not post results ($error); dropped")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

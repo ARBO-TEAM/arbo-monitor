@@ -1,0 +1,676 @@
+namespace arbo.server.checks.probe
+
+/// User-Agent sent on outgoing ARBO HTTP uptime checks.
+pub const USER_AGENT: str = "ARBO/0.1.0 (uptime check)"
+
+/// Failure message recorded when a monitor's referenced secret no longer exists.
+pub const SECRET_GONE: str = "The secret this monitor signs in with was deleted, so pick another one in Edit."
+
+/// Failure message recorded when ICMP ping is unavailable or denied by the host OS.
+pub const ICMP_REFUSED: str = "This server does not allow ping, so set the sysctl net.ipv4.ping_group_range to \"0 2147483647\" or use a TCP check."
+
+/// Maximum response body bytes inspected for a keyword match (SEC-15).
+pub const MAX_BODY_BYTES: u64 = 1024 * 1024
+
+/// Maximum redirect hops followed during one HTTP check (SEC-15).
+pub const MAX_REDIRECT_HOPS: u32 = 5
+
+priv const READ_CHUNK_BYTES: u64 = 16_384
+
+/// Outcome of running a single monitor check.
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub checked_at: i64
+    pub ok: bool
+    pub status_code: Option<u16>
+    pub latency_ms: i64
+    pub error: Option<str>
+    /// Leaf certificate `notAfter` in Unix seconds when the transport exposed it.
+    pub cert_expires_at: Option<i64>
+}
+
+/// Sign-in credentials carried by an outbound check job. Intentionally omits `Show` so secrets
+/// cannot be formatted into logs.
+@derive(Eq)
+pub struct JobAuth {
+    pub kind: str
+    pub user: Option<str>
+    pub header: Option<str>
+    pub secret: str
+}
+
+/// Self-contained monitor check payload. Intentionally omits `Show` because `auth` holds a
+/// raw project secret value.
+@derive(Eq)
+pub struct Job {
+    pub monitor_id: i64
+    pub kind: str
+    pub target: str
+    pub method: str
+    pub headers: str
+    pub body: Option<str>
+    pub timeout_ms: i64
+    pub expected_status: str
+    pub keyword: Option<str>
+    pub skip_tls_verify: bool
+    pub expected_address: Option<str>
+    pub auth: Option<JobAuth>
+    pub secret_gone: bool
+}
+
+/// Mutable lookup table backing `Prober.Stub` for deterministic offline tests.
+pub struct StubTable {
+    pub fallback: CheckResult
+    pub by_monitor: std.Map<i64, CheckResult>
+}
+
+/// Creates a stub table that returns `fallback` for monitors without an explicit override.
+pub fn StubTable.new(fallback: CheckResult) -> StubTable {
+    StubTable {
+        fallback: fallback.clone(),
+        by_monitor: std.Map.new<i64, CheckResult>(),
+    }
+}
+
+/// Sets a canned result returned whenever `monitor_id` is probed.
+pub fn StubTable.set(mut table: StubTable, monitor_id: i64, result: CheckResult) {
+    table.by_monitor.insert(monitor_id, result.clone())
+}
+
+/// Outbound probe execution seam (`Prober.Stub` for tests, `Prober.Live` for real checks).
+pub shareable service Prober {
+    fn run_job(job: Job) -> CheckResult
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn elapsed_ms(started_ns: u64) -> i64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let diff = std.u64.saturating_sub(now_ns, started_ns)
+    let ms = diff / 1_000_000
+    if ms > std.i64.MAX.to_u64() { std.i64.MAX } else { ms.to_i64() }
+}
+
+priv fn failed_at(checked_at: i64, latency_ms: i64, status_code: Option<u16>, error: str) -> CheckResult {
+    CheckResult {
+        checked_at,
+        ok: false,
+        status_code,
+        latency_ms,
+        error: .Some(error.clone()),
+        cert_expires_at: .None,
+    }
+}
+
+priv fn passed_at(checked_at: i64, latency_ms: i64, status_code: Option<u16>) -> CheckResult {
+    CheckResult {
+        checked_at,
+        ok: true,
+        status_code,
+        latency_ms,
+        error: .None,
+        cert_expires_at: .None,
+    }
+}
+
+priv fn secret_gone_result(checked_at: i64) -> CheckResult {
+    failed_at(checked_at, 0, .None, SECRET_GONE)
+}
+
+priv fn clone_stub_table(table: StubTable) -> StubTable {
+    let out = StubTable.new(table.fallback)
+    let keys = table.by_monitor.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if table.by_monitor.get_cloned(k) is .Some(v) {
+            out.by_monitor.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn stub_store_new(table: StubTable) -> std.sync.Shared<std.sync.Mutex<StubTable>> {
+    std.sync.Shared.new_mutex<StubTable>(clone_stub_table(table))
+}
+
+/// Deterministic zero-socket `Prober` layer answering from `table` (still enforcing `SECRET_GONE`).
+pub layer Prober.Stub(table: StubTable): Prober {
+    let shared: std.sync.Shared<std.sync.Mutex<StubTable>> = stub_store_new(table)
+
+    fn run_job(job: Job) -> CheckResult {
+        if job.secret_gone {
+            return secret_gone_result(0)
+        }
+        std.sync.Shared.with_mutex<StubTable, CheckResult>(shared, |mut t: StubTable| -> CheckResult {
+            match t.by_monitor.get_cloned(job.monitor_id) {
+                .Some(res) => res,
+                .None => t.fallback.clone(),
+            }
+        })
+    }
+}
+
+priv fn method_from_str(raw: str) -> http.Method {
+    if raw == "HEAD" {
+        .Head
+    } else if raw == "POST" {
+        .Post
+    } else if raw == "PUT" {
+        .Put
+    } else {
+        .Get
+    }
+}
+
+priv fn wants_3xx(expected_status: str) -> bool {
+    let parts = std.text.split(expected_status, ",")
+    for i in 0..parts.len() {
+        let p = std.text.trim(parts[i])
+        if p.starts_with("3") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_basic_header(user: str, secret: str) -> str {
+    let raw = std.text.with_capacity(user.len() + secret.len() + 1)
+    raw.push(user)
+    raw.push(":")
+    raw.push(secret)
+    let encoded = std.enc.base64_str(std.bytes.of_str(raw).view_of(), .Standard)
+    std.text.zeroize(mut raw)
+    "Basic $encoded"
+}
+
+priv fn build_request(
+    method: http.Method,
+    url_text: str,
+    timeout_ms: u64,
+    custom_headers: [arbo.server.checks.input.HeaderPair],
+    auth: Option<JobAuth>,
+    body: Option<str>,
+) -> Result<http.ClientRequest, str> {
+    let req = http.ClientRequest.new(method, url_text)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(MAX_BODY_BYTES)
+    req = req.with_header("User-Agent", USER_AGENT) catch {
+        err => return .Err("Invalid User-Agent header: $err"),
+    }
+    for i in 0..custom_headers.len() {
+        let h = custom_headers[i]
+        req = req.with_header(h.name, h.value) catch {
+            err => return .Err("Invalid header ${h.name}: $err"),
+        }
+    }
+    if auth is .Some(a) {
+        if a.kind == "bearer" {
+            req = req.with_bearer(a.secret) catch {
+                err => return .Err("Invalid bearer credential: $err"),
+            }
+        } else if a.kind == "basic" {
+            let user = a.user ?? ""
+            let hdr_val = encode_basic_header(user, a.secret)
+            req = req.with_header("Authorization", hdr_val) catch {
+                err => {
+                    std.text.zeroize(mut hdr_val)
+                    return .Err("Invalid basic credential: $err")
+                }
+            }
+            std.text.zeroize(mut hdr_val)
+        } else if a.kind == "header" {
+            let hname = a.header ?? ""
+            req = req.with_header(hname, a.secret) catch {
+                err => return .Err("Invalid auth header: $err"),
+            }
+        }
+    }
+    if body is .Some(payload) && !payload.is_empty() && (method is .Post || method is .Put) {
+        req = req.with_text_body(payload)
+    }
+    .Ok(req)
+}
+
+priv fn format_client_error(err: http.ClientError, timeout_ms: i64) -> str {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => "Timeout after $timeout_ms ms",
+        .Request { kind: .Connect { detail }, .. } => "Connection failed: $detail",
+        _ => http.ClientError.describe(err),
+    }
+}
+
+priv fn read_keyword_body(mut handle: http.BodyHandle) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let out: Vec<u8> = []
+    loop {
+        if out.len() >= MAX_BODY_BYTES {
+            break
+        }
+        let room = MAX_BODY_BYTES - out.len()
+        let ask = if room < READ_CHUNK_BYTES { room } else { READ_CHUNK_BYTES }
+        let chunk = http.Client.read_body(mut handle, ask)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        if !data.is_empty() {
+            let take = if data.len() < room { data.len() } else { room }
+            out.push_bytes(data.view_of()[0..take])
+        }
+        if done || out.len() >= MAX_BODY_BYTES {
+            break
+        }
+    }
+    out
+}
+
+/// Runs one HTTP check with manual redirect handling (SEC-15: max 5 hops, 1 MiB keyword cap;
+/// SEC-23: stops and refuses cross-server redirects when custom or header-auth headers are set).
+///
+/// Blood 0.0.22 limitations:
+/// - `pkg/http` `ClientFetch` / `Client.Reactor` dials IPv4 only and speaks TLS 1.3 only.
+/// - `http.ClientFetchConfig` has no `skip_tls_verify` switch, so invalid certificates fail even
+///   when `job.skip_tls_verify` is true.
+/// - `http.OpenedResponse` does not expose peer certificate DER bytes or `tls.PeerInfo.not_after`,
+///   so `cert_expires_at` is `.None` from `Prober.Live` (see `checks_cert.blood` for DER parsing).
+pub fn probe_http(job: Job) -> CheckResult needs { http.Client, std.sys.Clock } {
+    let checked_at = now_unix_s()
+    let started_ns = std.sys.Clock.now()
+    if job.secret_gone {
+        return secret_gone_result(checked_at)
+    }
+    let orig_url = http.parse_url(job.target) catch {
+        http.BadUrl { url } => return failed_at(checked_at, elapsed_ms(started_ns), .None, "Invalid URL: $url"),
+    }
+    let parsed_headers = match arbo.server.checks.input.parse_headers(job.headers) {
+        .Ok(hs) => hs,
+        .Err(_) => [],
+    }
+    let follow = !wants_3xx(job.expected_status)
+    let has_header_auth = if job.auth is .Some(a) { a.kind == "header" } else { false }
+    let guarded = follow && (!parsed_headers.is_empty() || has_header_auth)
+    let timeout_ms: u64 = if job.timeout_ms < 1 { 1 } else { job.timeout_ms.to_u64() }
+
+    loop (
+        cur_url: http.Url = orig_url.clone(),
+        cur_method: http.Method = method_from_str(job.method),
+        cur_headers: Vec<arbo.server.checks.input.HeaderPair> = parsed_headers,
+        cur_auth: Option<JobAuth> = job.auth.clone(),
+        cur_body: Option<str> = job.body.clone(),
+        hops: u32 = 0,
+    ) {
+        let req_url = http.url_text(cur_url)
+        let req = match build_request(cur_method, req_url, timeout_ms, cur_headers.view_of(), cur_auth, cur_body) {
+            .Ok(r) => r,
+            .Err(msg) => break failed_at(checked_at, elapsed_ms(started_ns), .None, msg),
+        }
+        let opened = http.Client.open(req) catch {
+            err => break failed_at(checked_at, elapsed_ms(started_ns), .None, format_client_error(err, job.timeout_ms)),
+        }
+        let (status, resp_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+
+        if follow && http.is_redirect(status) {
+            if resp_headers.get("location") is .Some(loc) && !loc.is_empty() {
+                http.Client.close_body_quiet(move body_handle)
+                if hops >= MAX_REDIRECT_HOPS {
+                    break failed_at(checked_at, elapsed_ms(started_ns), .Some(status), "Too many redirects")
+                }
+                let next_url = http.resolve_location(cur_url, loc) catch {
+                    err => break failed_at(checked_at, elapsed_ms(started_ns), .Some(status), "Bad redirect: $err"),
+                }
+                let stays = arbo.server.checks.input.same_server(orig_url, next_url)
+                if guarded && !stays {
+                    let host = if next_url.host.is_empty() { "another host" } else { next_url.host }
+                    break failed_at(
+                        checked_at,
+                        elapsed_ms(started_ns),
+                        .Some(status),
+                        "Redirected to $host, another server, so ARBO did not send the monitor's headers there",
+                    )
+                }
+                let next_auth: Option<JobAuth> = if stays { cur_auth } else { .None }
+                let to_get = http.redirects_to_get(status, cur_method)
+                let next_method: http.Method = if to_get { .Get } else { cur_method }
+                let next_body: Option<str> = if to_get { .None } else { cur_body }
+                continue(next_url, next_method, cur_headers, next_auth, next_body, hops + 1)
+            }
+        }
+
+        if !arbo.server.checks.input.status_matches(job.expected_status, status) {
+            http.Client.close_body_quiet(move body_handle)
+            break failed_at(
+                checked_at,
+                elapsed_ms(started_ns),
+                .Some(status),
+                "HTTP $status, expected ${job.expected_status}",
+            )
+        }
+        if job.keyword is .Some(kw) && !kw.is_empty() {
+            let body_res: Result<Vec<u8>, http.ClientError> = try {
+                .Ok(read_keyword_body(mut body_handle)?)
+            } catch {
+                err => .Err(err),
+            }
+            http.Client.close_body_quiet(move body_handle)
+            let body_bytes = match body_res {
+                .Ok(bs) => bs,
+                .Err(err) => break failed_at(checked_at, elapsed_ms(started_ns), .Some(status), format_client_error(err, job.timeout_ms)),
+            }
+            let text = std.text.from_utf8_lossy(body_bytes.view_of())
+            if !text.contains(kw) {
+                break failed_at(
+                    checked_at,
+                    elapsed_ms(started_ns),
+                    .Some(status),
+                    "Keyword \"$kw\" not found",
+                )
+            }
+        } else {
+            http.Client.close_body_quiet(move body_handle)
+        }
+        break passed_at(checked_at, elapsed_ms(started_ns), .Some(status))
+    }
+}
+
+priv fn resolve_ips(host: str) -> Result<Vec<std.sys.IpAddr>, str> needs { std.sys.Dns } {
+    let direct: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if direct is .Some(ip) {
+        return .Ok([ip])
+    }
+    let resolved = std.sys.Dns.resolve(host) catch {
+        err => return .Err("Lookup failed: $err"),
+    }
+    let out: Vec<std.sys.IpAddr> = []
+    for i in 0..resolved.len() {
+        let parsed: Option<std.sys.IpAddr> = try {
+            .Some(std.sys.IpAddr.parse(resolved[i])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if parsed is .Some(ip) {
+            out.push(ip)
+        }
+    }
+    if out.is_empty() {
+        return .Err("No address in the answer")
+    }
+    .Ok(out)
+}
+
+priv fn timespec_from_ms(ms: u64) -> std.os.Timespec {
+    let safe_ms = if ms < 1 { 1 } else { ms }
+    std.os.Timespec {
+        sec: (safe_ms / 1000).to_i64(),
+        nsec: ((safe_ms % 1000) * 1_000_000).to_i64(),
+    }
+}
+
+priv fn socket_addr_of(ip: std.sys.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, port),
+        .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+    }
+}
+
+/// Opens and immediately closes a TCP connection to `host:port` (or `[ipv6]:port`) within
+/// `timeout_ms`. Note: `std.sys.Dns.resolve` is synchronous in Blood 0.0.22.
+pub fn probe_tcp(target: str, timeout_ms: i64) -> CheckResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let checked_at = now_unix_s()
+    let started_ns = std.sys.Clock.now()
+    let .Some((host, port)) = arbo.server.checks.input.parse_tcp_target(target) else {
+        return failed_at(checked_at, elapsed_ms(started_ns), .None, "Invalid TCP target: $target")
+    }
+    let ips = match resolve_ips(host) {
+        .Ok(list) => list,
+        .Err(msg) => return failed_at(checked_at, elapsed_ms(started_ns), .None, msg),
+    }
+    let limit_ms: u64 = if timeout_ms < 1 { 1 } else { timeout_ms.to_u64() }
+    let last_err = "Connection failed"
+    for i in 0..ips.len() {
+        let spent = elapsed_ms(started_ns)
+        if spent.to_u64() >= limit_ms {
+            return failed_at(checked_at, spent, .None, "Timeout after $timeout_ms ms")
+        }
+        let left_ms = limit_ms - spent.to_u64()
+        let addr = socket_addr_of(ips[i], port)
+        let conn: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .Some(timespec_from_ms(left_ms)))?)
+        } catch {
+            err => .Err(err),
+        }
+        match move conn {
+            .Ok(fd) => {
+                std.sys.Net.close(move fd) ?? ()
+                return passed_at(checked_at, elapsed_ms(started_ns), .None)
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                return failed_at(checked_at, elapsed_ms(started_ns), .None, "Timeout after $timeout_ms ms")
+            }
+            .Err(err) => {
+                last_err = "Connection failed: $err"
+            }
+        }
+    }
+    failed_at(checked_at, elapsed_ms(started_ns), .None, last_err)
+}
+
+/// Resolves `host` via `std.sys.Dns` and verifies that `expected` (if given) matches one answer.
+/// Note: `std.sys.Dns.resolve` is synchronous in Blood 0.0.22 and ignores `timeout_ms` while blocked.
+pub fn probe_dns(host: str, expected: Option<str>, timeout_ms: i64) -> CheckResult needs { std.sys.Dns, std.sys.Clock } {
+    let checked_at = now_unix_s()
+    let started_ns = std.sys.Clock.now()
+    let answers = match resolve_ips(host) {
+        .Ok(list) => list,
+        .Err(msg) => return failed_at(checked_at, elapsed_ms(started_ns), .None, msg),
+    }
+    let spent = elapsed_ms(started_ns)
+    if timeout_ms > 0 && spent > timeout_ms {
+        return failed_at(checked_at, spent, .None, "Timeout after $timeout_ms ms")
+    }
+    if expected is .Some(raw_exp) {
+        let trimmed = std.text.trim(raw_exp)
+        if !trimmed.is_empty() {
+            let wanted: Option<std.sys.IpAddr> = try {
+                .Some(std.sys.IpAddr.parse(trimmed)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if wanted is .Some(ip) {
+                let matched = for i in 0..answers.len() {
+                    if answers[i] == ip {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    let shown = std.text.with_capacity(64)
+                    let limit = if answers.len() < 5 { answers.len() } else { 5 }
+                    for i in 0..limit {
+                        if i > 0 {
+                            shown.push(", ")
+                        }
+                        match answers[i] {
+                            .V4(v4) => shown.push(std.sys.Ipv4Addr.text(v4)),
+                            .V6(v6) => shown.push(std.sys.Ipv6Addr.text(v6)),
+                        }
+                    }
+                    return failed_at(checked_at, spent, .None, "Resolved to $shown, expected $trimmed")
+                }
+            }
+        }
+    }
+    passed_at(checked_at, spent, .None)
+}
+
+priv fn parse_ping_ms_number(line: str, start: u64) -> Option<u64> {
+    let len = line.len()
+    let cursor = start
+    let int_part: u64 = 0
+    let digits: u64 = 0
+    while cursor < len {
+        let b = line.byte(cursor)
+        if !std.text.is_ascii_digit(b) {
+            break
+        }
+        let d = (b - '0').to_u64()
+        let mul = std.u64.checked_mul(int_part, 10) catch {
+            std.Overflow { .. } => return .None,
+        }
+        int_part = std.u64.checked_add(mul, d) catch {
+            std.Overflow { .. } => return .None,
+        }
+        digits += 1
+        cursor += 1
+    }
+    let frac_us: u64 = 0
+    let scale: u64 = 100
+    if cursor < len && line.byte(cursor) == '.' {
+        cursor += 1
+        while cursor < len {
+            let b = line.byte(cursor)
+            if !std.text.is_ascii_digit(b) {
+                break
+            }
+            if scale > 0 {
+                frac_us = std.u64.saturating_add(frac_us, (b - '0').to_u64() * scale)
+                scale = scale / 10
+            }
+            digits += 1
+            cursor += 1
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    while cursor < len && (line.byte(cursor) == ' ' || line.byte(cursor) == '\t') {
+        cursor += 1
+    }
+    let rem_opt = std.text.get_view(line, cursor, len)
+    let .Some(rem) = rem_opt else {
+        return .None
+    }
+    if !rem.starts_with("ms") {
+        return .None
+    }
+    let whole_us = std.u64.checked_mul(int_part, 1000) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(std.u64.saturating_add(whole_us, frac_us))
+}
+
+/// Parses the round-trip time (in microseconds) from system `ping` output across locales
+/// (`time=12.3 ms`, `time<1ms`, `Zeit=14ms`, `tiempo=7ms`). Returns `None` without a `TTL=`
+/// reply line, or `.Some(.None)` for a reply line whose duration cannot be parsed.
+pub fn reply_time(out: str) -> Option<Option<u64>> {
+    let lines = std.text.split(out, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let lower = std.text.ascii_lower_str(line)
+        if !lower.contains("ttl=") {
+            continue
+        }
+        for j in 0..line.len() {
+            let b = line.byte(j)
+            if b == '=' || b == '<' {
+                if parse_ping_ms_number(line, j + 1) is .Some(us) {
+                    return .Some(.Some(us))
+                }
+            }
+        }
+        return .Some(.None)
+    }
+    .None
+}
+
+priv fn ip_text(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => std.sys.Ipv4Addr.text(v4),
+        .V6(v6) => std.sys.Ipv6Addr.text(v6),
+    }
+}
+
+/// Sends one ICMP echo via the system `ping` command.
+/// Note: Blood 0.0.22 has no unprivileged ICMP datagram socket API and `std.sys.Process` does
+/// not expose Windows `CREATE_NO_WINDOW`. Missing `ping` or permission errors return `ICMP_REFUSED`.
+pub fn probe_ping(host: str, timeout_ms: i64) -> CheckResult needs { std.sys.Dns, std.sys.Process, std.sys.Clock } {
+    let checked_at = now_unix_s()
+    let started_ns = std.sys.Clock.now()
+    let ips = match resolve_ips(host) {
+        .Ok(list) => list,
+        .Err(msg) => return failed_at(checked_at, elapsed_ms(started_ns), .None, msg),
+    }
+    let ip = ips[0]
+    let limit_ms: u64 = if timeout_ms < 1 { 1 } else { timeout_ms.to_u64() }
+    let spent_ms = elapsed_ms(started_ns).to_u64()
+    if spent_ms >= limit_ms {
+        return failed_at(checked_at, elapsed_ms(started_ns), .None, "Timeout after $timeout_ms ms")
+    }
+    let left_ms = limit_ms - spent_ms
+    let cmd = std.sys.command("ping")
+    if std.os.target() is .Windows {
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "-w")
+        std.sys.arg(mut cmd, std.text.show(left_ms))
+    } else {
+        let secs = (left_ms + 999) / 1000
+        let wait_s = if secs < 1 { 1 } else { secs }
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "-W")
+        std.sys.arg(mut cmd, std.text.show(wait_s))
+        if ip is .V6(_) {
+            std.sys.arg(mut cmd, "-6")
+        }
+    }
+    std.sys.arg(mut cmd, ip_text(ip))
+    let budget_ms = std.u64.saturating_add(left_ms, 1000)
+    std.sys.timeout(mut cmd, std.u64.saturating_mul(budget_ms, 1_000_000))
+
+    let ping_started_ns = std.sys.Clock.now()
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            return failed_at(checked_at, elapsed_ms(started_ns), .None, "No reply within $timeout_ms ms")
+        }
+        std.sys.IoError { .. } => {
+            return failed_at(checked_at, elapsed_ms(started_ns), .None, ICMP_REFUSED)
+        }
+    }
+    if reply_time(out.stdout) is .Some(parsed_rtt) {
+        let rtt_ms: i64 = match parsed_rtt {
+            .Some(us) => (us / 1000).to_i64(),
+            .None => elapsed_ms(ping_started_ns),
+        }
+        return passed_at(checked_at, rtt_ms, .None)
+    }
+    let stderr_lower = std.text.ascii_lower_str(out.stderr)
+    if stderr_lower.contains("permission") || stderr_lower.contains("not permitted") {
+        return failed_at(checked_at, elapsed_ms(started_ns), .None, ICMP_REFUSED)
+    }
+    failed_at(checked_at, elapsed_ms(started_ns), .None, "No reply within $timeout_ms ms")
+}
+
+/// Live `Prober` backed by `http.Client`, `std.sys.Net`, `std.sys.Dns`, `std.sys.Clock`, and
+/// `std.sys.Process`.
+pub layer Prober.Live: Prober needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+    fn run_job(job: Job) -> CheckResult {
+        if job.kind == "tcp" {
+            probe_tcp(job.target, job.timeout_ms)
+        } else if job.kind == "ping" {
+            probe_ping(job.target, job.timeout_ms)
+        } else if job.kind == "dns" {
+            probe_dns(job.target, job.expected_address, job.timeout_ms)
+        } else {
+            probe_http(job)
+        }
+    }
+}

@@ -1,0 +1,183 @@
+namespace arbo.server.changelog.store
+
+/// Raw SQL projection for a `changelog_entries` row.
+@derive(sql.Row)
+pub struct RawReleaseRow {
+    pub id: i64
+    pub version: str
+    pub released_on: str
+    pub title: str
+    pub sections: str
+}
+
+/// Raw SQL projection for a public changelog index row.
+@derive(sql.Row)
+pub struct RawHeadRow {
+    pub id: i64
+    pub version: str
+    pub title: str
+    pub released_on: str
+}
+
+/// Input parameters for inserting or updating a `changelog_entries` row.
+@derive(Eq, Show)
+pub struct WriteRow {
+    pub project_id: i64
+    pub version: str
+    pub released_on: str
+    pub title: str
+    pub sections_json: str
+    pub at: i64
+}
+
+priv fn search(q: str) -> str {
+    let lowered = std.text.lower(std.text.trim(q))
+    arbo.core.token.prefix_of(lowered, 100)
+}
+
+/// Lists one page of releases matching `q`, newest first unless `sort == "oldest"`.
+pub fn page(
+    project_id: i64,
+    q: str,
+    sort: str,
+    limit: i64,
+    offset: i64,
+) -> Vec<RawReleaseRow> needs { sql.Db } fails { sql.Error } {
+    let order = if sort == "oldest" {
+        "released_on ASC, id ASC"
+    } else {
+        "released_on DESC, id DESC"
+    }
+    let term = search(q)
+    sql"""
+        SELECT id, version, released_on, title, sections
+        FROM changelog_entries
+        WHERE project_id = $project_id
+          AND ($term = '' OR instr(lower(version), $term) > 0 OR instr(lower(title), $term) > 0)
+        ORDER BY ${sql.unsafe_raw(order)}
+        LIMIT $limit OFFSET $offset
+    """.query_as<RawReleaseRow>()?
+}
+
+/// Counts releases in `project_id` matching `q`.
+pub fn count(project_id: i64, q: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let term = search(q)
+    sql"""
+        SELECT count(*)
+        FROM changelog_entries
+        WHERE project_id = $project_id
+          AND ($term = '' OR instr(lower(version), $term) > 0 OR instr(lower(title), $term) > 0)
+    """.scalar<i64>()?
+}
+
+/// Finds the id of the project's release with `version` inside `tx`.
+pub fn find_version_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    version: str,
+) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"""
+        SELECT id FROM changelog_entries WHERE project_id = $project_id AND version = $version
+    """)?
+}
+
+/// Inserts a new release row and returns its id.
+pub fn insert_tx(mut tx: sql.Tx, row: WriteRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let version = row.version
+    let released_on = row.released_on
+    let title = row.title
+    let sections_json = row.sections_json
+    let at = row.at
+    tx.scalar<i64>(sql"""
+        INSERT INTO changelog_entries (project_id, version, released_on, title, sections, created_at, updated_at)
+        VALUES ($project_id, $version, $released_on, $title, $sections_json, $at, $at)
+        RETURNING id
+    """)?
+}
+
+/// Updates release `id` scoped to `project_id`; returns `false` if no row matched.
+pub fn update_tx(mut tx: sql.Tx, id: i64, row: WriteRow) -> bool needs { sql.Db } fails { sql.Error } {
+    let project_id = row.project_id
+    let version = row.version
+    let released_on = row.released_on
+    let title = row.title
+    let sections_json = row.sections_json
+    let at = row.at
+    let changed = tx.exec(sql"""
+        UPDATE changelog_entries
+        SET version = $version, released_on = $released_on, title = $title, sections = $sections_json, updated_at = $at
+        WHERE id = $id AND project_id = $project_id
+    """)?
+    changed > 0
+}
+
+/// Deletes release `id` scoped to `project_id`.
+pub fn delete_tx(mut tx: sql.Tx, project_id: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        DELETE FROM changelog_entries WHERE id = $id AND project_id = $project_id
+    """)?
+}
+
+/// Public index page matching `q`, strictly older than `(before_day, before_id)`, newest first.
+pub fn index(
+    project_id: i64,
+    q: str,
+    before_day: str,
+    before_id: i64,
+    limit: i64,
+) -> Vec<RawHeadRow> needs { sql.Db } fails { sql.Error } {
+    let term = search(q)
+    sql"""
+        SELECT id, version, title, released_on
+        FROM changelog_entries
+        WHERE project_id = $project_id
+          AND ($term = '' OR instr(lower(version), $term) > 0 OR instr(lower(title), $term) > 0)
+          AND (released_on < $before_day OR (released_on = $before_day AND id < $before_id))
+        ORDER BY released_on DESC, id DESC
+        LIMIT $limit
+    """.query_as<RawHeadRow>()?
+}
+
+/// Reads one release in `project_id` by exact `version`.
+pub fn by_version(project_id: i64, version: str) -> Option<RawReleaseRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, version, released_on, title, sections
+        FROM changelog_entries
+        WHERE project_id = $project_id AND version = $version
+    """.query_opt<RawReleaseRow>()?
+}
+
+/// Reads the newest release in `project_id`.
+pub fn newest(project_id: i64) -> Option<RawReleaseRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, version, released_on, title, sections
+        FROM changelog_entries
+        WHERE project_id = $project_id
+        ORDER BY released_on DESC, id DESC
+        LIMIT 1
+    """.query_opt<RawReleaseRow>()?
+}
+
+/// Reads the immediately newer and older releases adjacent to `(released_on, id)`.
+pub fn neighbours(
+    project_id: i64,
+    released_on: str,
+    id: i64,
+) -> (Option<RawHeadRow>, Option<RawHeadRow>) needs { sql.Db } fails { sql.Error } {
+    let newer = sql"""
+        SELECT id, version, title, released_on
+        FROM changelog_entries
+        WHERE project_id = $project_id
+          AND (released_on > $released_on OR (released_on = $released_on AND id > $id))
+        ORDER BY released_on ASC, id ASC
+        LIMIT 1
+    """.query_opt<RawHeadRow>()?
+    let older_list = index(project_id, "", released_on, id, 1)?
+    let older: Option<RawHeadRow> = if older_list.is_empty() {
+        .None
+    } else {
+        .Some(older_list[0].clone())
+    }
+    (newer, older)
+}

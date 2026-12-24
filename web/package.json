@@ -1,0 +1,32 @@
+{
+  "name": "@arbo/web",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "css": "bunx @tailwindcss/cli -i src/index.css -o src/globals.css --minify",
+    "build": "bun run css && bun run build.ts",
+    "type-check": "bun check",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "2.1.10",
+    "@radix-ui/react-slot": "^1.2.4",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "radix-ui": "^1.7.0",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-router-dom": "^7.18.7",
+    "sonner": "^2.0.7",
+    "tailwind-merge": "^3.7.1",
+    "tw-animate-css": "^1.4.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
+    "@types/bun": "latest",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "tailwindcss": "^4.3.5"
+  }
+}

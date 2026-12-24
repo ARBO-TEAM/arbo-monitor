@@ -1,0 +1,236 @@
+namespace arbo.server.status.uptime
+
+priv const SECS_PER_DAY: i64 = 86_400
+
+/// Three-month window ending with the month of `to`, clamped to the current month and `floor`.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub starts: [i64; 3]
+    pub end: i64
+    pub prev_to: Option<i64>
+    pub next_to: Option<i64>
+}
+
+/// Computes a 3-month window ending at `to` (never past `now`), with navigation cursors bounded by `floor`.
+pub fn window(to: Option<i64>, now: i64, off: i64, floor: i64) -> Window {
+    let current = arbo.core.time.month_start_at(now, off)
+    let raw_last = arbo.core.time.month_start_at(to ?? now, off)
+    let last = if raw_last < current { raw_last } else { current }
+    let mid = arbo.core.time.prev_month_at(last, off)
+    let first = arbo.core.time.prev_month_at(mid, off)
+    let a1 = arbo.core.time.next_month_at(last, off)
+    let a2 = arbo.core.time.next_month_at(a1, off)
+    let ahead = arbo.core.time.next_month_at(a2, off)
+    let floor_month = arbo.core.time.month_start_at(floor, off)
+    let prev_to: Option<i64> = if first > floor_month {
+        .Some(arbo.core.time.prev_month_at(first, off))
+    } else {
+        .None
+    }
+    let next_to: Option<i64> = if last < current {
+        .Some(if ahead < current { ahead } else { current })
+    } else {
+        .None
+    }
+    Window {
+        starts: [first, mid, last],
+        end: a1,
+        prev_to,
+        next_to,
+    }
+}
+
+/// One month bucket in the public incidents tab (SEC-21: uses `IncidentView` without id or cause).
+@derive(Eq, Show, std.Json)
+pub struct Month {
+    pub month: str
+    pub incidents: Vec<arbo.server.status.IncidentView>
+    pub more: Option<str>
+}
+
+/// Three months of public incidents, newest month first.
+@derive(Eq, Show, std.Json)
+pub struct Months {
+    pub project: arbo.server.status.ProjectRef
+    pub months: Vec<Month>
+    pub prev_to: Option<i64>
+    pub next_to: Option<i64>
+}
+
+/// Loads three months of public incidents newest-first; `None` if missing or Incidents tab is off.
+pub fn by_month(slug: str, to: Option<i64>, now: i64) -> Option<Months> needs { sql.Db } fails { sql.Error } {
+    let .Some(it) = arbo.server.status.load_items(slug, 1, now)? else {
+        return .None
+    }
+    if !it.project.pages.incidents {
+        return .None
+    }
+    let w = window(to, now, it.off, it.project.created_at)
+    let ends: [i64; 3] = [w.starts[1], w.starts[2], w.end]
+    let months: Vec<Month> = Vec.with_capacity(3)
+    for step in 0..3u64 {
+        let idx = 2u64 - step
+        let start = w.starts[idx]
+        let end = ends[idx]
+        let list = arbo.server.status.load_incidents(
+            it,
+            .Between { from: start, to: end },
+            arbo.core.caps.PUBLIC_HISTORY_PAGE,
+        )?
+        let more: Option<str> = if list.len().to_i64() == arbo.core.caps.PUBLIC_HISTORY_PAGE {
+            .Some("$end.0")
+        } else {
+            .None
+        }
+        months.push(Month {
+            month: arbo.core.time.month_at(start, it.off),
+            incidents: arbo.server.status.to_incident_views(list.view_of()),
+            more,
+        })
+    }
+    .Some(Months {
+        project: arbo.server.status.ProjectRef {
+            name: it.project.name.clone(),
+            slug: it.project.slug.clone(),
+        },
+        months,
+        prev_to: w.prev_to,
+        next_to: w.next_to,
+    })
+}
+
+/// Public system picker entry for the uptime calendar page.
+@derive(Eq, Show, std.Json)
+pub struct System {
+    pub kind: str
+    pub id: i64
+    pub name: str
+}
+
+/// One month of daily uptime entries in the calendar view.
+@derive(Show, std.Json)
+pub struct CalendarMonth {
+    pub month: str
+    pub uptime: Option<f64>
+    pub days: Vec<arbo.server.status.Day>
+}
+
+/// Three-month uptime calendar payload for one public system, oldest month first.
+@derive(Show, std.Json)
+pub struct Calendar {
+    pub project: arbo.server.status.ProjectRef
+    pub systems: Vec<System>
+    pub system: Option<System>
+    pub months: Vec<CalendarMonth>
+    pub prev_to: Option<i64>
+    pub next_to: Option<i64>
+}
+
+priv fn to_system(item: arbo.server.checks.PublicItem) -> System {
+    System {
+        kind: arbo.server.incidents.source_kind_str(item.kind),
+        id: item.id,
+        name: item.name.clone(),
+    }
+}
+
+priv fn pick_item(
+    public: [arbo.server.checks.PublicItem],
+    pick: Option<(arbo.core.incidents.SourceKind, i64)>,
+) -> Result<Option<arbo.server.checks.PublicItem>, ()> {
+    match pick {
+        .Some(target) => {
+            for i in 0..public.len() {
+                if public[i].kind == target.0 && public[i].id == target.1 {
+                    return .Ok(.Some(public[i].clone()))
+                }
+            }
+            .Err(())
+        }
+        .None => {
+            if public.is_empty() {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(public[0].clone()))
+            }
+        }
+    }
+}
+
+/// Loads three months of daily uptime for one public system; `None` if missing or `pick` is not public.
+pub fn calendar(
+    slug: str,
+    pick: Option<(arbo.core.incidents.SourceKind, i64)>,
+    to: Option<i64>,
+    now: i64,
+) -> Option<Calendar> needs { sql.Db } fails { sql.Error } {
+    let .Some(project) = arbo.server.projects.find_public(slug)? else {
+        return .None
+    }
+    let public = arbo.server.checks.public_items(project.id)?
+    let .Ok(chosen_opt) = pick_item(public.view_of(), pick) else {
+        return .None
+    }
+    let systems: Vec<System> = Vec.with_capacity(public.len())
+    for i in 0..public.len() {
+        systems.push(to_system(public[i]))
+    }
+    let proj_ref = arbo.server.status.ProjectRef {
+        name: project.name.clone(),
+        slug: project.slug.clone(),
+    }
+    let .Some(item) = chosen_opt else {
+        return .Some(Calendar {
+            project: proj_ref,
+            systems,
+            system: .None,
+            months: [],
+            prev_to: .None,
+            next_to: .None,
+        })
+    }
+    let off = arbo.server.settings.utc_offset()?
+    let w = window(to, now, off, item.created_at)
+    let spans = arbo.server.incidents.history_spans(
+        arbo.server.incidents.ItemRef { kind: item.kind, id: item.id },
+        w.starts[0],
+        w.end,
+        now,
+    )?
+    let ends: [i64; 3] = [w.starts[1], w.starts[2], w.end]
+    let months: Vec<CalendarMonth> = Vec.with_capacity(3)
+    for i in 0..3u64 {
+        let start = w.starts[i]
+        let end = ends[i]
+        let span_s = std.i64.saturating_sub(end, start)
+        let n: u64 = if span_s > 0 { (span_s / SECS_PER_DAY).to_u64() } else { 0 }
+        let (days, down) = arbo.server.status.day_list(spans.view_of(), start, n, item.created_at, now, off)
+        let has_data = for j in 0..days.len() {
+            if days[j].uptime is .Some(_) {
+                break true
+            }
+        } else {
+            false
+        }
+        let month_uptime: Option<f64> = if has_data {
+            let lo = if start > item.created_at { start } else { item.created_at }
+            let hi = if end < now { end } else { now }
+            arbo.server.status.uptime(down, lo, hi)
+        } else {
+            .None
+        }
+        months.push(CalendarMonth {
+            month: arbo.core.time.month_at(start, off),
+            uptime: month_uptime,
+            days,
+        })
+    }
+    .Some(Calendar {
+        project: proj_ref,
+        systems,
+        system: .Some(to_system(item)),
+        months,
+        prev_to: w.prev_to,
+        next_to: w.next_to,
+    })
+}

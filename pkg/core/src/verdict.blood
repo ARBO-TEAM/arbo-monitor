@@ -1,0 +1,84 @@
+namespace arbo.core.verdict
+
+/// Display name used in pages and failure causes for the local server.
+pub const THIS_SERVER: str = "This server"
+
+/// Newest check observation recorded for one place.
+@derive(Eq, Show)
+pub struct CheckSample {
+    pub checked_at: i64
+    pub ok: bool
+    pub error: Option<str> = .None
+}
+
+/// One place a monitor checks from, together with its newest observation if any.
+@derive(Eq, Show)
+pub struct PlaceResult {
+    pub name: str
+    pub newest: Option<CheckSample> = .None
+}
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Passed
+    Failed { cause: str }
+}
+
+priv fn error_text(err: Option<str>) -> str {
+    if err is .Some(msg) {
+        msg.clone()
+    } else {
+        "Check failed"
+    }
+}
+
+/// Decides what a check from this server means given every assigned place's newest result.
+/// A result is fresh when `checked_at >= now - (2 * interval_s + 30)`.
+/// Fails when at least `min(max(quorum, 1), fresh)` fresh places failed and at least one did.
+pub fn judge(places: [PlaceResult], interval_s: i64, quorum: i64, now: i64) -> Verdict {
+    let oldest = now - (2 * interval_s + 30)
+    let fresh: u64 = 0
+    let failing: Vec<u64> = []
+
+    for i in 0..places.len() {
+        if places[i].newest is .Some(sample) && sample.checked_at >= oldest {
+            fresh += 1
+            if !sample.ok {
+                failing.push(i)
+            }
+        }
+    }
+
+    let q = if quorum < 1 { 1 } else { quorum }
+    let fresh_i64 = fresh.to_i64()
+    let needed = if q < fresh_i64 { q } else { fresh_i64 }
+
+    if failing.is_empty() || failing.len().to_i64() < needed {
+        return .Passed
+    }
+
+    if places.len() == 1 {
+        let idx = failing[0]
+        if places[idx].newest is .Some(sample) {
+            return .Failed { cause: error_text(sample.error) }
+        }
+        return .Failed { cause: "Check failed" }
+    }
+
+    let cause = "${failing.len()} of $fresh places failed: "
+    for k in 0..failing.len() {
+        if k > 0 {
+            cause.push("; ")
+        }
+        let idx = failing[k]
+        cause.push(places[idx].name)
+        cause.push(": ")
+        if places[idx].newest is .Some(sample) {
+            cause.push(error_text(sample.error))
+        } else {
+            cause.push("Check failed")
+        }
+    }
+
+    .Failed { cause }
+}

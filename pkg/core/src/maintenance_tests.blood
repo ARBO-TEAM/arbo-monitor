@@ -1,0 +1,56 @@
+namespace arbo.core.maintenance
+
+@budget(max_heap_allocs: 0)
+priv fn state_zero_alloc(starts_at: i64, ends_at: i64, now: i64) -> State {
+    state(starts_at, ends_at, now)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn covers_zero_alloc(starts_at: i64, ends_at: i64, at: i64) -> bool {
+    covers_window(starts_at, ends_at, at)
+}
+
+test "window state follows half-open interval boundaries with zero allocs" {
+    assert state_zero_alloc(100, 200, 99) == .Scheduled
+    assert state_zero_alloc(100, 200, 100) == .Active
+    assert state_zero_alloc(100, 200, 199) == .Active
+    assert state_zero_alloc(100, 200, 200) == .Ended
+    assert state_zero_alloc(100, 200, 500) == .Ended
+
+    assert !covers_zero_alloc(100, 200, 99)
+    assert covers_zero_alloc(100, 200, 100)
+    assert covers_zero_alloc(100, 200, 199)
+    assert !covers_zero_alloc(100, 200, 200)
+    assert !covers_zero_alloc(200, 200, 200)
+    assert !covers_zero_alloc(300, 200, 250)
+}
+
+test "state parses and formats wire names" {
+    assert State.parse("scheduled") == .Some(.Scheduled)
+    assert State.parse(" active \r\n") == .Some(.Active)
+    assert State.parse("ended") == .Some(.Ended)
+    assert State.parse("ACTIVE") == .None
+    assert State.parse("") == .None
+    assert State.parse("running") == .None
+
+    assert State.as_str(.Scheduled) == "scheduled"
+    assert State.as_str(.Active) == "active"
+    assert State.as_str(.Ended) == "ended"
+}
+
+test "action permissions match lifecycle states" {
+    assert can_edit_all(.Scheduled)
+    assert !can_edit_active(.Scheduled)
+    assert can_delete(.Scheduled)
+    assert !can_end_now(.Scheduled)
+
+    assert !can_edit_all(.Active)
+    assert can_edit_active(.Active)
+    assert !can_delete(.Active)
+    assert can_end_now(.Active)
+
+    assert !can_edit_all(.Ended)
+    assert !can_edit_active(.Ended)
+    assert !can_delete(.Ended)
+    assert !can_end_now(.Ended)
+}

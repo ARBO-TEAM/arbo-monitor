@@ -1,0 +1,702 @@
+namespace arbo.server.checks
+
+priv fn next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(900)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(next_seed(state), n)
+    }
+}
+
+priv fn repeat_str(count: u64, unit: str) -> str {
+    let out = std.text.with_capacity(count * unit.len())
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn push_der_len(mut out: Vec<u8>, len: u64) {
+    if len < 0x80 {
+        out.push(len.to_u8())
+    } else if len <= 0xff {
+        out.push(0x81)
+        out.push(len.to_u8())
+    } else {
+        out.push(0x82)
+        out.push(((len >> 8) & 0xff).to_u8())
+        out.push((len & 0xff).to_u8())
+    }
+}
+
+priv fn der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(body.len() + 4)
+    out.push(tag)
+    push_der_len(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+priv fn make_test_cert_der(not_after_tag: u8, not_after_bytes: [u8]) -> Vec<u8> {
+    let version = der_tlv(0xa0, der_tlv(0x02, [0x02]).view_of())
+    let serial = der_tlv(0x02, [0x01])
+    let sig_alg = der_tlv(0x30, [0x05, 0x00])
+    let issuer = der_tlv(0x30, [])
+    let not_before = der_tlv(0x17, std.bytes.of_str("260101000000Z").view_of())
+    let not_after = der_tlv(not_after_tag, not_after_bytes)
+    let val_body: Vec<u8> = []
+    val_body.push_bytes(not_before.view_of())
+    val_body.push_bytes(not_after.view_of())
+    let validity = der_tlv(0x30, val_body.view_of())
+    let tbs_body: Vec<u8> = []
+    tbs_body.push_bytes(version.view_of())
+    tbs_body.push_bytes(serial.view_of())
+    tbs_body.push_bytes(sig_alg.view_of())
+    tbs_body.push_bytes(issuer.view_of())
+    tbs_body.push_bytes(validity.view_of())
+    let tbs = der_tlv(0x30, tbs_body.view_of())
+    der_tlv(0x30, tbs.view_of())
+}
+
+priv fn eval_cause(chunks: [Vec<u8>]) -> Option<str> {
+    let c = arbo.server.checks.cause.Cause.new()
+    for i in 0..chunks.len() {
+        c.push(chunks[i].view_of())
+    }
+    c.finish()
+}
+
+priv fn make_monitor_input(name: str, url: str) -> arbo.server.checks.input.MonitorInput {
+    let m = arbo.server.checks.input.MonitorInput.defaults()
+    m.name = name.clone()
+    m.url = url.clone()
+    m
+}
+
+priv fn make_hb_input(name: str) -> arbo.server.checks.input.HeartbeatInput {
+    let h = arbo.server.checks.input.HeartbeatInput.defaults()
+    h.name = name.clone()
+    h
+}
+
+priv fn make_project(owner: arbo.server.accounts.User, name: str) -> arbo.server.projects.Project needs { sql.Db, std.sys.Random } fails { sql.Error, arbo.server.projects.Error } {
+    arbo.server.projects.create(
+        owner,
+        arbo.server.projects.ProjectInput {
+            name: name.clone(),
+            owner_email: "",
+            description: "",
+            homepage_url: "https://example.test",
+            icon: "",
+        },
+        1000,
+    )?
+}
+
+priv fn make_app_state() -> arbo.server.state.AppState {
+    let cfg = arbo.core.config.Config {
+        env: .Test,
+        bind_host: "127.0.0.1",
+        bind_port: 0,
+        base_url: "http://127.0.0.1:8080",
+        db_path: ":memory:",
+        backup_dir: .None,
+        backup_keep: 14,
+        smtp_url: .None,
+        mail_from: "ARBO <arbo@localhost>",
+        ping_url: .None,
+        telegram_api: arbo.core.config.DEFAULT_TELEGRAM_API,
+        trust_proxy: false,
+        digest_utc_hour: 1,
+        reset_token: .None,
+        log_filter: "info",
+        log_json: false,
+    }
+    let key = std.crypto.SipKey.from_bytes([1u8; 16])
+    arbo.server.state.AppState.new(cfg, key)
+}
+
+test "cause cuts at 1 KiB on UTF-8 boundary, skips split whitespace, and handles invalid bytes" {
+    assert eval_cause([std.bytes.of_str("disk full")]) == .Some("disk full")
+
+    let two_byte = repeat_str(1023, "x")
+    two_byte.push("\u{00e9}")
+    let got_two = eval_cause([std.bytes.of_str(two_byte)])
+    assert got_two is .Some(s) && s.len() == 1023
+
+    let huge: Vec<u8> = Vec.with_capacity_u8(5000)
+    for _ in 0..5000 {
+        huge.push('y')
+    }
+    let c_full = arbo.server.checks.cause.Cause.new()
+    c_full.push(huge.view_of())
+    assert c_full.is_full()
+    let got_huge = c_full.finish()
+    assert got_huge is .Some(s) && s.len() == 1024
+
+    let four_byte = repeat_str(1021, "x")
+    four_byte.push("\u{1f525}")
+    assert eval_cause([std.bytes.of_str(four_byte)]) == .Some(repeat_str(1021, "x"))
+
+    let blank: Vec<u8> = Vec.with_capacity_u8(1100)
+    for _ in 0..1100 {
+        blank.push('\n')
+    }
+    assert eval_cause([blank, std.bytes.of_str("Error: x")]) == .Some("Error: x")
+    assert eval_cause([std.bytes.of_str("  \n ")]) == .None
+
+    let unicode = "\u{00a0}\u{2003}\u{000b}Error: y"
+    assert eval_cause([std.bytes.of_str(unicode)]) == .Some("Error: y")
+
+    let wide = repeat_str(600, "\u{2003}")
+    wide.push("Error: db down")
+    let wide_bytes = std.bytes.of_str(wide)
+    let head: Vec<u8> = []
+    head.push_bytes(wide_bytes.view_of()[0..1000])
+    let tail: Vec<u8> = []
+    tail.push_bytes(wide_bytes.view_of()[1000..wide_bytes.len()])
+    assert eval_cause([head, tail]) == .Some("Error: db down")
+
+    let invalid: Vec<u8> = ['\n', 0xff, 'a', 'b']
+    assert eval_cause([invalid]) == .Some("\u{fffd}ab")
+}
+
+test "cert parses minimal DER UTCTime and GeneralizedTime and checks warning_due edges" {
+    let utc_der = make_test_cert_der(
+        arbo.server.checks.cert.TAG_UTC_TIME,
+        std.bytes.of_str("261120043048Z").view_of(),
+    )
+    assert arbo.server.checks.cert.not_after(utc_der.view_of()) == .Some(1_795_149_048)
+
+    let gen_der = make_test_cert_der(
+        arbo.server.checks.cert.TAG_GENERALIZED_TIME,
+        std.bytes.of_str("20590829043048Z").view_of(),
+    )
+    assert arbo.server.checks.cert.not_after(gen_der.view_of()) == .Some(2_829_357_048)
+
+    assert arbo.server.checks.cert.not_after([]) == .None
+    assert arbo.server.checks.cert.not_after(utc_der.view_of()[0..12]) == .None
+    assert arbo.server.checks.cert.not_after([0x30, 0x84, 0xff, 0xff, 0xff, 0xff]) == .None
+
+    assert arbo.server.checks.cert.parse_time(
+        arbo.server.checks.cert.TAG_UTC_TIME,
+        std.bytes.of_str("261320043048Z").view_of(),
+    ) == .None
+    assert arbo.server.checks.cert.parse_time(
+        arbo.server.checks.cert.TAG_UTC_TIME,
+        [0x32, 0x36, 0x31, 0x31, 0x32, 0x30, 0x30, 0x34, 0x33, 0x30, 0xc3, 0xa9, 0x5a],
+    ) == .None
+    assert arbo.server.checks.cert.parse_time(
+        arbo.server.checks.cert.TAG_GENERALIZED_TIME,
+        std.bytes.of_str("261120043048Z").view_of(),
+    ) == .None
+    assert arbo.server.checks.cert.parse_time(
+        arbo.server.checks.cert.TAG_UTC_TIME,
+        std.bytes.of_str("491231235959Z").view_of(),
+    ) == .Some(2_524_607_999)
+    assert arbo.server.checks.cert.parse_time(
+        arbo.server.checks.cert.TAG_UTC_TIME,
+        std.bytes.of_str("500101000000Z").view_of(),
+    ) == .Some(-631_152_000)
+
+    let day: i64 = 86_400
+    let expires = 100 * day
+    assert !arbo.server.checks.cert.warning_due(expires, 0, .None, .None)
+    assert !arbo.server.checks.cert.warning_due(expires, expires - 15 * day, .Some(14), .None)
+    assert arbo.server.checks.cert.warning_due(expires, expires - 14 * day, .Some(14), .None)
+    assert !arbo.server.checks.cert.warning_due(expires, expires - day, .Some(14), .Some(expires))
+    assert arbo.server.checks.cert.warning_due(expires, expires - day, .Some(14), .Some(expires - 90 * day))
+    assert arbo.server.checks.cert.warning_due(expires, expires + day, .Some(7), .None)
+}
+
+test "input validators check headers, status codes, redirects, targets, and form normalization" {
+    assert arbo.server.checks.input.PERIODS_S.len() == 12
+    assert arbo.server.checks.input.GRACES_S.len() == 9
+
+    let parsed = arbo.server.checks.input.parse_headers("Authorization: Bearer a:b\n\n  X-Env :  prod  \n")
+    assert parsed == .Ok([
+        arbo.server.checks.input.HeaderPair { name: "Authorization", value: "Bearer a:b" },
+        arbo.server.checks.input.HeaderPair { name: "X-Env", value: "prod" },
+    ])
+    assert arbo.server.checks.input.parse_headers("") == .Ok([])
+    assert arbo.server.checks.input.parse_headers("no colon here") is .Err(_)
+    assert arbo.server.checks.input.parse_headers("Host: example.com") == .Err("ARBO sets Host and Content-Length itself; remove them.")
+    assert arbo.server.checks.input.parse_headers("Content-Length: 5") == .Err("ARBO sets Host and Content-Length itself; remove them.")
+    assert arbo.server.checks.input.parse_headers("Bad Name: x") is .Err(_)
+    assert arbo.server.checks.input.parse_headers(repeat_str(21, "A: 1\n")) is .Err(_)
+    let big_hdr = "X-Big: "
+    big_hdr.push(repeat_str(4097, "a"))
+    assert arbo.server.checks.input.parse_headers(big_hdr) is .Err(_)
+
+    assert arbo.server.checks.input.status_matches("2xx", 200)
+    assert arbo.server.checks.input.status_matches("2xx", 299)
+    assert !arbo.server.checks.input.status_matches("2xx", 301)
+    assert arbo.server.checks.input.status_matches("200,204", 204)
+    assert !arbo.server.checks.input.status_matches("200,204", 201)
+    assert arbo.server.checks.input.status_matches("3xx", 302)
+
+    assert arbo.server.checks.input.valid_expected_status("2xx")
+    assert arbo.server.checks.input.valid_expected_status("200, 204,301")
+    assert !arbo.server.checks.input.valid_expected_status("")
+    assert !arbo.server.checks.input.valid_expected_status("6xx")
+    assert !arbo.server.checks.input.valid_expected_status("2x0")
+
+    assert arbo.server.checks.input.valid_host("api.example.com")
+    assert arbo.server.checks.input.valid_host("db_1.internal")
+    assert arbo.server.checks.input.valid_host("10.0.0.5")
+    assert arbo.server.checks.input.valid_host("2001:db8::1")
+    assert !arbo.server.checks.input.valid_host("")
+    assert !arbo.server.checks.input.valid_host("-bad.test")
+    assert !arbo.server.checks.input.valid_host(".bad.test")
+
+    assert arbo.server.checks.input.valid_tcp_target("db.internal:5432")
+    assert arbo.server.checks.input.valid_tcp_target("[2001:db8::1]:443")
+    assert !arbo.server.checks.input.valid_tcp_target("db.internal:0")
+    assert !arbo.server.checks.input.valid_tcp_target("db.internal:70000")
+    assert !arbo.server.checks.input.valid_tcp_target("db.internal:+80")
+
+    let http_a = http.parse_url("http://a.test/x")?
+    let http_a_y = http.parse_url("http://a.test/y")?
+    let https_a = http.parse_url("https://a.test/y")?
+    let https_a_443 = http.parse_url("https://a.test:443/y")?
+    let http_b = http.parse_url("http://b.test/y")?
+    let http_a_8080 = http.parse_url("http://a.test:8080/x")?
+    let http_a_8081 = http.parse_url("http://a.test:8081/y")?
+    assert arbo.server.checks.input.same_server(http_a, http_a_y)
+    assert arbo.server.checks.input.same_server(https_a, https_a_443)
+    assert arbo.server.checks.input.same_server(http_a, https_a)
+    assert !arbo.server.checks.input.same_server(https_a, http_a)
+    assert !arbo.server.checks.input.same_server(http_a, http_b)
+    assert !arbo.server.checks.input.same_server(http_a_8080, http_a_8081)
+    assert !arbo.server.checks.input.same_server(http_a_8080, https_a)
+    assert arbo.server.checks.input.same_host(http_a_8080, http_a_8080)
+    assert !arbo.server.checks.input.same_host(http_a_8080, http_a_8081)
+
+    let valid_mon = make_monitor_input("API", "https://api.example.test/health")
+    assert valid_mon.validate().is_empty()
+
+    let bad_mon = make_monitor_input("", "http://user:pass@example.test")
+    bad_mon.cert_warn_days = .Some(14)
+    bad_mon.method = "GET"
+    bad_mon.body = .Some("hello")
+    let errs = bad_mon.validate()
+    assert arbo.server.checks.input.field_error_for(errs.view_of(), "name") is .Some(_)
+    assert arbo.server.checks.input.field_error_for(errs.view_of(), "url") is .Some(_)
+    assert arbo.server.checks.input.field_error_for(errs.view_of(), "body") is .Some(_)
+    assert arbo.server.checks.input.field_error_for(errs.view_of(), "cert_warn_days") is .Some(_)
+
+    let tcp_dirty = make_monitor_input("DB", "  db.internal:5432  ")
+    tcp_dirty.kind = "tcp"
+    tcp_dirty.headers = "X-Key: secret"
+    tcp_dirty.keyword = .Some("ok")
+    tcp_dirty.expected_address = .Some("10.0.0.1")
+    tcp_dirty.auth_kind = "bearer"
+    tcp_dirty.auth_secret_id = .Some(7)
+    let tcp_clean = tcp_dirty.for_kind()
+    assert tcp_clean.url == "db.internal:5432"
+    assert tcp_clean.headers == ""
+    assert tcp_clean.keyword == .None
+    assert tcp_clean.expected_address == .None
+    assert tcp_clean.auth_kind == ""
+    assert tcp_clean.auth_secret_id == .None
+
+    let hb_ok = make_hb_input("Nightly backup")
+    assert hb_ok.validate().is_empty()
+    let hb_bad = make_hb_input("")
+    hb_bad.period_s = 123
+    hb_bad.grace_s = 45
+    hb_bad.severity = "info"
+    let hb_errs = hb_bad.validate()
+    assert hb_errs.len() == 4
+}
+
+test "ping reply_time parses Linux, Windows, and localized TTL lines" {
+    let linux = "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\n64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.3 ms\n"
+    assert arbo.server.checks.probe.reply_time(linux) == .Some(.Some(12_300))
+    assert arbo.server.checks.probe.reply_time("Reply from 10.0.0.5: bytes=32 time<1ms TTL=128") == .Some(.Some(1_000))
+    assert arbo.server.checks.probe.reply_time("Antwort von 10.0.0.5: Bytes=32 Zeit=14ms TTL=117") == .Some(.Some(14_000))
+    assert arbo.server.checks.probe.reply_time("Respuesta desde 10.0.0.5: bytes=32 tiempo=7ms TTL=64") == .Some(.Some(7_000))
+    assert arbo.server.checks.probe.reply_time("Reply from 10.0.0.1: Destination host unreachable.") == .None
+    assert arbo.server.checks.probe.reply_time("Request timed out.") == .None
+    assert arbo.server.checks.probe.reply_time("Reply from 10.0.0.5: TTL=64") == .Some(.None)
+}
+
+test "monitors CRUD, cap 100, foreign secret, offset range, pause, batch rollback, and pins cap 6" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = arbo.server.app.init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "correct-horse-1", 1000)?
+        let p1 = make_project(admin, "Alpha")?
+        let p2 = make_project(admin, "Beta")?
+
+        for _ in 0..200 {
+            let off = first_check_offset(30)
+            assert off >= 5 && off < 30
+        }
+
+        let s2 = arbo.server.projects.secrets.create(p2.id, "BETA_KEY", "beta-val", 1000)?
+        let foreign = make_monitor_input("Bad", "https://api.example.test")
+        foreign.auth_kind = "bearer"
+        foreign.auth_secret_id = .Some(s2)
+        assert create_monitor(p1.id, foreign, 1000)? == .ForeignSecret
+
+        let m_in = make_monitor_input("API", "https://api.example.test")
+        let .Done { id: m1 } = create_monitor(p1.id, m_in, 1000)? else {
+            assert false
+            return
+        }
+        let found = find_monitor(p1.id, m1)?
+        assert found is .Some(m) && m.name == "API" && m.next_check_at >= 1005 && m.next_check_at < 1060
+
+        let upd = make_monitor_input("API v2", "https://api.example.test/v2")
+        upd.interval_s = 180
+        assert update_monitor(p1.id, m1, upd, 2000)? == .Done { id: m1 }
+        let updated = find_monitor(p1.id, m1)?
+        assert updated is .Some(m) && m.name == "API v2" && m.interval_s == 180 && m.next_check_at >= 2005
+
+        assert set_paused(p1.id, .Monitor, m1, true, 3000)?
+        assert paused_keys(p1.id)? == [(.Monitor, m1)]
+        assert set_paused(p1.id, .Monitor, m1, false, 3100)?
+        assert paused_keys(p1.id)?.is_empty()
+        let resumed = find_monitor(p1.id, m1)?
+        assert resumed is .Some(m) && m.paused_at == .None && m.next_check_at == 3100
+
+        // Unknown id in batch rolls back pause on valid sibling.
+        let batch_err: Result<u64, BatchError> = try {
+            .Ok(batch_apply(p1.id, .Monitor, [m1, 99999], .Pause, 4000, "http://localhost:7466")?)
+        } catch {
+            BatchError.Unknown => .Err(.Unknown),
+            BatchError.Empty => .Err(.Empty),
+            BatchError.TooMany { max } => .Err(.TooMany { max }),
+            err => fail err,
+        }
+        assert batch_err == .Err(.Unknown)
+        let after_rollback = find_monitor(p1.id, m1)?
+        assert after_rollback is .Some(m) && m.paused_at == .None
+
+        // Fill p1 up to 100 monitors and check cap rejection.
+        let created_ids: Vec<i64> = [m1]
+        for idx in 1..100 {
+            let mi = make_monitor_input("M$idx", "https://m$idx.example.test")
+            let .Done { id } = create_monitor(p1.id, mi, 1000)? else {
+                assert false
+                return
+            }
+            created_ids.push(id)
+        }
+        assert create_monitor(p1.id, make_monitor_input("Overflow", "https://over.example.test"), 1000)? == .Full
+        assert counts(p1.id)?.0 == 100
+
+        // Pin cap is 6 per user per project; re-pinning an existing one succeeds.
+        for i in 0..6 {
+            pin_set(admin.id, p1.id, .Monitor, created_ids[i], "M$i", true, 1000 + i.to_i64())?
+        }
+        pin_set(admin.id, p1.id, .Monitor, created_ids[0], "M0", true, 1010)?
+        let seventh: Result<(), PinError> = try {
+            pin_set(admin.id, p1.id, .Monitor, created_ids[6], "M6", true, 1011)?
+            .Ok(())
+        } catch {
+            PinError.Full { noun, name } => .Err(.Full { noun, name }),
+            err => fail err,
+        }
+        assert seventh is .Err(.Full { .. })
+        assert pin_ids(.Some(admin.id), p1.id, .Monitor)?.len() == 6
+        assert pin_ids(.None, p1.id, .Monitor)?.is_empty()
+        pin_set(admin.id, p1.id, .Monitor, created_ids[0], "M0", false, 1012)?
+        assert pin_ids(.Some(admin.id), p1.id, .Monitor)?.len() == 5
+
+        assert delete_monitor(p1.id, m1, 1015, "http://localhost:7466")?
+        assert find_monitor(p1.id, m1)? == .None
+        assert counts(p1.id)?.0 == 99
+    }
+}
+
+test "heartbeats CRUD, cap 100, admit_ping buckets, record_ping deadline, and sweep_missed batch 50" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = arbo.server.app.init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "correct-horse-1", 1000)?
+        let p = make_project(admin, "Beats")?
+
+        let hb_in = make_hb_input("Backup")
+        hb_in.period_s = 60
+        hb_in.grace_s = 60
+        let .Some(hb_id) = create_heartbeat(p.id, hb_in, 1000)? else {
+            assert false
+            return
+        }
+        let .Some(hb) = find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        assert hb.deadline_at == .Some(1120)
+
+        let limiter = arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([7u8; 16]))
+        let unk = admit_ping(mut limiter, Ping { token: "nope", kind: .Ok, source_ip: .None }, 1010)?
+        assert unk is .UnknownToken
+
+        let ok1 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .Some("127.0.0.1") }, 1010)?
+        let .Admitted { admitted: adm_ok } = ok1 else {
+            assert false
+            return
+        }
+        let ok2 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1010)?
+        assert ok2 is .Limited { .. }
+
+        // Fail ping uses separate `pingfail:` bucket so it passes in the same second.
+        let fail1 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Fail, source_ip: .Some("127.0.0.1") }, 1010)?
+        let .Admitted { admitted: adm_fail } = fail1 else {
+            assert false
+            return
+        }
+        assert record_ping(adm_ok, .None, 1010, "http://localhost:7466")?
+        let .Some(after_ok) = find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        assert after_ok.last_ping_at == .Some(1010)
+        assert after_ok.deadline_at == .Some(1130)
+
+        // Fail ping leaves deadline untouched and shows up in last_pings.
+        assert record_ping(adm_fail, .Some("boom"), 1011, "http://localhost:7466")?
+        let .Some(after_fail) = find_heartbeat(p.id, hb_id)? else {
+            assert false
+            return
+        }
+        assert after_fail.deadline_at == .Some(1130)
+        let latest = last_pings(p.id)?
+        assert latest.get_cloned(hb_id) is .Some(lp) && !lp.ok && lp.cause == .Some("boom")
+
+        // Paused heartbeat keeps ping without altering last_ping_at's incident hook.
+        assert set_paused(p.id, .Heartbeat, hb_id, true, 1020)?
+        let ok3 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1025)?
+        let .Admitted { admitted: adm_paused } = ok3 else {
+            assert false
+            return
+        }
+        assert record_ping(adm_paused, .None, 1025, "http://localhost:7466")?
+        assert recent_pings(hb_id, .None, 1025)?.len() == 3
+
+        // Create 65 more overdue heartbeats (66 total, 1 paused -> 65 swept across 2 batches of 50).
+        for idx in 1..66 {
+            let hi = make_hb_input("Job$idx")
+            hi.period_s = 60
+            hi.grace_s = 0
+            assert create_heartbeat(p.id, hi, 1000)? is .Some(_)
+        }
+        assert sweep_missed(1200, "http://localhost:7466")? == 65
+        assert sweep_missed(1200, "http://localhost:7466")? == 0
+
+        // Fill remaining up to 100 and confirm cap rejection.
+        for idx in 66..100 {
+            assert create_heartbeat(p.id, make_hb_input("Job$idx"), 1000)? is .Some(_)
+        }
+        assert create_heartbeat(p.id, make_hb_input("Overflow"), 1000)? == .None
+        assert counts(p.id)?.1 == 100
+    }
+}
+
+test "slot_buckets_match_raw_rows at steps 900, 3600, and 86400" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = arbo.server.app.init_database()?
+        sql.sqlite.Sqlite.pragma_exec("foreign_keys = OFF")?
+        let from: i64 = 1_800_000_000 - (1_800_000_000 % 86_400)
+        sql.tx_write(|mut tx: sql.Tx| {
+            for i_u64 in 0..2000 {
+                let i = i_u64.to_i64()
+                let at = from + i * 43
+                let ok_i: i64 = if (i % 7) != 0 { 1 } else { 0 }
+                let latency: Option<i64> = if (i % 9) != 0 { .Some(20 + i % 300) } else { .None }
+                let location: Option<i64> = if (i % 11) == 0 { .Some(1) } else { .None }
+                let in_win: i64 = if (i % 13) == 0 { 1 } else { 0 }
+                let _ = tx.exec(sql"""
+                    INSERT INTO check_results (monitor_id, checked_at, ok, latency_ms, location_id, in_window)
+                    VALUES (1, $at, $ok_i, $latency, $location, $in_win)
+                """)?
+                let kind_str = if (i % 5) == 0 { "fail" } else { "ok" }
+                let p_win: i64 = if (i % 17) == 0 { 1 } else { 0 }
+                let _ = tx.exec(sql"""
+                    INSERT INTO pings (heartbeat_id, received_at, kind, in_window)
+                    VALUES (1, $at, $kind_str, $p_win)
+                """)?
+            }
+        })?
+
+        let steps: [(i64, i64); 3] = [(900, 96), (3_600, 24), (86_400, 1)]
+        for i in 0..steps.len() {
+            let (step, count) = steps[i]
+            let cs = arbo.server.checks.store.check_buckets_from_slots(1, from, step, count)?
+            let cr = arbo.server.checks.store.check_buckets_from_raw(1, from, step, count)?
+            assert !cs.is_empty()
+            assert cs == cr
+
+            let ps = arbo.server.checks.store.ping_buckets_from_slots(1, from, step, count)?
+            let pr = arbo.server.checks.store.ping_buckets_from_raw(1, from, step, count)?
+            assert !ps.is_empty()
+            assert ps == pr
+        }
+    }
+}
+
+test "Prober.Stub run_check reads secrets, handles SECRET_GONE, micro-batches commits, and updates due caches" {
+    let fallback = arbo.server.checks.probe.CheckResult {
+        checked_at: 5000,
+        ok: true,
+        status_code: .Some(200),
+        latency_ms: 42,
+        error: .None,
+        cert_expires_at: .Some(9_999_999),
+    }
+    let table = arbo.server.checks.probe.StubTable.new(fallback)
+
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory, arbo.server.checks.probe.Prober.Stub(table) } {
+        let _ = arbo.server.app.init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "correct-horse-1", 1000)?
+        let p1 = make_project(admin, "One")?
+        let p2 = make_project(admin, "Two")?
+        let state = make_app_state()
+        defer arbo.server.state.AppState.release(move state)
+
+        refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == std.i64.MAX
+        assert arbo.server.state.atomic_get_i64(state.next_heartbeat_at) == std.i64.MAX
+
+        let sid = arbo.server.projects.secrets.create(p1.id, "API_TOKEN", "s3cr3t-value", 1000)?
+        let auth_mon = make_monitor_input("Authed", "https://authed.example.test")
+        auth_mon.auth_kind = "bearer"
+        auth_mon.auth_secret_id = .Some(sid)
+        let .Done { id: m_auth } = create_monitor(p1.id, auth_mon, 1000)? else {
+            assert false
+            return
+        }
+        let .Done { id: m_plain } = create_monitor(p2.id, make_monitor_input("Plain", "https://plain.example.test"), 1000)? else {
+            assert false
+            return
+        }
+        let .Done { id: m_paused } = create_monitor(p2.id, make_monitor_input("Paused", "https://paused.example.test"), 1000)? else {
+            assert false
+            return
+        }
+        assert set_paused(p2.id, .Monitor, m_paused, true, 1000)?
+
+        let .Some(mon_auth) = find_monitor(p1.id, m_auth)? else {
+            assert false
+            return
+        }
+        let .Some(mon_plain) = find_monitor(p2.id, m_plain)? else {
+            assert false
+            return
+        }
+        let .Some(mon_paused) = find_monitor(p2.id, m_paused)? else {
+            assert false
+            return
+        }
+
+        // build_job resolves secret via value_of_tx.
+        let job = build_job(mon_auth)?
+        assert !job.secret_gone
+        assert job.auth is .Some(a) && a.secret == "s3cr3t-value"
+
+        let r_auth = run_check(mon_auth)?
+        let r_plain = run_check(mon_plain)?
+        let r_paused = run_check(mon_paused)?
+        assert r_auth.ok && r_auth.status_code == .Some(200)
+
+        // Micro-batch commits active rows in 1 tx and skips paused monitor.
+        let written = record_check_batch([
+            CheckCommit { monitor: mon_auth, result: r_auth },
+            CheckCommit { monitor: mon_plain, result: r_plain },
+            CheckCommit { monitor: mon_paused, result: r_paused },
+        ], "http://localhost:7466")?
+        assert written == 2
+        assert recent_checks(m_auth, .None, 10, 5000)?.len() == 1
+        assert recent_checks(m_plain, .None, 10, 5000)?.len() == 1
+        assert recent_checks(m_paused, .None, 10, 5000)?.len() == 0
+        let .Some(with_cert) = find_monitor(p1.id, m_auth)? else {
+            assert false
+            return
+        }
+        assert with_cert.cert_expires_at == .Some(9_999_999)
+
+        // Deleting the secret triggers ON DELETE SET NULL; run_check fails with SECRET_GONE.
+        let _ = sql.tx_write(|mut tx: sql.Tx| {
+            let _ = tx.exec(sql"DELETE FROM project_secrets WHERE id = $sid")?
+        })?
+        let .Some(mon_gone) = find_monitor(p1.id, m_auth)? else {
+            assert false
+            return
+        }
+        let r_gone = run_check(mon_gone)?
+        assert !r_gone.ok && r_gone.error == .Some(arbo.server.checks.probe.SECRET_GONE)
+
+        // Due cache reflects create, pause, resume, delete, and atomic CAS min bumps.
+        refresh_due_caches(state)?
+        let earliest_initial = arbo.server.state.atomic_get_i64(state.next_monitor_at)
+        assert earliest_initial >= 1005 && earliest_initial < 1060
+
+        bump_monitor_due(state, 900)
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == 900
+        bump_monitor_due(state, 1500)
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == 900
+
+        let .Some(hb_id) = create_heartbeat(p1.id, make_hb_input("HB"), 1000)? else {
+            assert false
+            return
+        }
+        refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_heartbeat_at) == 1000 + 86_400 + 1_800
+        bump_heartbeat_due(state, 5000)
+        assert arbo.server.state.atomic_get_i64(state.next_heartbeat_at) == 5000
+
+        // Pause both active monitors -> cache returns to i64.MAX; resume sets due to resume time.
+        assert set_paused(p1.id, .Monitor, m_auth, true, 1200)?
+        assert set_paused(p2.id, .Monitor, m_plain, true, 1200)?
+        refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == std.i64.MAX
+
+        assert set_paused(p1.id, .Monitor, m_auth, false, 1250)?
+        refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == 1250
+
+        assert delete_monitor(p1.id, m_auth, 1300, "http://localhost:7466")?
+        assert delete_heartbeat(p1.id, hb_id, 1300, "http://localhost:7466")?
+        refresh_due_caches(state)?
+        assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == std.i64.MAX
+        assert arbo.server.state.atomic_get_i64(state.next_heartbeat_at) == std.i64.MAX
+
+        // Fair-share due query without window CTEs interleaves projects.
+        let .Done { id: f1 } = create_monitor(p1.id, make_monitor_input("F1", "https://f1.test"), 100)? else {
+            assert false
+            return
+        }
+        let .Done { id: f2 } = create_monitor(p1.id, make_monitor_input("F2", "https://f2.test"), 100)? else {
+            assert false
+            return
+        }
+        let .Done { id: f3 } = create_monitor(p1.id, make_monitor_input("F3", "https://f3.test"), 100)? else {
+            assert false
+            return
+        }
+        let .Done { id: f4 } = create_monitor(p2.id, make_monitor_input("F4", "https://f4.test"), 100)? else {
+            assert false
+            return
+        }
+        let _ = sql.tx_write(|mut tx: sql.Tx| {
+            let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 10 WHERE id = $f1")?
+            let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 11 WHERE id = $f2")?
+            let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 12 WHERE id = $f3")?
+            let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 13 WHERE id = $f4")?
+        })?
+        assert arbo.server.checks.store.any_due(15)?
+        let picked = arbo.server.checks.store.due(15, 2)?
+        assert picked.len() == 2
+        assert picked[0].project_id == p1.id
+        assert picked[1].project_id == p2.id
+    }
+}

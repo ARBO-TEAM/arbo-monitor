@@ -1,0 +1,214 @@
+namespace arbo.server.reports.schedule
+
+/// Supported scheduled summary report cadences.
+@derive(Copy, Eq, Show)
+pub enum Cadence {
+    Weekly
+    Monthly
+}
+
+/// Wire name stored in `report_schedules.cadence`.
+pub fn Cadence.as_str(c: Cadence) -> str {
+    match c {
+        .Weekly => "weekly",
+        .Monthly => "monthly",
+    }
+}
+
+/// Parses `"weekly"` or `"monthly"`.
+pub fn Cadence.parse(raw: str) -> Option<Cadence> {
+    if raw == "weekly" {
+        .Some(.Weekly)
+    } else if raw == "monthly" {
+        .Some(.Monthly)
+    } else {
+        .None
+    }
+}
+
+/// Period that closed most recently before `now` in offset `off`.
+pub fn Cadence.closed(c: Cadence, now: i64, off: i64) -> arbo.server.reports.period.Range {
+    match c {
+        .Weekly => arbo.server.reports.period.last_week(now, off),
+        .Monthly => arbo.server.reports.period.last_month(now, off),
+    }
+}
+
+/// One schedule entry as returned to project settings.
+@derive(Eq, Show, std.Json)
+pub struct Schedule {
+    pub cadence: str
+    pub enabled: bool
+    pub emails: Vec<str>
+}
+
+priv fn join_lines(items: [str]) -> str {
+    let out = std.text.with_capacity(items.len() * 24)
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn find_saved(rows: [arbo.server.reports.store.ScheduleRow], cadence: str) -> Option<arbo.server.reports.store.ScheduleRow> {
+    for i in 0..rows.len() {
+        if rows[i].cadence == cadence {
+            return .Some(rows[i].clone())
+        }
+    }
+    .None
+}
+
+/// Lists both weekly and monthly schedules for `project_id` (unsaved cadences appear disabled).
+pub fn list(project_id: i64) -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    let saved = arbo.server.reports.store.schedules_of_project(project_id)?
+    let all_cadences: [Cadence; 2] = [.Weekly, .Monthly]
+    let out: Vec<Schedule> = Vec.with_capacity(2)
+    for i in 0..all_cadences.len() {
+        let cname = Cadence.as_str(all_cadences[i])
+        match find_saved(saved.view_of(), cname) {
+            .Some(row) => out.push(Schedule {
+                cadence: cname,
+                enabled: row.enabled == 1,
+                emails: arbo.server.notify.store.split_emails(row.emails),
+            }),
+            .None => out.push(Schedule {
+                cadence: cname,
+                enabled: false,
+                emails: [],
+            }),
+        }
+    }
+    out
+}
+
+/// Saves a project's weekly or monthly schedule.
+/// Enabling a previously disabled schedule marks the last already-closed period as sent so the
+/// first email goes out when the next period closes.
+pub fn save(
+    project_id: i64,
+    cadence: Cadence,
+    enabled: bool,
+    emails_raw: str,
+    now: i64,
+) -> Result<(), arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
+    let parsed: Vec<str> = match arbo.server.notify.cards.email_list(emails_raw) {
+        .Ok(list) => list,
+        .Err(.NoEmails) => if !enabled { [] } else { return .Err(.NoEmails) },
+        .Err(err) => return .Err(err),
+    }
+    let joined = join_lines(parsed.view_of())
+    let cname = Cadence.as_str(cadence)
+    sql.tx_write(|mut tx: sql.Tx| {
+        let raw_off = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'utc_offset_min'")?
+        let off: i64 = match raw_off {
+            .Some(text) => {
+                let parsed_off = std.num.parse_i64(text) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0i64,
+                }
+                if arbo.core.time.valid_offset(parsed_off) { parsed_off } else { 0i64 }
+            }
+            .None => 0i64,
+        }
+        let before = arbo.server.reports.store.schedule_one_tx(mut tx, project_id, cname)?
+        let was_on = match before {
+            .Some(r) => r.enabled == 1,
+            .None => false,
+        }
+        let last_sent: Option<str> = if enabled && !was_on {
+            .Some(arbo.core.time.day_at(Cadence.closed(cadence, now, off).from, off))
+        } else {
+            match before {
+                .Some(r) => r.last_sent,
+                .None => .None,
+            }
+        }
+        arbo.server.reports.store.schedule_save_tx(mut tx, project_id, cname, enabled, joined, last_sent)?
+    })?
+    .Ok(())
+}
+
+/// ISO `YYYY-MM-DD` strings sort lexicographically in chronological order.
+priv fn sent_already(last_sent: Option<str>, first_day: str) -> bool {
+    match last_sent {
+        .Some(d) => d >= first_day,
+        .None => false,
+    }
+}
+
+priv fn find_project(list: [arbo.server.projects.Project], id: i64) -> Option<arbo.server.projects.Project> {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn send_one(
+    base_url: str,
+    row: arbo.server.reports.store.ScheduleRow,
+    now: i64,
+    off: i64,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    let .Some(cadence) = Cadence.parse(row.cadence) else {
+        return 0
+    }
+    let range = Cadence.closed(cadence, now, off)
+    let first_day = arbo.core.time.day_at(range.from, off)
+    if sent_already(row.last_sent, first_day) {
+        return 0
+    }
+    let found = arbo.server.projects.by_ids([row.project_id])?
+    let .Some(project) = find_project(found.view_of(), row.project_id) else {
+        return 0
+    }
+    // Render the PDF outside the write transaction so the writer lock is never held while drawing.
+    let pdf_bytes = arbo.server.reports.summary_pdf(project, range, now, off)?
+    let pdf_name = arbo.server.reports.file_name(project.slug, range, off)
+    let pdf = arbo.server.outbox.Pdf { name: pdf_name, bytes: pdf_bytes }
+    let last_day = arbo.core.time.day_at(std.i64.saturating_sub(range.to, 1), off)
+    let word = Cadence.as_str(cadence)
+    let zone = arbo.core.time.zone(off)
+    let subject = "${project.name} $word report, $first_day to $last_day"
+    let body = "The $word report of ${project.name} is attached as a PDF. It covers $first_day to $last_day, with times in $zone.\n\nOpen the project: $base_url/projects/${project.slug}\n\nYou get this email because your address is on the project's $word report, under Settings, Reports. Ask the project's tech lead to remove it."
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let .Some(now_row) = arbo.server.reports.store.schedule_one_tx(mut tx, row.project_id, row.cadence)? else {
+            return 0
+        }
+        if now_row.enabled != 1 || sent_already(now_row.last_sent, first_day) {
+            return 0
+        }
+        arbo.server.reports.store.schedule_mark_sent_tx(mut tx, row.project_id, row.cadence, first_day)?
+        let to = arbo.server.notify.store.split_emails(now_row.emails)
+        for i in 0..to.len() {
+            arbo.server.outbox.queue_email_with_pdf_tx(mut tx, to[i], subject, body, pdf.clone(), now)?
+        }
+        to.len()
+    })?
+}
+
+/// Queues PDF report emails for every enabled schedule whose last closed period has not been sent.
+/// Idempotent within each period: `last_sent` advances inside the same write transaction that queues outbox rows.
+pub fn run_due(base_url: str, now: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let off = arbo.server.settings.utc_offset()?
+    let queued: u64 = 0
+    let after_pid: i64 = 0
+    let after_cad = ""
+    let cap = arbo.core.caps.JOB_BATCH
+    loop {
+        let batch = arbo.server.reports.store.schedules_on_after(after_pid, after_cad, cap)?
+        for i in 0..batch.len() {
+            queued = std.u64.saturating_add(queued, send_one(base_url, batch[i], now, off)?)
+        }
+        if batch.is_empty() || batch.len().to_i64() < cap {
+            break queued
+        }
+        let last = batch[batch.len() - 1]
+        after_pid = last.project_id
+        after_cad = last.cadence.clone()
+    }
+}

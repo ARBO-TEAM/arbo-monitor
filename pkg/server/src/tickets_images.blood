@@ -1,0 +1,270 @@
+namespace arbo.server.tickets.images
+
+/// How long an unattached uploaded image waits before orphan sweeping deletes it (1 hour).
+pub const PENDING_S: i64 = 3_600
+
+/// Image metadata listed on a ticket's detail page.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImageRow {
+    pub id: i64
+    pub width: i64
+    pub height: i64
+}
+
+/// Errors produced when adding an uploaded image.
+@derive(Eq, Show)
+pub enum ImageError {
+    Refused { message: str }
+    NotSaved { message: str }
+    DailyCap
+    Internal { message: str }
+}
+
+@derive(Copy, sql.Row)
+priv struct RawImageRow {
+    priv id: i64
+    priv width: i64
+    priv height: i64
+}
+
+@derive(sql.Row)
+priv struct RawFileRow {
+    priv key: str
+    priv place: str
+    priv mime: str
+}
+
+@derive(sql.Row)
+priv struct RawOrphanRow {
+    priv id: i64
+    priv key: str
+    priv place: str
+    priv mime: str
+}
+
+priv fn random_key(ext: str) -> str needs { std.sys.Random } fails { ImageError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Internal { message: "random entropy unavailable" },
+    }
+    if raw.len() != 16 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let arr: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    let tok = arbo.core.token.token_from_entropy(arr)
+    "${arbo.server.storage.IMAGES}/$tok.$ext"
+}
+
+priv fn has_room_tx(mut tx: sql.Tx, ref_id: i64, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let today = arbo.core.time.day_start(at)
+    let per_ticket = arbo.core.caps.IMAGES_PER_TICKET.to_i64()
+    let raw_ref = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'tickets_per_ref_per_day'")? ?? "5"
+    let raw_proj = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'tickets_per_project_per_day'")? ?? "100"
+    let ref_cap = std.num.parse_i64(raw_ref) catch { std.Malformed { .. } | std.Overflow { .. } => 5i64 }
+    let proj_cap = std.num.parse_i64(raw_proj) catch { std.Malformed { .. } | std.Overflow { .. } => 100i64 }
+    let max_ref = std.i64.saturating_mul(ref_cap, per_ticket)
+    let max_proj = std.i64.saturating_mul(proj_cap, per_ticket)
+    let used_ref = tx.scalar_opt<i64>(sql"""
+        SELECT count(*) FROM ticket_images WHERE ref_id = $ref_id AND created_at >= $today
+    """)? ?? 0
+    if used_ref >= max_ref {
+        return false
+    }
+    let used_proj = tx.scalar_opt<i64>(sql"""
+        SELECT count(*) FROM ticket_images i
+        JOIN ref_ids r ON r.id = i.ref_id
+        WHERE r.project_id = (SELECT project_id FROM ref_ids WHERE id = $ref_id)
+          AND i.created_at >= $today
+    """)? ?? 0
+    used_proj < max_proj
+}
+
+priv fn has_room(ref_id: i64, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let today = arbo.core.time.day_start(at)
+    let per_ticket = arbo.core.caps.IMAGES_PER_TICKET.to_i64()
+    let ref_cap = arbo.server.settings.get_or("tickets_per_ref_per_day", 5)
+    let proj_cap = arbo.server.settings.get_or("tickets_per_project_per_day", 100)
+    let max_ref = std.i64.saturating_mul(ref_cap, per_ticket)
+    let max_proj = std.i64.saturating_mul(proj_cap, per_ticket)
+    let used_ref = sql"""
+        SELECT count(*) FROM ticket_images WHERE ref_id = $ref_id AND created_at >= $today
+    """.scalar_opt<i64>()? ?? 0
+    if used_ref >= max_ref {
+        return false
+    }
+    let used_proj = sql"""
+        SELECT count(*) FROM ticket_images i
+        JOIN ref_ids r ON r.id = i.ref_id
+        WHERE r.project_id = (SELECT project_id FROM ref_ids WHERE id = $ref_id)
+          AND i.created_at >= $today
+    """.scalar_opt<i64>()? ?? 0
+    used_proj < max_proj
+}
+
+/// Verifies/strips one uploaded image, reserves its DB row first, writes it to `BlobStore`,
+/// and returns its `ticket_images.id`.
+pub fn add(
+    ref_id: Option<i64>,
+    data: [u8],
+    now: i64,
+) -> Result<i64, ImageError> needs { sql.Db, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
+    if ref_id is .Some(rid) {
+        if !has_room(rid, now)? {
+            return .Err(.DailyCap)
+        }
+    }
+    let picture = arbo.server.lossless.compress(data) catch {
+        err => return .Err(.Refused { message: err.message() }),
+    }
+    let key_res: Result<str, ImageError> = try { .Ok(random_key(picture.ext)?) } catch { e => .Err(e) }
+    let key = match key_res {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let storage_cfg = arbo.server.storage.saved()?
+    let place = arbo.server.storage.Settings.place(storage_cfg)
+    let place_str = arbo.server.storage.Place.as_str(place)
+    let mime = picture.mime.clone()
+    let width = picture.width.to_i64()
+    let height = picture.height.to_i64()
+
+    // Insert the row before writing the blob so a failed put is still reclaimed by `sweep`.
+    let inserted = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        if ref_id is .Some(rid) {
+            if !has_room_tx(mut tx, rid, now)? {
+                return .None
+            }
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO ticket_images (key, place, ref_id, mime, width, height, created_at)
+            VALUES ($key, $place_str, $ref_id, $mime, $width, $height, $now)
+        """)?
+        let id = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+        .Some(id)
+    })?
+    let .Some(id) = inserted else {
+        return .Err(.DailyCap)
+    }
+    let put_res: Result<(), arbo.server.storage.Error> = try {
+        arbo.server.storage.BlobStore.put(place, key, mime, picture.data)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match put_res {
+        .Ok(()) => .Ok(id),
+        .Err(e) => .Err(.NotSaved { message: e.message() }),
+    }
+}
+
+/// Attaches pending image rows to `ticket_id` inside the ticket's own write transaction.
+/// Returns `false` if any image id is missing, expired, already attached, or owned by another ref ID.
+pub fn attach_tx(
+    mut tx: sql.Tx,
+    ticket_id: i64,
+    ref_id: Option<i64>,
+    images: [i64],
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved_after = std.i64.saturating_sub(at, PENDING_S)
+    for i in 0..images.len() {
+        let id = images[i]
+        let updated = tx.exec(sql"""
+            UPDATE ticket_images
+            SET ticket_id = $ticket_id
+            WHERE id = $id
+              AND ticket_id IS NULL
+              AND created_at >= $saved_after
+              AND ref_id IS $ref_id
+        """)?
+        if updated != 1 {
+            return false
+        }
+    }
+    true
+}
+
+/// Lists images attached to ticket `(project_id, number)` in upload order.
+pub fn list(project_id: i64, number: i64) -> Vec<ImageRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.IMAGES_PER_TICKET.to_i64()
+    let rows = sql"""
+        SELECT i.id, i.width, i.height
+        FROM ticket_images i
+        JOIN tickets t ON t.id = i.ticket_id
+        WHERE t.project_id = $project_id AND t.number = $number
+        ORDER BY i.id LIMIT $cap
+    """.query_as<RawImageRow>()?
+    let out: Vec<ImageRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(ImageRow {
+            id: rows[i].id,
+            width: rows[i].width,
+            height: rows[i].height,
+        })
+    }
+    out
+}
+
+/// Loads `(mime, bytes)` for one image attached to `(project_id, number)`, or `None` if missing.
+pub fn open(
+    project_id: i64,
+    number: i64,
+    id: i64,
+) -> Option<(str, Vec<u8>)> needs { sql.Db, arbo.server.storage.BlobStore } fails { sql.Error, arbo.server.storage.Error } {
+    let row = sql"""
+        SELECT i.key, i.place, i.mime
+        FROM ticket_images i
+        JOIN tickets t ON t.id = i.ticket_id
+        WHERE i.id = $id AND t.project_id = $project_id AND t.number = $number
+    """.query_opt<RawFileRow>()?
+    let .Some(file) = row else {
+        return .None
+    }
+    let place = arbo.server.storage.Place.parse(file.place)
+    let data = arbo.server.storage.BlobStore.get(place, file.key)?
+    match data {
+        .Some(bytes) => .Some((file.mime, bytes)),
+        .None => .None,
+    }
+}
+
+/// Deletes unattached orphan images older than `PENDING_S` (1 hour). Keeps a row if blob deletion
+/// fails so a later run retries. Returns the number of rows deleted.
+pub fn sweep(at: i64) -> u64 needs { sql.Db, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let before = std.i64.saturating_sub(at, PENDING_S)
+    let after: i64 = 0
+    let removed: u64 = 0
+    let batch_cap = arbo.core.caps.JOB_BATCH
+    loop {
+        let rows = sql"""
+            SELECT id, key, place, mime
+            FROM ticket_images
+            WHERE ticket_id IS NULL AND created_at < $before AND id > $after
+            ORDER BY id LIMIT $batch_cap
+        """.query_as<RawOrphanRow>()?
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            after = row.id
+            let place = arbo.server.storage.Place.parse(row.place)
+            let del_res: Result<(), arbo.server.storage.Error> = try {
+                arbo.server.storage.BlobStore.delete(place, row.key)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            if del_res is .Ok(()) {
+                sql.tx_write(|mut tx: sql.Tx| {
+                    let row_id = row.id
+                    let _ = tx.exec(sql"DELETE FROM ticket_images WHERE id = $row_id")?
+                })?
+                removed = std.u64.saturating_add(removed, 1)
+            }
+        }
+        if rows.len().to_i64() < batch_cap {
+            break
+        }
+    }
+    removed
+}

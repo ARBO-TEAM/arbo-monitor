@@ -1,0 +1,64 @@
+namespace arbo.core.maintenance
+
+/// Derived lifecycle state of a planned maintenance window.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Scheduled
+    Active
+    Ended
+}
+
+/// Derives the window state at `now` from its `[starts_at, ends_at)` interval.
+pub fn state(starts_at: i64, ends_at: i64, now: i64) -> State {
+    if now < starts_at {
+        .Scheduled
+    } else if now < ends_at {
+        .Active
+    } else {
+        .Ended
+    }
+}
+
+/// Parses a trimmed wire name into a window state, or `None` for any unknown value.
+pub fn State.parse(raw: str) -> Option<State> {
+    let trimmed = raw.trim()
+    if trimmed == "scheduled" {
+        .Some(.Scheduled)
+    } else if trimmed == "active" {
+        .Some(.Active)
+    } else if trimmed == "ended" {
+        .Some(.Ended)
+    } else {
+        .None
+    }
+}
+
+/// Wire representation of a window state.
+pub fn State.as_str(s: State) -> str {
+    match s {
+        .Scheduled => "scheduled"
+        .Active => "active"
+        .Ended => "ended"
+    }
+}
+
+pub fn can_edit_all(s: State) -> bool {
+    s is .Scheduled
+}
+
+pub fn can_edit_active(s: State) -> bool {
+    s is .Active
+}
+
+pub fn can_delete(s: State) -> bool {
+    s is .Scheduled
+}
+
+pub fn can_end_now(s: State) -> bool {
+    s is .Active
+}
+
+/// True when `at` falls inside the active interval `[starts_at, ends_at)`.
+pub fn covers_window(starts_at: i64, ends_at: i64, at: i64) -> bool {
+    state(starts_at, ends_at, at) is .Active
+}

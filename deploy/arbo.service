@@ -1,0 +1,24 @@
+[Unit]
+Description=ARBO uptime and incident service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=arbo
+Group=arbo
+EnvironmentFile=/etc/arbo/arbo.env
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+ExecStart=/usr/local/bin/arbo serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=arbo
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/arbo
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

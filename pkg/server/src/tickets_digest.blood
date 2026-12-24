@@ -1,0 +1,92 @@
+namespace arbo.server.tickets.digest
+
+priv const LAST_DIGEST_KEY: str = "last_digest_ticket_id"
+
+priv fn queue_one_tx(
+    mut tx: sql.Tx,
+    p: arbo.server.projects.Project,
+    after_id: i64,
+    base_url: str,
+    now: i64,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    if !arbo.server.notify.cards.digest_on_tx(mut tx, p.id)? {
+        return 0
+    }
+    let (fresh, total) = arbo.server.tickets.new_in_triage_after_tx(mut tx, p.id, after_id)?
+    if fresh.is_empty() {
+        return 0
+    }
+    let body = std.text.with_capacity(256)
+    body.push("New tickets in Triage for ")
+    body.push(p.name)
+    body.push(":\n\n")
+    for i in 0..fresh.len() {
+        let pair = fresh[i]
+        body.push("#")
+        std.text.push_i64(mut body, pair.0)
+        body.push("  ")
+        body.push(pair.1)
+        body.push("\n     ")
+        body.push(base_url)
+        body.push("/projects/")
+        body.push(p.slug)
+        body.push("/tickets/")
+        std.text.push_i64(mut body, pair.0)
+        body.push("\n")
+    }
+    let shown = fresh.len().to_i64()
+    if total > shown {
+        let more = total - shown
+        body.push("…and ")
+        std.text.push_i64(mut body, more)
+        body.push(" more on the board.\n")
+    }
+    body.push("\nOpen the board: ")
+    body.push(base_url)
+    body.push("/projects/")
+    body.push(p.slug)
+    body.push("/tickets\n")
+    let subject = if total == 1 {
+        "[ARBO] ${p.name}: 1 new ticket"
+    } else {
+        "[ARBO] ${p.name}: $total new tickets"
+    }
+    arbo.server.outbox.queue_email_tx(mut tx, p.owner_email, subject, body, now)?
+    1
+}
+
+/// Queues one daily triage digest email per active-owner project with new triage tickets after
+/// `last_digest_ticket_id`, then advances the ID watermark atomically inside the same write tx.
+pub fn run_due(base_url: str, now: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let raw_after = arbo.server.settings.get_raw(LAST_DIGEST_KEY)?
+    let after: i64 = match raw_after {
+        .Some(v) => std.num.parse_i64(std.text.trim(v)) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0i64,
+        },
+        .None => 0i64,
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let sent: u64 = 0
+        let last_id: i64 = 0
+        loop {
+            let batch = arbo.server.projects.after_id_tx(mut tx, last_id, arbo.core.caps.JOB_BATCH)?
+            for i in 0..batch.len() {
+                let p = batch[i].clone()
+                last_id = p.id
+                if p.owner_active {
+                    sent = std.u64.saturating_add(sent, queue_one_tx(mut tx, p, after, base_url, now)?)
+                }
+            }
+            if batch.len().to_i64() < arbo.core.caps.JOB_BATCH {
+                break
+            }
+        }
+        let watermark = arbo.server.tickets.max_id_tx(mut tx)?
+        let wm_str = std.text.show(watermark)
+        let _ = tx.exec(sql"""
+            INSERT INTO settings (key, value) VALUES ($LAST_DIGEST_KEY, $wm_str)
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        """)?
+        sent
+    })?
+}

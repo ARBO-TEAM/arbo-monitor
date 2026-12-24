@@ -1,0 +1,604 @@
+namespace arbo.server.storage
+
+/// Folder holding uploaded ticket images under `<data_dir>/images` and in S3 buckets.
+pub const IMAGES: str = "images"
+
+priv const LOCAL_NAME: str = "local"
+priv const SETTINGS_KEY: str = "storage"
+priv const S3_TIMEOUT_MS: u64 = 30_000
+priv const MAX_S3_BODY_BYTES: u64 = 16 * 1024 * 1024
+
+/// Storage location recorded per image row so changing settings never orphans older files.
+@derive(Eq, Show)
+pub enum Place {
+    Local
+    Bucket(str)
+}
+
+/// Wire string persisted in `ticket_images.place`.
+pub fn Place.as_str(p: Place) -> str {
+    match p {
+        .Local => LOCAL_NAME,
+        .Bucket(address) => address.clone(),
+    }
+}
+
+/// Parses a persisted `ticket_images.place` value (`local` or bucket origin+name).
+pub fn Place.parse(raw: str) -> Place {
+    if raw == LOCAL_NAME {
+        .Local
+    } else {
+        .Bucket(raw.clone())
+    }
+}
+
+/// S3-compatible bucket connection and credentials. `Show` redacts `secret_key` as `"(set)"`.
+@derive(Eq, std.Json)
+pub struct BucketSettings {
+    pub endpoint: str
+    pub r#region: str
+    pub bucket: str
+    pub access_key: str
+    pub secret_key: str
+}
+
+impl std.Show for BucketSettings {
+    fn show(b: BucketSettings, mut s: str) {
+        s.push("BucketSettings { endpoint: \"")
+        s.push(b.endpoint)
+        s.push("\", region: \"")
+        s.push(b.r#region)
+        s.push("\", bucket: \"")
+        s.push(b.bucket)
+        s.push("\", access_key: \"")
+        s.push(b.access_key)
+        s.push("\", secret_key: \"(set)\" }")
+    }
+}
+
+/// Stable identifier combining bucket endpoint origin and bucket name.
+pub fn BucketSettings.address(b: BucketSettings) -> str {
+    "${b.endpoint}/${b.bucket}"
+}
+
+/// Active storage target plus every bucket previously used so older images remain readable.
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    pub in_use: Option<str>
+    pub buckets: Vec<BucketSettings>
+}
+
+/// Default settings storing new images in the local data directory.
+pub fn Settings.default() -> Settings {
+    Settings { in_use: .None, buckets: [] }
+}
+
+/// Place where newly uploaded images are written.
+pub fn Settings.place(s: Settings) -> Place {
+    match s.in_use {
+        .Some(addr) => .Bucket(addr.clone()),
+        .None => .Local,
+    }
+}
+
+/// Looks up saved credentials for `address`.
+pub fn Settings.bucket(s: Settings, address: str) -> Option<BucketSettings> {
+    for i in 0..s.buckets.len() {
+        if BucketSettings.address(s.buckets[i]) == address {
+            return .Some(s.buckets[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns the bucket saved most recently, whether currently active or not.
+pub fn Settings.latest(s: Settings) -> Option<BucketSettings> {
+    if s.buckets.is_empty() {
+        .None
+    } else {
+        .Some(s.buckets[s.buckets.len() - 1].clone())
+    }
+}
+
+/// Switches new uploads back to local disk while preserving historical bucket credentials.
+pub fn Settings.use_local(move s: Settings) -> Settings {
+    Settings { in_use: .None, buckets: s.buckets }
+}
+
+/// Switches new uploads to `bucket`, replacing any prior credentials for the same address.
+pub fn Settings.use_bucket(move s: Settings, bucket: BucketSettings) -> Settings {
+    let addr = BucketSettings.address(bucket)
+    let next: Vec<BucketSettings> = Vec.with_capacity(s.buckets.len() + 1)
+    for i in 0..s.buckets.len() {
+        if BucketSettings.address(s.buckets[i]) != addr {
+            next.push(s.buckets[i].clone())
+        }
+    }
+    next.push(bucket.clone())
+    Settings {
+        in_use: .Some(addr),
+        buckets: move next,
+    }
+}
+
+/// Storage backend errors; never carry S3 secret keys or image bytes.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidKey
+    NotConfigured { message: str }
+    Io { message: str }
+    S3 { message: str }
+}
+
+/// Human-readable description of a storage error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidKey => "invalid storage object key",
+        .NotConfigured { message } => message.clone(),
+        .Io { message } => message.clone(),
+        .S3 { message } => message.clone(),
+    }
+}
+
+/// Blob storage capability for ticket images: `Memory`, `Local`, `S3`, or `Dynamic`.
+pub shareable service BlobStore {
+    fn put(place: Place, key: str, mime: str, data: Vec<u8>) fails { Error }
+    fn get(place: Place, key: str) -> Option<Vec<u8>> fails { Error }
+    fn delete(place: Place, key: str) fails { Error }
+}
+
+/// Reads saved storage settings, defaulting to local storage when absent.
+pub fn saved() -> Settings needs { sql.Db } fails { sql.Error } {
+    let raw = arbo.server.settings.get_raw(SETTINGS_KEY)?
+    let .Some(text) = raw else {
+        return Settings.default()
+    }
+    if text.is_empty() {
+        return Settings.default()
+    }
+    std.json.decode<Settings>(text) catch {
+        std.json.Bad { .. } => Settings.default(),
+    }
+}
+
+/// Persists storage settings as JSON under `settings.storage`.
+pub fn save(s: Settings) needs { sql.Db } fails { sql.Error } {
+    arbo.server.settings.set_raw(SETTINGS_KEY, std.json.encode(s))?
+}
+
+/// Returns the parent directory of `db_path`, or `"."` when `db_path` has no directory component.
+pub fn data_folder(db_path: str) -> str {
+    let sep_fwd = std.text.rfind(db_path, "/") catch { NotFound { .. } => std.u64.MAX }
+    let sep_back = std.text.rfind(db_path, "\\") catch { NotFound { .. } => std.u64.MAX }
+    let sep = if sep_fwd != std.u64.MAX && sep_back != std.u64.MAX {
+        if sep_fwd > sep_back { sep_fwd } else { sep_back }
+    } else if sep_fwd != std.u64.MAX {
+        sep_fwd
+    } else {
+        sep_back
+    }
+    if sep == std.u64.MAX {
+        "."
+    } else if sep == 0 {
+        "/"
+    } else {
+        db_path[0..sep].clone()
+    }
+}
+
+/// Returns `<data_dir>/images` for `db_path`.
+pub fn images_dir(db_path: str) -> str {
+    let dir = data_folder(db_path)
+    if dir == "/" { "/$IMAGES" } else { "$dir/$IMAGES" }
+}
+
+/// Rejects empty, absolute, backslash, or path-traversal storage keys.
+pub fn validate_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 || key.byte(0) == '/' {
+        return false
+    }
+    if key.contains("..") || key.contains("//") || key.contains("\\") {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_path(root: str, key: str) -> str {
+    if root.ends_with("/") { "$root$key" } else { "$root/$key" }
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let sep = std.text.rfind(path, "/") catch { NotFound { .. } => return .None }
+    if sep == 0 { .Some("/") } else { .Some(path[0..sep].clone()) }
+}
+
+/// Stores an object under `root/key` by writing `.partial` and renaming atomically.
+/// Note: Blood `std.sys.Fs` does not expose `statvfs` free-disk queries, so unlike Monita's
+/// Unix libc path there is no pre-write 1 GiB free-space check here.
+pub fn local_put(root: str, key: str, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    if !validate_key(key) {
+        fail Error.InvalidKey
+    }
+    let path = join_path(root, key)
+    if parent_dir(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            err => fail Error.Io { message: "could not create image directory: $err" },
+        }
+    }
+    let partial = "$path.partial"
+    std.sys.Fs.write(partial, data) catch {
+        err => fail Error.Io { message: "could not write image file: $err" },
+    }
+    std.sys.Fs.rename(partial, path) catch {
+        err => fail Error.Io { message: "could not finalize image file: $err" },
+    }
+}
+
+/// Reads an object under `root/key`, returning `None` when absent.
+pub fn local_get(root: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if !validate_key(key) {
+        fail Error.InvalidKey
+    }
+    let path = join_path(root, key)
+    let exists = std.sys.Fs.exists(path) catch {
+        err => fail Error.Io { message: "could not inspect image file: $err" },
+    }
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        err => fail Error.Io { message: "could not read image file: $err" },
+    }
+    .Some(bytes)
+}
+
+/// Deletes `root/key` and any leftover `.partial` sibling; missing files count as deleted.
+pub fn local_delete(root: str, key: str) needs { std.sys.Fs } fails { Error } {
+    if !validate_key(key) {
+        fail Error.InvalidKey
+    }
+    let path = join_path(root, key)
+    let targets: [str; 2] = ["$path.partial", path]
+    for i in 0..2u64 {
+        let p = targets[i]
+        let present = std.sys.Fs.exists(p) catch {
+            err => fail Error.Io { message: "could not inspect image file: $err" },
+        }
+        if present {
+            let err_opt: Option<str> = try {
+                std.sys.Fs.remove(p)?
+                .None
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => .None,
+                err => .Some("could not delete image file: $err"),
+            }
+            if err_opt is .Some(message) {
+                fail Error.Io { message }
+            }
+        }
+    }
+}
+
+priv fn push_two(mut s: str, v: i64) {
+    if v < 10 {
+        s.push("0")
+    }
+    std.text.push_i64(mut s, v)
+}
+
+/// Formats Unix seconds as AWS SigV4 timestamp `YYYYMMDDTHHMMSSZ`.
+pub fn s3_stamp(t: i64) -> str {
+    let day_dash = arbo.core.time.day(t)
+    let out = std.text.with_capacity(16)
+    for i in 0..day_dash.len() {
+        let b = day_dash.byte(i)
+        if b < 128 && b != '-' {
+            out.push_byte(b)
+        }
+    }
+    let sec_of_day = std.i64.rem_floor(t, 86_400)
+    out.push("T")
+    push_two(mut out, sec_of_day / 3600)
+    push_two(mut out, (sec_of_day % 3600) / 60)
+    push_two(mut out, sec_of_day % 60)
+    out.push("Z")
+    out
+}
+
+/// Extracts the text of the first `<name>...</name>` element from a flat S3 XML error document.
+pub fn s3_xml_tag(xml: str, name: str) -> Option<str> {
+    let open = "<$name>"
+    let close = "</$name>"
+    let pair = std.text.split_once(xml, open) catch {
+        NotFound { .. } => return .None,
+    }
+    let inner = std.text.split_once(pair.after, close) catch {
+        NotFound { .. } => return .None,
+    }
+    .Some(inner.before)
+}
+
+priv fn s3_status_ok(res: http.ClientResponse) -> Result<(), Error> {
+    if res.status >= 200 && res.status <= 299 {
+        return .Ok(())
+    }
+    let body = std.bytes.to_str(res.body.view_of()) catch {
+        std.Malformed { .. } => return .Err(.S3 { message: "the bucket answered ${res.status}" }),
+    }
+    match (s3_xml_tag(body, "Code"), s3_xml_tag(body, "Message")) {
+        (.Some(code), .Some(msg)) => .Err(.S3 { message: "the bucket answered ${res.status}, $code: $msg" }),
+        _ => .Err(.S3 { message: "the bucket answered ${res.status}" }),
+    }
+}
+
+priv fn s3_send(
+    bucket: BucketSettings,
+    method: http.Method,
+    key: str,
+    mime: Option<str>,
+    move body: Vec<u8>,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    if !validate_key(key) {
+        fail Error.InvalidKey
+    }
+    let url_str = "${bucket.endpoint}/${bucket.bucket}/$key"
+    let parsed = std.url.parse(url_str) catch {
+        std.Malformed { .. } => fail Error.S3 { message: "invalid bucket URL" },
+    }
+    let host = match parsed.port {
+        .Some(p) => "${parsed.host}:$p",
+        .None => parsed.host.clone(),
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let time = s3_stamp(now_s)
+    let body_hash = arbo.core.s3_sign.sha256_hex(body.view_of())
+    let method_str = match method {
+        .Put => "PUT",
+        .Get => "GET",
+        .Delete => "DELETE",
+        _ => "GET",
+    }
+    let headers: Vec<arbo.core.s3_sign.HeaderPair> = [
+        arbo.core.s3_sign.HeaderPair { name: "host", value: host },
+        arbo.core.s3_sign.HeaderPair { name: "x-amz-content-sha256", value: body_hash.clone() },
+        arbo.core.s3_sign.HeaderPair { name: "x-amz-date", value: time.clone() },
+    ]
+    let auth = arbo.core.s3_sign.authorization(
+        arbo.core.s3_sign.Request {
+            method: method_str,
+            path: parsed.path.clone(),
+            headers,
+            body_hash: body_hash.clone(),
+            time: time.clone(),
+        },
+        bucket.r#region,
+        bucket.access_key,
+        bucket.secret_key,
+    )
+    let base = http.ClientRequest.new(method, url_str)
+        .with_timeout(http.ClientTimeout { total_ms: S3_TIMEOUT_MS })
+        .with_max_response_bytes(MAX_S3_BODY_BYTES)
+    let with_hdrs = base
+        .with_header("x-amz-content-sha256", body_hash)
+        .with_header("x-amz-date", time)
+        .with_header("authorization", auth) catch {
+            _ => fail Error.S3 { message: "invalid S3 request header" },
+        }
+    let req = match mime {
+        .Some(ct) => {
+            let with_ct = with_hdrs.with_header("content-type", ct) catch {
+                _ => fail Error.S3 { message: "invalid S3 content-type header" },
+            }
+            with_ct.with_bytes_body(move body)
+        }
+        .None => with_hdrs,
+    }
+    http.Client.execute(req) catch {
+        _ => fail Error.S3 { message: "could not reach ${bucket.endpoint}" },
+    }
+}
+
+/// Uploads `data` to an S3-compatible bucket using AWS SigV4 (`endpoint/bucket/key`).
+pub fn s3_put(bucket: BucketSettings, key: str, mime: str, data: Vec<u8>) needs { http.Client, std.sys.Clock } fails { Error } {
+    let res = s3_send(bucket, .Put, key, .Some(mime.clone()), data.clone())?
+    if s3_status_ok(res) is .Err(e) {
+        fail e
+    }
+}
+
+/// Downloads `key` from an S3-compatible bucket, returning `None` on HTTP 404.
+pub fn s3_get(bucket: BucketSettings, key: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock } fails { Error } {
+    let res = s3_send(bucket, .Get, key, .None, [])?
+    if res.status == 404 {
+        return .None
+    }
+    if s3_status_ok(res) is .Err(e) {
+        fail e
+    }
+    .Some(res.body)
+}
+
+/// Deletes `key` from an S3-compatible bucket; HTTP 404 counts as deleted.
+pub fn s3_delete(bucket: BucketSettings, key: str) needs { http.Client, std.sys.Clock } fails { Error } {
+    let res = s3_send(bucket, .Delete, key, .None, [])?
+    if res.status == 404 {
+        return
+    }
+    if s3_status_ok(res) is .Err(e) {
+        fail e
+    }
+}
+
+priv fn mem_key(place: Place, key: str) -> str {
+    "${Place.as_str(place)}|$key"
+}
+
+priv fn mem_store_new() -> std.sync.Shared<std.sync.Mutex<std.Map<str, Vec<u8>>>> {
+    std.sync.Shared.new_mutex<std.Map<str, Vec<u8>>>(std.Map.new())
+}
+
+/// In-memory `BlobStore` for unit and HTTP tests.
+pub layer BlobStore.Memory: BlobStore {
+    let store: std.sync.Shared<std.sync.Mutex<std.Map<str, Vec<u8>>>> = mem_store_new()
+
+    fn put(place: Place, key: str, mime: str, data: Vec<u8>) fails { Error } {
+        let _ = mime
+        if !validate_key(key) {
+            fail Error.InvalidKey
+        }
+        let k = mem_key(place, key)
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(store, |mut m: std.Map<str, Vec<u8>>| {
+            m.insert(k, data.clone())
+        })
+    }
+
+    fn get(place: Place, key: str) -> Option<Vec<u8>> fails { Error } {
+        if !validate_key(key) {
+            fail Error.InvalidKey
+        }
+        let k = mem_key(place, key)
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, Option<Vec<u8>>>(store, |mut m: std.Map<str, Vec<u8>>| -> Option<Vec<u8>> {
+            m.get_cloned(k)
+        })
+    }
+
+    fn delete(place: Place, key: str) fails { Error } {
+        if !validate_key(key) {
+            fail Error.InvalidKey
+        }
+        let k = mem_key(place, key)
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(store, |mut m: std.Map<str, Vec<u8>>| {
+            let _ = m.remove(k)
+        })
+    }
+}
+
+/// Local-filesystem `BlobStore` storing objects under `root/<key>`.
+pub layer BlobStore.Local(root: str): BlobStore needs { std.sys.Fs } {
+    fn put(place: Place, key: str, mime: str, data: Vec<u8>) fails { Error } {
+        let _ = mime
+        match place {
+            .Local => local_put(root, key, data)?,
+            .Bucket(_) => fail Error.NotConfigured { message: "bucket storage is not enabled in local-only mode" },
+        }
+    }
+
+    fn get(place: Place, key: str) -> Option<Vec<u8>> fails { Error } {
+        match place {
+            .Local => local_get(root, key)?,
+            .Bucket(_) => fail Error.NotConfigured { message: "bucket storage is not enabled in local-only mode" },
+        }
+    }
+
+    fn delete(place: Place, key: str) fails { Error } {
+        match place {
+            .Local => local_delete(root, key)?,
+            .Bucket(_) => fail Error.NotConfigured { message: "bucket storage is not enabled in local-only mode" },
+        }
+    }
+}
+
+/// Single-bucket S3 `BlobStore` layer using AWS SigV4 via `arbo.core.s3_sign` and `http.Client`.
+pub layer BlobStore.S3(bucket: BucketSettings): BlobStore needs { http.Client, std.sys.Clock } {
+    fn put(place: Place, key: str, mime: str, data: Vec<u8>) fails { Error } {
+        match place {
+            .Bucket(addr) => {
+                if addr != BucketSettings.address(bucket) {
+                    fail Error.NotConfigured { message: "no key is saved for the bucket $addr" }
+                }
+                s3_put(bucket, key, mime, data)?
+            }
+            .Local => fail Error.NotConfigured { message: "local storage is not enabled in S3-only mode" },
+        }
+    }
+
+    fn get(place: Place, key: str) -> Option<Vec<u8>> fails { Error } {
+        match place {
+            .Bucket(addr) => {
+                if addr != BucketSettings.address(bucket) {
+                    fail Error.NotConfigured { message: "no key is saved for the bucket $addr" }
+                }
+                s3_get(bucket, key)?
+            }
+            .Local => fail Error.NotConfigured { message: "local storage is not enabled in S3-only mode" },
+        }
+    }
+
+    fn delete(place: Place, key: str) fails { Error } {
+        match place {
+            .Bucket(addr) => {
+                if addr != BucketSettings.address(bucket) {
+                    fail Error.NotConfigured { message: "no key is saved for the bucket $addr" }
+                }
+                s3_delete(bucket, key)?
+            }
+            .Local => fail Error.NotConfigured { message: "local storage is not enabled in S3-only mode" },
+        }
+    }
+}
+
+priv fn lookup_bucket(
+    config: view std.sync.Shared<std.sync.Mutex<Settings>>,
+    addr: str,
+) -> BucketSettings fails { Error } {
+    let found = std.sync.Shared.with_mutex<Settings, Option<BucketSettings>>(
+        config,
+        |mut s: Settings| -> Option<BucketSettings> {
+            Settings.bucket(s, addr)
+        },
+    )
+    match found {
+        .Some(b) => b,
+        .None => fail Error.NotConfigured { message: "no key is saved for the bucket $addr" },
+    }
+}
+
+priv fn release_storage_config(move config: std.sync.Shared<std.sync.Mutex<Settings>>) {
+    std.sync.Shared.release_mutex<Settings>(move config)
+}
+
+/// Live `BlobStore` routing `.Local` to `<root>/<key>` and `.Bucket(addr)` to saved S3 credentials.
+pub layer BlobStore.Dynamic(
+    root: str,
+    move config: std.sync.Shared<std.sync.Mutex<Settings>>,
+): BlobStore needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    defer release_storage_config(move config)
+
+    fn put(place: Place, key: str, mime: str, data: Vec<u8>) fails { Error } {
+        match place {
+            .Local => local_put(root, key, data)?,
+            .Bucket(addr) => {
+                let b = lookup_bucket(config, addr)?
+                s3_put(b, key, mime, data)?
+            }
+        }
+    }
+
+    fn get(place: Place, key: str) -> Option<Vec<u8>> fails { Error } {
+        match place {
+            .Local => local_get(root, key)?,
+            .Bucket(addr) => {
+                let b = lookup_bucket(config, addr)?
+                s3_get(b, key)?
+            }
+        }
+    }
+
+    fn delete(place: Place, key: str) fails { Error } {
+        match place {
+            .Local => local_delete(root, key)?,
+            .Bucket(addr) => {
+                let b = lookup_bucket(config, addr)?
+                s3_delete(b, key)?
+            }
+        }
+    }
+}

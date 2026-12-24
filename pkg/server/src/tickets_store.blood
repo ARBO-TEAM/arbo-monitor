@@ -1,0 +1,541 @@
+namespace arbo.server.tickets.store
+
+/// Kanban columns in display order.
+pub const STAGES: [str; 4] = ["triage", "backlog", "in_progress", "done"]
+
+/// Valid close reasons required when a ticket enters `done`.
+pub const CLOSE_REASONS: [str; 3] = ["fixed", "wont_fix", "duplicate"]
+
+/// Row loaded from `ref_ids` for validation before filing or listing.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct RefRow {
+    pub id: i64
+    pub project_id: i64
+    pub single_use: i64
+    pub used_at: Option<i64>
+    pub revoked_at: Option<i64>
+}
+
+/// Team-facing ticket detail and board card (never exposed publicly).
+@derive(Eq, Show, std.Json)
+pub struct TicketRow {
+    pub number: i64
+    pub title: str
+    pub public_title: Option<str>
+    pub description: str
+    pub page_url: Option<str>
+    pub stage: str
+    pub close_reason: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+    pub ref_revoked: bool
+    pub filed_by: Option<str>
+    pub ref_tail: Option<str>
+    pub ref_issued_at: Option<i64>
+    pub image_count: i64
+}
+
+/// SEC-14 public ticket projection: excludes description, page_url, close_reason, and reporter fields.
+@derive(Eq, Show, std.Json)
+pub struct PublicTicket {
+    pub number: i64
+    pub title: str
+    pub stage: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Reporter-facing summary for `/mine` (includes close_reason, never description).
+@derive(Eq, Show, std.Json)
+pub struct MyTicket {
+    pub number: i64
+    pub title: str
+    pub stage: str
+    pub close_reason: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Cross-project triage entry for `GET /api/ui/tickets`.
+@derive(Eq, Show)
+pub struct TriageRow {
+    pub project_id: i64
+    pub number: i64
+    pub title: str
+    pub created_at: i64
+    pub image_count: i64
+}
+
+/// Who filed a ticket: a reporter via ref ID, or a signed-in team member.
+@derive(Copy, Eq, Show)
+pub enum Filer {
+    Ref(i64)
+    Member(i64)
+}
+
+@derive(sql.Row)
+priv struct RawTicketRow {
+    priv number: i64
+    priv title: str
+    priv public_title: Option<str>
+    priv description: str
+    priv page_url: Option<str>
+    priv stage: str
+    priv close_reason: Option<str>
+    priv created_at: i64
+    priv updated_at: i64
+    priv ref_revoked: i64
+    priv filed_by: Option<str>
+    priv ref_tail: Option<str>
+    priv ref_issued_at: Option<i64>
+    priv image_count: i64
+}
+
+@derive(sql.Row)
+priv struct RawPublicTicket {
+    priv number: i64
+    priv title: str
+    priv stage: str
+    priv created_at: i64
+    priv updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct RawMyTicket {
+    priv number: i64
+    priv title: str
+    priv stage: str
+    priv close_reason: Option<str>
+    priv created_at: i64
+    priv updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct RawStageCount {
+    priv stage: str
+    priv total: i64
+}
+
+@derive(sql.Row)
+priv struct RawDigestLine {
+    priv number: i64
+    priv title: str
+}
+
+@derive(sql.Row)
+priv struct RawTriageRow {
+    priv project_id: i64
+    priv number: i64
+    priv title: str
+    priv created_at: i64
+    priv image_count: i64
+}
+
+priv fn to_ticket_row(move r: RawTicketRow) -> TicketRow {
+    TicketRow {
+        number: r.number,
+        title: r.title,
+        public_title: r.public_title,
+        description: r.description,
+        page_url: r.page_url,
+        stage: r.stage,
+        close_reason: r.close_reason,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        ref_revoked: r.ref_revoked == 1,
+        filed_by: r.filed_by,
+        ref_tail: r.ref_tail,
+        ref_issued_at: r.ref_issued_at,
+        image_count: r.image_count,
+    }
+}
+
+priv fn to_public_ticket(move r: RawPublicTicket) -> PublicTicket {
+    PublicTicket {
+        number: r.number,
+        title: r.title,
+        stage: r.stage,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+priv fn to_my_ticket(move r: RawMyTicket) -> MyTicket {
+    MyTicket {
+        number: r.number,
+        title: r.title,
+        stage: r.stage,
+        close_reason: r.close_reason,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+/// Inserts a hashed ref ID row inside `tx`.
+pub fn insert_ref_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    hash: str,
+    tail: str,
+    single_use: bool,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let su: i64 = if single_use { 1 } else { 0 }
+    let _ = tx.exec(sql"""
+        INSERT INTO ref_ids (project_id, token_hash, single_use, created_at, tail)
+        VALUES ($project_id, $hash, $su, $at, $tail)
+    """)?
+}
+
+/// Looks up a ref ID by its SHA-256 hex digest.
+pub fn find_ref(hash: str) -> Option<RefRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, project_id, single_use, used_at, revoked_at
+        FROM ref_ids WHERE token_hash = $hash
+    """.query_opt<RefRow>()?
+}
+
+/// Looks up a ref ID inside `tx`.
+pub fn find_ref_tx(mut tx: sql.Tx, hash: str) -> Option<RefRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<RefRow>(sql"""
+        SELECT id, project_id, single_use, used_at, revoked_at
+        FROM ref_ids WHERE token_hash = $hash
+    """)?
+}
+
+/// Marks a single-use ref ID as consumed inside `tx`.
+pub fn use_ref_tx(mut tx: sql.Tx, id: i64, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE ref_ids SET used_at = $at WHERE id = $id")?
+}
+
+/// Counts tickets filed by `ref_id` at or after `since`.
+pub fn count_since_for_ref(ref_id: i64, since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM tickets WHERE ref_id = $ref_id AND created_at >= $since".scalar_opt<i64>()? ?? 0
+}
+
+/// Counts tickets filed by `ref_id` at or after `since` inside `tx`.
+pub fn count_since_for_ref_tx(mut tx: sql.Tx, ref_id: i64, since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"SELECT count(*) FROM tickets WHERE ref_id = $ref_id AND created_at >= $since")? ?? 0
+}
+
+/// Counts tickets filed in `project_id` at or after `since`.
+pub fn count_since_for_project(project_id: i64, since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM tickets WHERE project_id = $project_id AND created_at >= $since".scalar_opt<i64>()? ?? 0
+}
+
+/// Counts tickets filed in `project_id` at or after `since` inside `tx`.
+pub fn count_since_for_project_tx(mut tx: sql.Tx, project_id: i64, since: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"SELECT count(*) FROM tickets WHERE project_id = $project_id AND created_at >= $since")? ?? 0
+}
+
+/// Inserts a ticket, assigns its per-project sequential number, and returns `(ticket_id, number)`.
+pub fn insert_ticket_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    by: Filer,
+    stage: str,
+    title: str,
+    description: str,
+    page_url: Option<str>,
+    at: i64,
+) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let number = tx.scalar_opt<i64>(sql"""
+        SELECT coalesce(max(number), 0) + 1 FROM tickets WHERE project_id = $project_id
+    """)? ?? 1
+    let (ref_id, created_by): (Option<i64>, Option<i64>) = match by {
+        .Ref(id) => (.Some(id), .None),
+        .Member(id) => (.None, .Some(id)),
+    }
+    let trimmed_title = std.text.trim(title)
+    let trimmed_desc = std.text.trim(description)
+    let _ = tx.exec(sql"""
+        INSERT INTO tickets (project_id, number, ref_id, created_by, stage, title, description, page_url, created_at, updated_at)
+        VALUES ($project_id, $number, $ref_id, $created_by, $stage, $trimmed_title, $trimmed_desc, $page_url, $at, $at)
+    """)?
+    let ticket_id = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+    (ticket_id, number)
+}
+
+/// Loads up to `caps.TICKETS_PER_COLUMN` newest tickets per stage for the team kanban board.
+pub fn board(project_id: i64) -> Vec<TicketRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.TICKETS_PER_COLUMN
+    let rows = sql"""
+        SELECT t.number, t.title, t.public_title, t.description, t.page_url, t.stage, t.close_reason,
+               t.created_at, t.updated_at, r.revoked_at IS NOT NULL AS ref_revoked, u.email AS filed_by,
+               r.tail AS ref_tail, r.created_at AS ref_issued_at,
+               (SELECT count(*) FROM ticket_images i WHERE i.ticket_id = t.id) AS image_count
+        FROM (
+            SELECT *, row_number() OVER (PARTITION BY stage ORDER BY updated_at DESC, id DESC) AS rn
+            FROM tickets WHERE project_id = $project_id
+        ) t
+        LEFT JOIN ref_ids r ON r.id = t.ref_id
+        LEFT JOIN users u ON u.id = t.created_by
+        WHERE t.rn <= $cap
+        ORDER BY t.updated_at DESC
+    """.query_as<RawTicketRow>()?
+    let out: Vec<TicketRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(to_ticket_row(rows[i].clone()))
+    }
+    out
+}
+
+/// Loads one page of one column for the team board.
+pub fn column_page(project_id: i64, stage: str, offset: i64) -> Vec<TicketRow> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.TICKETS_PER_COLUMN
+    let rows = sql"""
+        SELECT t.number, t.title, t.public_title, t.description, t.page_url, t.stage, t.close_reason,
+               t.created_at, t.updated_at, r.revoked_at IS NOT NULL AS ref_revoked, u.email AS filed_by,
+               r.tail AS ref_tail, r.created_at AS ref_issued_at,
+               (SELECT count(*) FROM ticket_images i WHERE i.ticket_id = t.id) AS image_count
+        FROM tickets t
+        LEFT JOIN ref_ids r ON r.id = t.ref_id
+        LEFT JOIN users u ON u.id = t.created_by
+        WHERE t.project_id = $project_id AND t.stage = $stage
+        ORDER BY t.updated_at DESC, t.id DESC
+        LIMIT $cap OFFSET $offset
+    """.query_as<RawTicketRow>()?
+    let out: Vec<TicketRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(to_ticket_row(rows[i].clone()))
+    }
+    out
+}
+
+/// Loads one page of one public column, excluding `triage` (SEC-14).
+pub fn public_column_page(project_id: i64, stage: str, offset: i64) -> Vec<PublicTicket> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.TICKETS_PER_COLUMN
+    let rows = sql"""
+        SELECT number, coalesce(public_title, title) AS title, stage, created_at, updated_at
+        FROM tickets
+        WHERE project_id = $project_id AND stage = $stage AND stage != 'triage'
+        ORDER BY updated_at DESC, id DESC
+        LIMIT $cap OFFSET $offset
+    """.query_as<RawPublicTicket>()?
+    let out: Vec<PublicTicket> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(to_public_ticket(rows[i].clone()))
+    }
+    out
+}
+
+/// Loads up to `caps.TICKETS_PER_COLUMN` newest public tickets per non-triage stage (SEC-14).
+pub fn public_board(project_id: i64) -> Vec<PublicTicket> needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.TICKETS_PER_COLUMN
+    let rows = sql"""
+        SELECT t.number, coalesce(t.public_title, t.title) AS title, t.stage, t.created_at, t.updated_at
+        FROM (
+            SELECT *, row_number() OVER (PARTITION BY stage ORDER BY updated_at DESC, id DESC) AS rn
+            FROM tickets WHERE project_id = $project_id
+        ) t
+        WHERE t.stage != 'triage' AND t.rn <= $cap
+        ORDER BY t.updated_at DESC
+    """.query_as<RawPublicTicket>()?
+    let out: Vec<PublicTicket> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(to_public_ticket(rows[i].clone()))
+    }
+    out
+}
+
+/// Counts tickets grouped by stage for `project_id`.
+pub fn stage_counts(project_id: i64) -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT stage, count(*) AS total FROM tickets WHERE project_id = $project_id GROUP BY stage
+    """.query_as<RawStageCount>()?
+    let out: Vec<(str, i64)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push((rows[i].stage.clone(), rows[i].total))
+    }
+    out
+}
+
+/// Finds one ticket inside `project_id` by its sequential `number`.
+pub fn find(project_id: i64, number: i64) -> Option<TicketRow> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT t.number, t.title, t.public_title, t.description, t.page_url, t.stage, t.close_reason,
+               t.created_at, t.updated_at, r.revoked_at IS NOT NULL AS ref_revoked, u.email AS filed_by,
+               r.tail AS ref_tail, r.created_at AS ref_issued_at,
+               (SELECT count(*) FROM ticket_images i WHERE i.ticket_id = t.id) AS image_count
+        FROM tickets t
+        LEFT JOIN ref_ids r ON r.id = t.ref_id
+        LEFT JOIN users u ON u.id = t.created_by
+        WHERE t.project_id = $project_id AND t.number = $number
+    """.query_opt<RawTicketRow>()?
+    match row {
+        .Some(r) => .Some(to_ticket_row(r)),
+        .None => .None,
+    }
+}
+
+/// Finds one ticket inside `tx` by `project_id` and `number`.
+pub fn find_tx(mut tx: sql.Tx, project_id: i64, number: i64) -> Option<TicketRow> needs { sql.Db } fails { sql.Error } {
+    let row = tx.query_opt<RawTicketRow>(sql"""
+        SELECT t.number, t.title, t.public_title, t.description, t.page_url, t.stage, t.close_reason,
+               t.created_at, t.updated_at, r.revoked_at IS NOT NULL AS ref_revoked, u.email AS filed_by,
+               r.tail AS ref_tail, r.created_at AS ref_issued_at,
+               (SELECT count(*) FROM ticket_images i WHERE i.ticket_id = t.id) AS image_count
+        FROM tickets t
+        LEFT JOIN ref_ids r ON r.id = t.ref_id
+        LEFT JOIN users u ON u.id = t.created_by
+        WHERE t.project_id = $project_id AND t.number = $number
+    """)?
+    match row {
+        .Some(r) => .Some(to_ticket_row(r)),
+        .None => .None,
+    }
+}
+
+/// Lists up to 100 tickets filed under `ref_id` without descriptions.
+pub fn by_ref(ref_id: i64) -> Vec<MyTicket> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT number, title, stage, close_reason, created_at, updated_at
+        FROM tickets WHERE ref_id = $ref_id ORDER BY created_at DESC LIMIT 100
+    """.query_as<RawMyTicket>()?
+    let out: Vec<MyTicket> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(to_my_ticket(rows[i].clone()))
+    }
+    out
+}
+
+/// Moves a ticket to `stage` with optional `close_reason` inside `tx`.
+pub fn set_stage_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    number: i64,
+    stage: str,
+    reason: Option<str>,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        UPDATE tickets SET stage = $stage, close_reason = $reason, updated_at = $at
+        WHERE project_id = $project_id AND number = $number
+    """)?
+    changed > 0
+}
+
+/// Updates or clears `public_title` inside `tx`.
+pub fn set_public_title_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    number: i64,
+    title: Option<str>,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        UPDATE tickets SET public_title = $title, updated_at = $at
+        WHERE project_id = $project_id AND number = $number
+    """)?
+    changed > 0
+}
+
+/// Revokes the ref ID attached to ticket `(project_id, number)` inside `tx`.
+pub fn revoke_ref_of_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    number: i64,
+    at: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        UPDATE ref_ids SET revoked_at = coalesce(revoked_at, $at)
+        WHERE id = (SELECT ref_id FROM tickets WHERE project_id = $project_id AND number = $number)
+    """)?
+    changed > 0
+}
+
+/// Lists up to `caps.DIGEST_LINES` triage tickets created after `after_id` plus total count.
+pub fn new_in_triage_after_tx(
+    mut tx: sql.Tx,
+    project_id: i64,
+    after_id: i64,
+) -> (Vec<(i64, str)>, i64) needs { sql.Db } fails { sql.Error } {
+    let cap = arbo.core.caps.DIGEST_LINES
+    let rows = tx.query_as<RawDigestLine>(sql"""
+        SELECT number, title FROM tickets
+        WHERE project_id = $project_id AND stage = 'triage' AND id > $after_id
+        ORDER BY number LIMIT $cap
+    """)?
+    let out: Vec<(i64, str)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push((rows[i].number, rows[i].title.clone()))
+    }
+    let total = tx.scalar_opt<i64>(sql"""
+        SELECT count(*) FROM tickets
+        WHERE project_id = $project_id AND stage = 'triage' AND id > $after_id
+    """)? ?? 0
+    (out, total)
+}
+
+/// Returns the highest ticket row id currently stored (0 when empty).
+pub fn max_id_tx(mut tx: sql.Tx) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<i64>(sql"SELECT coalesce(max(id), 0) FROM tickets")? ?? 0
+}
+
+/// Counts tickets in `project_id` not yet marked `done`.
+pub fn open_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM tickets WHERE project_id = $project_id AND stage != 'done'".scalar_opt<i64>()? ?? 0
+}
+
+/// Counts tickets currently sitting in `triage` for `project_id`.
+pub fn triage_count(project_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM tickets WHERE project_id = $project_id AND stage = 'triage'".scalar_opt<i64>()? ?? 0
+}
+
+priv fn search_term(q: str) -> str {
+    arbo.core.token.prefix_of(std.text.lower(std.text.trim(q)), 100)
+}
+
+/// Loads one page of triage tickets across all projects (or those owned by `owner`).
+pub fn triage_across(
+    owner: Option<i64>,
+    q: str,
+    sort: str,
+    limit: i64,
+    offset: i64,
+) -> Vec<TriageRow> needs { sql.Db } fails { sql.Error } {
+    let needle = search_term(q)
+    let order = if sort == "oldest" {
+        "created_at ASC, id ASC"
+    } else if sort == "project" {
+        "(SELECT name FROM projects WHERE id = project_id) COLLATE NOCASE, created_at DESC, id DESC"
+    } else if sort == "project_desc" {
+        "(SELECT name FROM projects WHERE id = project_id) COLLATE NOCASE DESC, created_at DESC, id DESC"
+    } else {
+        "created_at DESC, id DESC"
+    }
+    let rows = sql"""
+        SELECT project_id, number, title, created_at,
+               (SELECT count(*) FROM ticket_images WHERE ticket_id = tickets.id) AS image_count
+        FROM tickets
+        WHERE stage = 'triage'
+          AND ($owner IS NULL OR project_id IN (SELECT id FROM projects WHERE owner_id = $owner))
+          AND ($needle = '' OR instr(lower(title), $needle) > 0 OR ('#' || number) = $needle
+               OR project_id IN (SELECT id FROM projects WHERE instr(lower(name), $needle) > 0))
+        ORDER BY ${sql.unsafe_raw(order)}
+        LIMIT $limit OFFSET $offset
+    """.query_as<RawTriageRow>()?
+    let out: Vec<TriageRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(TriageRow {
+            project_id: rows[i].project_id,
+            number: rows[i].number,
+            title: rows[i].title.clone(),
+            created_at: rows[i].created_at,
+            image_count: rows[i].image_count,
+        })
+    }
+    out
+}
+
+/// Counts triage tickets across projects matching `owner` and `q`.
+pub fn count_triage_across(owner: Option<i64>, q: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let needle = search_term(q)
+    sql"""
+        SELECT count(*) FROM tickets
+        WHERE stage = 'triage'
+          AND ($owner IS NULL OR project_id IN (SELECT id FROM projects WHERE owner_id = $owner))
+          AND ($needle = '' OR instr(lower(title), $needle) > 0 OR ('#' || number) = $needle
+               OR project_id IN (SELECT id FROM projects WHERE instr(lower(name), $needle) > 0))
+    """.scalar_opt<i64>()? ?? 0
+}

@@ -1,0 +1,230 @@
+namespace arbo.server.projects
+
+priv const PNG_1X1_DATA_URL: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+priv fn next_seed(state: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(state, |mut c: u64| -> u64 {
+        let next = c + 1
+        c = next
+        next
+    })
+}
+
+priv layer SeqRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(500)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(next_seed(state), n)
+    }
+}
+
+priv fn repeat_ch(n: u64, ch: str) -> str {
+    let out = std.text.with_capacity(n * ch.len())
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn make_input(name: str, homepage: str, description: str, owner_email: str, icon: str) -> ProjectInput {
+    ProjectInput {
+        name: name.clone(),
+        owner_email: owner_email.clone(),
+        description: description.clone(),
+        homepage_url: homepage.clone(),
+        icon: icon.clone(),
+    }
+}
+
+test "allowlist parses IPv4/IPv6 single IPs and CIDRs and normalizes entries" {
+    let list = "10.20.0.0/16,192.168.1.7,fd00::/8,2001:db8::1"
+    assert arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("10.20.5.9")?)
+    assert !arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("10.21.0.1")?)
+    assert arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("192.168.1.7")?)
+    assert !arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("192.168.1.8")?)
+    assert arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("fd12::1")?)
+    assert !arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("fe80::1")?)
+    assert arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("2001:db8::1")?)
+    assert !arbo.server.projects.allowlist.contains(list, std.sys.IpAddr.parse("2001:db8::2")?)
+    assert arbo.server.projects.allowlist.contains("0.0.0.0/0", std.sys.IpAddr.parse("8.8.8.8")?)
+    assert arbo.server.projects.allowlist.contains("::/0", std.sys.IpAddr.parse("2001:db8::cafe")?)
+    assert !arbo.server.projects.allowlist.contains("10.0.0.0/8", std.sys.IpAddr.parse("fd00::1")?)
+    assert arbo.server.projects.allowlist.contains("192.168.1.0/25", std.sys.IpAddr.parse("192.168.1.127")?)
+    assert !arbo.server.projects.allowlist.contains("192.168.1.0/25", std.sys.IpAddr.parse("192.168.1.128")?)
+
+    assert arbo.server.projects.allowlist.normalize(" 10.0.0.0/8 ,\n1.2.3.4 , ") == .Ok(.Some("10.0.0.0/8,1.2.3.4"))
+    assert arbo.server.projects.allowlist.normalize("  \n, ") == .Ok(.None)
+    assert arbo.server.projects.allowlist.normalize("10.0.0.0/33") == .Err("10.0.0.0/33")
+    assert arbo.server.projects.allowlist.normalize("fd00::/129") == .Err("fd00::/129")
+    assert arbo.server.projects.allowlist.normalize("10.0.0.0/+8") == .Err("10.0.0.0/+8")
+    assert arbo.server.projects.allowlist.normalize("10.0.0.0/8,intranet,bad2") == .Err("intranet")
+}
+
+test "slug_for normalizes names, truncates to 40 bytes, and falls back to project" {
+    assert slug_for("  Customer Portal (EU)! ", "ab2cd3") == "customer-portal-eu-ab2cd3"
+    assert slug_for("Kasir ☕ Toko", "ab2cd3") == "kasir-toko-ab2cd3"
+    let long_slug = slug_for(repeat_ch(40, "a-"), "ab2cd3")
+    assert long_slug.len() <= 40
+    assert !long_slug.contains("--")
+    assert long_slug.ends_with("-ab2cd3")
+    assert !long_slug.ends_with("--ab2cd3")
+    assert slug_for("☕☕", "ab2cd3") == "project-ab2cd3"
+}
+
+test "secrets validate bounds, cap at 20, block delete in use, and isolate projects" {
+    assert arbo.server.projects.secrets.valid_name("REPORT_API_TOKEN")
+    assert arbo.server.projects.secrets.valid_name("svc-1")
+    assert arbo.server.projects.secrets.valid_name(repeat_ch(60, "x"))
+    assert !arbo.server.projects.secrets.valid_name("")
+    assert !arbo.server.projects.secrets.valid_name("has space")
+    assert !arbo.server.projects.secrets.valid_name(repeat_ch(61, "x"))
+    assert !arbo.server.projects.secrets.valid_name("café")
+    assert arbo.server.projects.secrets.valid_value("a")
+    assert arbo.server.projects.secrets.valid_value(repeat_ch(4096, "v"))
+    assert !arbo.server.projects.secrets.valid_value("")
+    assert !arbo.server.projects.secrets.valid_value(repeat_ch(4097, "v"))
+
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = arbo.server.app.init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "correct-horse-1", 1000)?
+        let p1 = create(admin, make_input("Alpha", "https://alpha.example", "", "", ""), 1000)?
+        let p2 = create(admin, make_input("Beta", "https://beta.example", "", "", ""), 1000)?
+
+        let sid = arbo.server.projects.secrets.create(p1.id, "  TOKEN_A ", "super-secret-value", 1001)?
+        let listed = arbo.server.projects.secrets.list(p1.id)?
+        assert listed.len() == 1
+        assert listed[0].name == "TOKEN_A"
+        assert listed[0].used_by == 0
+        assert !std.json.encode(listed).contains("super-secret-value")
+
+        let dup_res: Result<i64, arbo.server.projects.secrets.Error> = try {
+            .Ok(arbo.server.projects.secrets.create(p1.id, "TOKEN_A", "other", 1002)?)
+        } catch {
+            arbo.server.projects.secrets.Error.NameTaken => .Err(.NameTaken),
+            err => fail err,
+        }
+        assert dup_res == .Err(.NameTaken)
+
+        arbo.server.projects.secrets.replace(p1.id, sid, "rotated-value", 1003)?
+        let raw_val = sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+            arbo.server.projects.secrets.value_of_tx(mut tx, p1.id, sid)?
+        })?
+        assert raw_val == .Some("rotated-value")
+
+        let cross_del: Result<bool, arbo.server.projects.secrets.Error> = try {
+            arbo.server.projects.secrets.delete(p2.id, sid)?
+            .Ok(true)
+        } catch {
+            arbo.server.projects.secrets.Error.NotFound => .Err(.NotFound),
+            err => fail err,
+        }
+        assert cross_del == .Err(.NotFound)
+
+        let _ = sql"""
+            INSERT INTO monitors (project_id, name, url, next_check_at, auth_kind, auth_secret_id)
+            VALUES (${p1.id}, ${"API"}, ${"https://alpha.example/health"}, ${2000i64}, ${"bearer"}, $sid)
+        """.exec()?
+        let in_use: Result<bool, arbo.server.projects.secrets.Error> = try {
+            arbo.server.projects.secrets.delete(p1.id, sid)?
+            .Ok(true)
+        } catch {
+            arbo.server.projects.secrets.Error.InUse { who } => .Err(.InUse { who }),
+            err => fail err,
+        }
+        assert in_use == .Err(.InUse { who: "1 monitor" })
+        assert arbo.server.projects.secrets.list(p1.id)?[0].used_by == 1
+
+        let _ = sql"DELETE FROM monitors WHERE project_id = ${p1.id}".exec()?
+        arbo.server.projects.secrets.delete(p1.id, sid)?
+        assert arbo.server.projects.secrets.list(p1.id)?.is_empty()
+
+        for i in 0..arbo.core.caps.SECRETS_PER_PROJECT {
+            let _ = arbo.server.projects.secrets.create(p1.id, "S_$i", "val-$i", 1010 + i)?
+        }
+        let full_res: Result<i64, arbo.server.projects.secrets.Error> = try {
+            .Ok(arbo.server.projects.secrets.create(p1.id, "OVER", "val", 2000)?)
+        } catch {
+            arbo.server.projects.secrets.Error.Full => .Err(.Full),
+            err => fail err,
+        }
+        assert full_res == .Err(.Full)
+    }
+}
+
+test "pins enforce cap of 6 and keys enforce ak_ prefix and cap of 20" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory } {
+        let _ = arbo.server.app.init_database()?
+        let admin = arbo.server.accounts.create_super_admin("admin@example.com", "correct-horse-1", 1000)?
+        let list_p: Vec<Project> = []
+        for i in 0..7i64 {
+            list_p.push(create(admin, make_input("Proj $i", "https://p$i.example", "desc $i", "", PNG_1X1_DATA_URL), 1000 + i)?)
+        }
+
+        for i in 0..6i64 {
+            pin_set(admin.id, list_p[i.to_u64()], true, 2000 + i)?
+        }
+        // Re-pinning an already-pinned project stays idempotent at the cap.
+        pin_set(admin.id, list_p[0], true, 2010)?
+        let pin_full: Result<bool, Error> = try {
+            pin_set(admin.id, list_p[6], true, 2011)?
+            .Ok(true)
+        } catch {
+            Error.PinFull { name } => .Err(.PinFull { name }),
+            err => fail err,
+        }
+        assert pin_full == .Err(.PinFull { name: "Proj 6" })
+        assert pin_ids(.Some(admin.id))?.len() == 6
+
+        pin_set(admin.id, list_p[0], false, 2012)?
+        pin_set(admin.id, list_p[6], true, 2013)?
+        assert pin_ids(.Some(admin.id))?.len() == 6
+        assert pin_ids(.None)?.is_empty()
+
+        let first = list_p[0].clone()
+        let first_key = create_key(first.id, "CI", .Read)?
+        assert first_key.starts_with("ak_")
+        let keys = list_keys(first.id)?
+        assert keys.len() == 1
+        assert keys[0].prefix == arbo.core.token.prefix_of(first_key, 9)
+        assert keys[0].prefix.len() == 9
+        assert keys[0].scope == "read"
+
+        for i in 1..arbo.core.caps.KEYS_PER_PROJECT {
+            let _ = create_key(first.id, "Key $i", .RefIds)?
+        }
+        let full_key: Result<str, Error> = try {
+            .Ok(create_key(first.id, "Overflow", .Write)?)
+        } catch {
+            Error.Full { message } => .Err(.Full { message }),
+            err => fail err,
+        }
+        assert full_key is .Err(.Full { .. })
+
+        revoke_key(first.id, keys[0].id, 3000)?
+        let replacement = create_key(first.id, "Replacement", .Write)?
+        assert replacement.starts_with("ak_")
+
+        // Paging with extreme page number clamps cleanly without overflow.
+        let paged = page_for(admin, ListAt {
+            q: "",
+            owner: "",
+            sort: .Name,
+            state: .All,
+            page: std.i64.MAX,
+            page_size: arbo.core.caps.PROJECTS_PAGE,
+        })?
+        assert paged.total == 7
+        assert paged.projects.is_empty()
+
+        let bad_del: Result<bool, Error> = try {
+            delete(first, "Wrong Name")?
+            .Ok(true)
+        } catch {
+            Error.ConfirmMismatch => .Err(.ConfirmMismatch),
+            err => fail err,
+        }
+        assert bad_del == .Err(.ConfirmMismatch)
+        delete(first, "  Proj 0  ")?
+        assert find_public(first.slug)? is .None
+    }
+}

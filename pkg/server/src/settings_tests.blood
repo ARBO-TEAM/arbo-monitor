@@ -1,0 +1,191 @@
+namespace arbo.server.settings
+
+test "seed_defaults populates Monita defaults idempotently" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = arbo.server.schema.apply_init()?
+        seed_defaults()?
+        seed_defaults()?
+
+        assert get("check_concurrency")? == 50
+        assert get("rl_ip_per_min")? == 60
+        assert get("rl_key_per_min")? == 120
+        assert get("rl_ping_per_s")? == 1
+        assert get("tickets_per_ref_per_day")? == 5
+        assert get("tickets_per_project_per_day")? == 100
+
+        let items = all()?
+        assert items.len() == 5
+        assert items[0] == ("check_concurrency", 50)
+        assert items[4] == ("tickets_per_project_per_day", 100)
+    }
+}
+
+test "get, get_or, set validate keys and bounds" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = arbo.server.schema.apply_init()?
+        seed_defaults()?
+
+        set("check_concurrency", 120)?
+        assert get("check_concurrency")? == 120
+        assert get_or("check_concurrency", 1) == 120
+        assert get_or("missing_key", 77) == 77
+
+        let unknown = try {
+            let _ = get("missing_key")?
+            "ok"
+        } catch {
+            Error.UnknownKey { .. } => "unknown"
+            Error.OutOfRange { .. } => "range"
+            Error.InvalidValue { .. } => "invalid"
+            sql.Error.Connection
+                | sql.Error.Busy
+                | sql.Error.Timeout
+                | sql.Error.UniqueViolation
+                | sql.Error.ForeignKeyViolation
+                | sql.Error.Constraint
+                | sql.Error.Syntax { .. }
+                | sql.Error.NotFound
+                | sql.Error.Decode
+                | sql.Error.Transaction
+                | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage
+                | sql.Error.Internal => "sql"
+        }
+        assert unknown == "unknown"
+
+        let set_unknown = try {
+            set("missing_key", 10)?
+            "ok"
+        } catch {
+            Error.UnknownKey { .. } => "unknown"
+            Error.OutOfRange { .. } => "range"
+            Error.InvalidValue { .. } => "invalid"
+            sql.Error.Connection
+                | sql.Error.Busy
+                | sql.Error.Timeout
+                | sql.Error.UniqueViolation
+                | sql.Error.ForeignKeyViolation
+                | sql.Error.Constraint
+                | sql.Error.Syntax { .. }
+                | sql.Error.NotFound
+                | sql.Error.Decode
+                | sql.Error.Transaction
+                | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage
+                | sql.Error.Internal => "sql"
+        }
+        assert set_unknown == "unknown"
+
+        let low = try {
+            set("check_concurrency", 0)?
+            "ok"
+        } catch {
+            Error.UnknownKey { .. } => "unknown"
+            Error.OutOfRange { .. } => "range"
+            Error.InvalidValue { .. } => "invalid"
+            sql.Error.Connection
+                | sql.Error.Busy
+                | sql.Error.Timeout
+                | sql.Error.UniqueViolation
+                | sql.Error.ForeignKeyViolation
+                | sql.Error.Constraint
+                | sql.Error.Syntax { .. }
+                | sql.Error.NotFound
+                | sql.Error.Decode
+                | sql.Error.Transaction
+                | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage
+                | sql.Error.Internal => "sql"
+        }
+        assert low == "range"
+
+        let high = try {
+            set("check_concurrency", 501)?
+            "ok"
+        } catch {
+            Error.UnknownKey { .. } => "unknown"
+            Error.OutOfRange { max: 500, .. } => "range500"
+            Error.OutOfRange { .. } => "range"
+            Error.InvalidValue { .. } => "invalid"
+            sql.Error.Connection
+                | sql.Error.Busy
+                | sql.Error.Timeout
+                | sql.Error.UniqueViolation
+                | sql.Error.ForeignKeyViolation
+                | sql.Error.Constraint
+                | sql.Error.Syntax { .. }
+                | sql.Error.NotFound
+                | sql.Error.Decode
+                | sql.Error.Transaction
+                | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage
+                | sql.Error.Internal => "sql"
+        }
+        assert high == "range500"
+
+        set("rl_key_per_min", 1_000_000)?
+        assert get("rl_key_per_min")? == 1_000_000
+    }
+}
+
+test "get_raw and set_raw upsert cleanly" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = arbo.server.schema.apply_init()?
+        assert get_raw("last_rollup_day")? == .None
+        set_raw("last_rollup_day", "2026-12-23")?
+        assert get_raw("last_rollup_day")? == .Some("2026-12-23")
+        set_raw("last_rollup_day", "2026-12-24")?
+        assert get_raw("last_rollup_day")? == .Some("2026-12-24")
+    }
+}
+
+test "utc_offset validates range and quarter-hour steps" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = arbo.server.schema.apply_init()?
+        assert utc_offset()? == 0
+        assert set_utc_offset(420)?
+        assert utc_offset()? == 420
+        assert set_utc_offset(-720)?
+        assert utc_offset()? == -720
+        assert set_utc_offset(840)?
+        assert utc_offset()? == 840
+        assert !set_utc_offset(-721)?
+        assert !set_utc_offset(841)?
+        assert !set_utc_offset(10)?
+        assert utc_offset()? == 840
+    }
+}
+
+test "MailSettings round-trips through JSON and clears on None" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = arbo.server.schema.apply_init()?
+        assert mail()? == .None
+
+        let saved = arbo.core.config.MailSettings {
+            host: "smtp.example.com",
+            port: 587,
+            security: "starttls",
+            user: .Some("mailer"),
+            password: .Some("s3cr\"et\\pass"),
+            from: "ARBO <alerts@example.com>",
+            skip_verify: true,
+        }
+        set_mail(.Some(saved.clone()))?
+        assert mail()? == .Some(saved)
+
+        let anon = arbo.core.config.MailSettings {
+            host: "localhost",
+            port: 25,
+            security: "none",
+            user: .None,
+            password: .None,
+            from: "arbo@localhost",
+            skip_verify: false,
+        }
+        set_mail(.Some(anon.clone()))?
+        assert mail()? == .Some(anon)
+
+        set_mail(.None)?
+        assert mail()? == .None
+    }
+}

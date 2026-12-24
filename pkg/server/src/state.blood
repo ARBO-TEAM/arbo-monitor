@@ -1,0 +1,162 @@
+namespace arbo.server.state
+
+/// SEC-19 request body limit for non-ping endpoints (128 KiB).
+pub const MAX_BODY_BYTES: u64 = 128 * 1024
+
+/// Maximum acceptable scheduler tick lag before `/healthz` reports 503.
+pub const MAX_SCHEDULER_LAG_S: i64 = 30
+
+/// Server binary and `/healthz` version string.
+pub const VERSION: str = "0.1.0"
+
+/// Shared process state passed to HTTP handlers and background loops.
+pub linear struct AppState {
+    pub config: arbo.core.config.Config
+    pub last_tick: std.sync.Shared<std.sync.Atomic<i64>>
+    /// Initialized to `std.i64.MAX` so idle scheduler ticks execute zero DB queries.
+    pub next_monitor_at: std.sync.Shared<std.sync.Atomic<i64>>
+    pub next_heartbeat_at: std.sync.Shared<std.sync.Atomic<i64>>
+    pub next_outbox_at: std.sync.Shared<std.sync.Atomic<i64>>
+    pub stopping: std.sync.Shared<std.sync.Atomic<bool>>
+    pub limiter: std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>
+    pub slow_servers: std.sync.Shared<std.sync.Mutex<arbo.server.notify.delivery.SlowServers>>
+    pub image_turns: arbo.server.tickets.turns.Turns
+    pub storage_cfg: std.sync.Shared<std.sync.Mutex<arbo.server.storage.Settings>>
+    pub static_dir: Option<str>
+}
+
+/// Allocates shared state using the caller-supplied SipHash key for rate limiting and slow-server tracking.
+pub fn AppState.new(config: arbo.core.config.Config, key: std.crypto.SipKey) -> AppState {
+    AppState {
+        config: config.clone(),
+        last_tick: std.sync.Shared.new_atomic<i64>(0),
+        next_monitor_at: std.sync.Shared.new_atomic<i64>(std.i64.MAX),
+        next_heartbeat_at: std.sync.Shared.new_atomic<i64>(std.i64.MAX),
+        next_outbox_at: std.sync.Shared.new_atomic<i64>(std.i64.MAX),
+        stopping: std.sync.Shared.new_atomic<bool>(false),
+        limiter: std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(arbo.core.rate_limit.Limiter.with_key(key)),
+        slow_servers: std.sync.Shared.new_mutex<arbo.server.notify.delivery.SlowServers>(
+            arbo.server.notify.delivery.SlowServers.with_key(key),
+        ),
+        image_turns: arbo.server.tickets.turns.Turns.new(),
+        storage_cfg: std.sync.Shared.new_mutex<arbo.server.storage.Settings>(
+            arbo.server.storage.Settings.default(),
+        ),
+        static_dir: .None,
+    }
+}
+
+/// Returns `s` configured to serve static and SPA assets from `dir`.
+pub fn AppState.with_static_dir(move s: AppState, dir: Option<str>) -> AppState {
+    let AppState {
+        config,
+        last_tick,
+        next_monitor_at,
+        next_heartbeat_at,
+        next_outbox_at,
+        stopping,
+        limiter,
+        slow_servers,
+        image_turns,
+        storage_cfg,
+        static_dir: _,
+    } = move s
+    AppState {
+        config,
+        last_tick,
+        next_monitor_at,
+        next_heartbeat_at,
+        next_outbox_at,
+        stopping,
+        limiter,
+        slow_servers,
+        image_turns,
+        storage_cfg,
+        static_dir: dir.clone(),
+    }
+}
+
+/// Increments the refcount of every shared handle in `s`.
+pub fn AppState.share(s: AppState) -> AppState {
+    AppState {
+        config: s.config.clone(),
+        last_tick: std.sync.Shared.share(s.last_tick),
+        next_monitor_at: std.sync.Shared.share(s.next_monitor_at),
+        next_heartbeat_at: std.sync.Shared.share(s.next_heartbeat_at),
+        next_outbox_at: std.sync.Shared.share(s.next_outbox_at),
+        stopping: std.sync.Shared.share(s.stopping),
+        limiter: std.sync.Shared.share(s.limiter),
+        slow_servers: std.sync.Shared.share(s.slow_servers),
+        image_turns: arbo.server.tickets.turns.Turns.share(s.image_turns),
+        storage_cfg: std.sync.Shared.share(s.storage_cfg),
+        static_dir: s.static_dir.clone(),
+    }
+}
+
+/// Releases every shared handle owned by `s`.
+pub fn AppState.release(move s: AppState) {
+    let AppState {
+        config: _,
+        last_tick,
+        next_monitor_at,
+        next_heartbeat_at,
+        next_outbox_at,
+        stopping,
+        limiter,
+        slow_servers,
+        image_turns,
+        storage_cfg,
+        static_dir: _,
+    } = move s
+    std.sync.Shared.release_atomic<i64>(move last_tick)
+    std.sync.Shared.release_atomic<i64>(move next_monitor_at)
+    std.sync.Shared.release_atomic<i64>(move next_heartbeat_at)
+    std.sync.Shared.release_atomic<i64>(move next_outbox_at)
+    std.sync.Shared.release_atomic<bool>(move stopping)
+    std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move limiter)
+    std.sync.Shared.release_mutex<arbo.server.notify.delivery.SlowServers>(move slow_servers)
+    arbo.server.tickets.turns.Turns.release(move image_turns)
+    std.sync.Shared.release_mutex<arbo.server.storage.Settings>(move storage_cfg)
+}
+
+/// Reads an `i64` from a shared atomic slot.
+pub fn atomic_get_i64(slot: std.sync.Shared<std.sync.Atomic<i64>>) -> i64 {
+    std.sync.Shared.with<std.sync.Atomic<i64>, i64>(slot, |a: std.sync.Atomic<i64>| -> i64 {
+        std.sync.Atomic.load(a, .Acquire)
+    })
+}
+
+/// Writes an `i64` into a shared atomic slot.
+pub fn atomic_set_i64(slot: std.sync.Shared<std.sync.Atomic<i64>>, value: i64) {
+    std.sync.Shared.with<std.sync.Atomic<i64>, ()>(slot, |a: std.sync.Atomic<i64>| {
+        std.sync.Atomic.store(a, value, .Release)
+    })
+}
+
+/// Reads a `bool` from a shared atomic slot.
+pub fn atomic_get_bool(slot: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(slot, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, .Acquire)
+    })
+}
+
+/// Writes a `bool` into a shared atomic slot.
+pub fn atomic_set_bool(slot: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(slot, |a: std.sync.Atomic<bool>| {
+        std.sync.Atomic.store(a, value, .Release)
+    })
+}
+
+/// Clears scheduler due-time caches back to idle (`i64.MAX`) and forgets slow webhook servers.
+pub fn AppState.reset_due_caches(s: AppState) {
+    atomic_set_i64(s.next_monitor_at, std.i64.MAX)
+    atomic_set_i64(s.next_heartbeat_at, std.i64.MAX)
+    atomic_set_i64(s.next_outbox_at, std.i64.MAX)
+    std.sync.Shared.with_mutex<arbo.server.notify.delivery.SlowServers, ()>(
+        s.slow_servers,
+        |mut slow: arbo.server.notify.delivery.SlowServers| {
+            slow.clear()
+        },
+    )
+    arbo.server.tickets.turns.Turns.clear(s.image_turns)
+}

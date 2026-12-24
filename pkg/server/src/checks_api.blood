@@ -1,0 +1,1623 @@
+namespace arbo.server.checks.api
+
+priv const R_OPTIONS: u32 = 300
+priv const R_MON_LIST: u32 = 301
+priv const R_MON_CREATE: u32 = 302
+priv const R_MON_DETAIL: u32 = 303
+priv const R_MON_UPDATE: u32 = 304
+priv const R_MON_DELETE: u32 = 305
+priv const R_MON_PAUSED: u32 = 306
+priv const R_MON_BATCH: u32 = 307
+priv const R_MON_PIN_PUT: u32 = 308
+priv const R_MON_PIN_DEL: u32 = 309
+priv const R_HB_LIST: u32 = 310
+priv const R_HB_CREATE: u32 = 311
+priv const R_HB_DETAIL: u32 = 312
+priv const R_HB_UPDATE: u32 = 313
+priv const R_HB_DELETE: u32 = 314
+priv const R_HB_PAUSED: u32 = 315
+priv const R_HB_BATCH: u32 = 316
+priv const R_HB_PIN_PUT: u32 = 317
+priv const R_HB_PIN_DEL: u32 = 318
+priv const R_V1_MON_LIST: u32 = 319
+priv const R_V1_MON_CREATE: u32 = 320
+priv const R_V1_MON_DETAIL: u32 = 321
+priv const R_V1_MON_UPDATE: u32 = 322
+priv const R_V1_MON_DELETE: u32 = 323
+priv const R_V1_MON_PAUSED: u32 = 324
+priv const R_V1_MON_BATCH: u32 = 325
+priv const R_V1_HB_LIST: u32 = 326
+priv const R_V1_HB_CREATE: u32 = 327
+priv const R_V1_HB_DETAIL: u32 = 328
+priv const R_V1_HB_UPDATE: u32 = 329
+priv const R_V1_HB_DELETE: u32 = 330
+priv const R_V1_HB_PAUSED: u32 = 331
+priv const R_V1_HB_BATCH: u32 = 332
+priv const R_PING_GET: u32 = 333
+priv const R_PING_HEAD: u32 = 334
+priv const R_PING_POST: u32 = 335
+priv const R_PING_FAIL_GET: u32 = 336
+priv const R_PING_FAIL_HEAD: u32 = 337
+priv const R_PING_FAIL_POST: u32 = 338
+
+priv const MONITORS_PAGE: i64 = 25
+priv const HIDDEN: str = "(hidden)"
+priv const CAUSE_CHUNK_BYTES: u64 = 256
+
+@derive(std.Json)
+priv struct ChoiceView {
+    value: i64
+    label: str
+}
+
+@derive(Copy, std.Json)
+priv struct FailsBoundsView {
+    min: i64
+    max: i64
+}
+
+@derive(std.Json)
+priv struct MonitorDefaultsView {
+    interval_s: i64
+    timeout_s: i64
+    expected_status: str
+    severity: str
+}
+
+@derive(std.Json)
+priv struct HeartbeatDefaultsView {
+    period_s: i64
+    grace_s: i64
+    severity: str
+}
+
+@derive(std.Json)
+priv struct OptionsView {
+    intervals: Vec<ChoiceView>
+    periods: Vec<ChoiceView>
+    graces: Vec<ChoiceView>
+    fails: FailsBoundsView
+    monitor: MonitorDefaultsView
+    locations: Vec<arbo.server.checks.locations.LocationChoice>
+    heartbeat: HeartbeatDefaultsView
+}
+
+@derive(Copy, std.Json)
+priv struct IdView {
+    id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct CountView {
+    count: u64
+}
+
+@derive(std.Json)
+priv struct SummaryView {
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct LastCheckView {
+    checked_at: i64
+    ok: bool
+    summary: str
+}
+
+@derive(std.Json)
+priv struct MonitorView {
+    id: i64
+    name: str
+    kind: str
+    url: str
+    expected_address: Option<str>
+    cert_warn_days: Option<i64>
+    cert_expires_at: Option<i64>
+    interval_s: i64
+    every: str
+    timeout_s: i64
+    expected_status: str
+    keyword: Option<str>
+    skip_tls_verify: bool
+    severity: str
+    is_public: bool
+    alert: bool
+    auto_incident: bool
+    fails_to_open: i64
+    quorum: i64
+    method: str
+    headers: str
+    body: Option<str>
+    auth_kind: str
+    auth_secret_id: Option<i64>
+    auth_secret_name: Option<str>
+    auth_user: Option<str>
+    auth_header: Option<str>
+    created_at: i64
+    next_check_at: i64
+    state: str
+    paused_at: Option<i64>
+    last: Option<LastCheckView>
+}
+
+@derive(std.Json)
+priv struct MonitorRowView {
+    id: i64
+    name: str
+    kind: str
+    url: str
+    expected_address: Option<str>
+    cert_warn_days: Option<i64>
+    cert_expires_at: Option<i64>
+    interval_s: i64
+    every: str
+    timeout_s: i64
+    expected_status: str
+    keyword: Option<str>
+    skip_tls_verify: bool
+    severity: str
+    is_public: bool
+    alert: bool
+    auto_incident: bool
+    fails_to_open: i64
+    quorum: i64
+    method: str
+    headers: str
+    body: Option<str>
+    auth_kind: str
+    auth_secret_id: Option<i64>
+    auth_secret_name: Option<str>
+    auth_user: Option<str>
+    auth_header: Option<str>
+    created_at: i64
+    next_check_at: i64
+    state: str
+    paused_at: Option<i64>
+    last: Option<LastCheckView>
+    day: Option<arbo.server.checks.chart.Day>
+    pinned: bool
+    covered: bool
+}
+
+@derive(std.Json)
+priv struct MonitorListView {
+    monitors: Vec<MonitorRowView>
+    summary: SummaryView
+}
+
+@derive(std.Json)
+priv struct MaintenanceView {
+    id: i64
+    title: str
+    ends_at: i64
+}
+
+@derive(std.Json)
+priv struct InsightView {
+    title: str
+    range: str
+    total: i64
+    ok: i64
+    mean_ms: Option<i64>
+    chart: arbo.server.checks.chart.Chart
+    periods: Vec<arbo.server.incidents.Period>
+}
+
+@derive(std.Json)
+priv struct MonitorDetailView {
+    monitor: MonitorView
+    stats: Vec<arbo.server.checks.chart.Stat>
+    insight: InsightView
+    checks: Vec<arbo.server.checks.CheckRow>
+    older: Option<str>
+    location_ids: Vec<i64>
+    places: Vec<arbo.server.checks.locations.PlaceView>
+    maintenance: Option<MaintenanceView>
+}
+
+@derive(std.Json)
+priv struct HeartbeatRowView {
+    id: i64
+    name: str
+    period_s: i64
+    grace_s: i64
+    every: str
+    grace: str
+    severity: str
+    is_public: bool
+    alert: bool
+    auto_incident: bool
+    last_ping_at: Option<i64>
+    last: Option<arbo.server.checks.LastPing>
+    deadline_at: Option<i64>
+    created_at: i64
+    state: str
+    paused_at: Option<i64>
+    due: arbo.server.checks.chart.Due
+    pinned: bool
+    covered: bool
+}
+
+@derive(std.Json)
+priv struct HeartbeatView {
+    id: i64
+    name: str
+    period_s: i64
+    grace_s: i64
+    every: str
+    grace: str
+    severity: str
+    is_public: bool
+    alert: bool
+    auto_incident: bool
+    last_ping_at: Option<i64>
+    last: Option<arbo.server.checks.LastPing>
+    deadline_at: Option<i64>
+    created_at: i64
+    state: str
+    paused_at: Option<i64>
+    due: arbo.server.checks.chart.Due
+}
+
+@derive(std.Json)
+priv struct HeartbeatListView {
+    heartbeats: Vec<HeartbeatRowView>
+    summary: SummaryView
+}
+
+@derive(std.Json)
+priv struct HeartbeatDetailView {
+    heartbeat: HeartbeatView
+    ping_url: Option<str>
+    stats: Vec<arbo.server.checks.chart.Stat>
+    insight: InsightView
+    pings: Vec<arbo.server.checks.PingRow>
+    older: Option<str>
+    maintenance: Option<MaintenanceView>
+}
+
+/// Masks custom header values while keeping header names visible to read-only viewers (SEC-22).
+pub fn hide_header_values(headers: str) -> str {
+    if headers.is_empty() {
+        return ""
+    }
+    let lines = std.text.split(headers, "\n")
+    let out = std.text.with_capacity(headers.len())
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let line = lines[i]
+        let clean: str = if line.ends_with("\r") && line.len() > 0 {
+            let cut = std.text.get_view(line, 0, line.len() - 1) ?? ""
+            cut.to_owned()
+        } else {
+            line.clone()
+        }
+        let pair_opt: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(clean, ":")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        match pair_opt {
+            .Some(pair) => out.push("${pair.before}: $HIDDEN"),
+            .None => out.push(HIDDEN),
+        }
+    }
+    out
+}
+
+/// Replaces a URL's query string or fragment with `(hidden)` for read-only viewers (SEC-22).
+pub fn hide_query(url: str) -> str {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            let prefix = std.text.get_view(url, 0, i) ?? ""
+            let sep = if b == '?' { "?" } else { "#" }
+            return "$prefix$sep$HIDDEN"
+        }
+    }
+    url.clone()
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "checks operation failed" })
+}
+
+priv fn plain_response(status: u16, body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: "",
+        body: .Text(body.clone()),
+    }
+}
+
+priv fn contains_id(ids: [i64], target: i64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cursor(raw_opt: Option<str>) -> Option<(i64, i64)> {
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let pair = std.text.split_once(raw, ".") catch {
+        NotFound { .. } => return .None,
+    }
+    let t = std.num.parse_i64(pair.before) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let id = std.num.parse_i64(pair.after) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some((t, id))
+}
+
+priv fn json_i64_or_str(c: std.json.Cursor, key: str, fallback: i64) -> Result<i64, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(f) = field_opt else {
+        return .Ok(fallback)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    match kind {
+        .Null => .Ok(fallback),
+        .Number => {
+            try {
+                .Ok(f.as_i64()?)
+            } catch {
+                std.json.Bad { .. } => .Ok(0),
+            }
+        }
+        .Str => {
+            let s = f.as_str() catch {
+                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+            let t = std.text.trim(s)
+            if t.is_empty() {
+                .Ok(fallback)
+            } else {
+                let parsed = std.num.parse_i64(t) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0i64,
+                }
+                .Ok(parsed)
+            }
+        }
+        _ => .Ok(0),
+    }
+}
+
+priv fn json_opt_i64_or_str(c: std.json.Cursor, key: str) -> Result<Option<i64>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(f) = field_opt else {
+        return .Ok(.None)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    match kind {
+        .Null => .Ok(.None),
+        .Number => {
+            try {
+                .Ok(.Some(f.as_i64()?))
+            } catch {
+                std.json.Bad { .. } => .Ok(.Some(0)),
+            }
+        }
+        .Str => {
+            let s = f.as_str() catch {
+                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+            let t = std.text.trim(s)
+            if t.is_empty() {
+                .Ok(.None)
+            } else {
+                let parsed = std.num.parse_i64(t) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0i64,
+                }
+                .Ok(.Some(parsed))
+            }
+        }
+        _ => .Ok(.Some(0)),
+    }
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Result<Option<str>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(f) = field_opt else {
+        return .Ok(.None)
+    }
+    let kind = f.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    match kind {
+        .Null => .Ok(.None),
+        .Str => {
+            let s = f.as_str() catch {
+                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+            let t = std.text.trim(s)
+            if t.is_empty() { .Ok(.None) } else { .Ok(.Some(t)) }
+        }
+        _ => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+}
+
+priv fn json_i64_array(c: std.json.Cursor, key: str) -> Result<Vec<i64>, http.Response> {
+    let field_opt = c.get_field(key) catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(arr) = field_opt else {
+        return .Ok([])
+    }
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    if !(kind is .Array) {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+    }
+    let out: Vec<i64> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let v = elem.as_i64() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        out.push(v)
+    }
+    .Ok(out)
+}
+
+priv fn dedupe_sorted(move raw: Vec<i64>) -> Vec<i64> {
+    raw.sort()
+    let out: Vec<i64> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let v = raw[i]
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn field_errors_response(errors: [arbo.server.checks.input.FieldError], rename_timeout: bool) -> http.Response {
+    let fields: Vec<(str, str)> = Vec.with_capacity(errors.len())
+    for i in 0..errors.len() {
+        let e = errors[i]
+        let key = if rename_timeout && e.field == "timeout_ms" {
+            "timeout_s"
+        } else {
+            e.field.clone()
+        }
+        fields.push((key, e.message.clone()))
+    }
+    let msg = if fields.is_empty() {
+        "Fix the fields marked below."
+    } else {
+        fields[0].1.clone()
+    }
+    arbo.server.ui.Error.into_response(.Invalid { message: msg, fields })
+}
+
+priv fn refused_monitor(s: arbo.server.checks.Saved) -> http.Response {
+    match s {
+        .Full => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", arbo.core.caps.MONITORS_FULL)),
+        .ForeignSecret => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("auth_secret_id", "Pick a secret of this project.")),
+        .UnknownLocation => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("location_ids", "Pick locations from the list.")),
+        .Done { .. } | .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+    }
+}
+
+priv fn parse_monitor_input(body: [u8]) -> Result<arbo.server.checks.input.MonitorInput, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let name = match arbo.server.ui.json_str_or(c, "name", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let kind = match arbo.server.ui.json_str_or(c, "kind", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let url = match arbo.server.ui.json_str_or(c, "url", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let expected_address = match json_opt_str(c, "expected_address") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let interval_s = match json_i64_or_str(c, "interval_s", 0) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let timeout_s = match json_i64_or_str(c, "timeout_s", 0) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let expected_status = match arbo.server.ui.json_str_or(c, "expected_status", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let keyword = match json_opt_str(c, "keyword") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let skip_tls_verify = match arbo.server.ui.json_bool_or(c, "skip_tls_verify", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let severity = match arbo.server.ui.json_str_or(c, "severity", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let is_public = match arbo.server.ui.json_bool_or(c, "is_public", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let alert = match arbo.server.ui.json_bool_or(c, "alert", true) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auto_incident = match arbo.server.ui.json_bool_or(c, "auto_incident", true) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let fails_to_open = match json_i64_or_str(c, "fails_to_open", 2) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let quorum = match json_i64_or_str(c, "quorum", 1) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let method = match arbo.server.ui.json_str_or(c, "method", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let headers = match arbo.server.ui.json_str_or(c, "headers", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let body_raw = match arbo.server.ui.json_str_or(c, "body", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let body_opt: Option<str> = if std.text.trim(body_raw).is_empty() { .None } else { .Some(body_raw) }
+    let auth_kind = match arbo.server.ui.json_str_or(c, "auth_kind", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auth_secret_id = match json_opt_i64_or_str(c, "auth_secret_id") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auth_user = match json_opt_str(c, "auth_user") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auth_header = match json_opt_str(c, "auth_header") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let cert_warn_days = match json_opt_i64_or_str(c, "cert_warn_days") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let loc_raw = match json_i64_array(c, "location_ids") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(arbo.server.checks.input.MonitorInput {
+        name: std.text.trim(name),
+        kind: std.text.lower(std.text.trim(kind)),
+        url: std.text.trim(url),
+        expected_address,
+        interval_s,
+        timeout_ms: std.i64.saturating_mul(timeout_s, 1_000),
+        expected_status: std.text.trim(expected_status),
+        keyword,
+        skip_tls_verify,
+        severity,
+        is_public,
+        alert,
+        auto_incident,
+        fails_to_open,
+        method: std.text.ascii_upper_str(std.text.trim(method)),
+        headers,
+        body: body_opt,
+        auth_kind: std.text.trim(auth_kind),
+        auth_secret_id,
+        auth_user,
+        auth_header,
+        cert_warn_days,
+        quorum,
+        location_ids: dedupe_sorted(loc_raw),
+    })
+}
+
+priv fn parse_heartbeat_input(body: [u8]) -> Result<arbo.server.checks.input.HeartbeatInput, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let name = match arbo.server.ui.json_str_or(c, "name", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let period_s = match json_i64_or_str(c, "period_s", 0) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let grace_s = match json_i64_or_str(c, "grace_s", -1) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let severity = match arbo.server.ui.json_str_or(c, "severity", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let is_public = match arbo.server.ui.json_bool_or(c, "is_public", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let alert = match arbo.server.ui.json_bool_or(c, "alert", true) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auto_incident = match arbo.server.ui.json_bool_or(c, "auto_incident", true) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(arbo.server.checks.input.HeartbeatInput {
+        name: std.text.trim(name),
+        period_s,
+        grace_s,
+        severity,
+        is_public,
+        alert,
+        auto_incident,
+    })
+}
+
+priv fn to_monitor_view(
+    m: arbo.server.checks.Monitor,
+    state: str,
+    read_only: bool,
+    auth_secret_name: Option<str>,
+) -> MonitorView {
+    let raw_headers = m.headers.clone() ?? ""
+    let headers = if read_only { hide_header_values(raw_headers) } else { raw_headers }
+    let url = if read_only { hide_query(m.url) } else { m.url.clone() }
+    let body: Option<str> = match m.body {
+        .Some(b) => if read_only { .Some(HIDDEN) } else { .Some(b.clone()) },
+        .None => .None,
+    }
+    let auth_user: Option<str> = match m.auth_user {
+        .Some(u) => if read_only { .Some(HIDDEN) } else { .Some(u.clone()) },
+        .None => .None,
+    }
+    let last: Option<LastCheckView> = match m.last {
+        .Some(c) => .Some(LastCheckView {
+            checked_at: c.checked_at,
+            ok: c.ok,
+            summary: arbo.server.checks.chart.check_summary(c),
+        }),
+        .None => .None,
+    }
+    MonitorView {
+        id: m.id,
+        name: m.name.clone(),
+        kind: m.kind.clone(),
+        url,
+        expected_address: m.expected_address.clone(),
+        cert_warn_days: m.cert_warn_days,
+        cert_expires_at: m.cert_expires_at,
+        interval_s: m.interval_s,
+        every: arbo.server.checks.chart.interval_label(m.interval_s),
+        timeout_s: m.timeout_ms / 1_000,
+        expected_status: m.expected_status.clone(),
+        keyword: m.keyword.clone(),
+        skip_tls_verify: m.skip_tls_verify,
+        severity: m.severity.clone(),
+        is_public: m.is_public,
+        alert: m.alert,
+        auto_incident: m.auto_incident,
+        fails_to_open: m.fails_to_open,
+        quorum: m.quorum,
+        method: m.method.clone(),
+        headers,
+        body,
+        auth_kind: m.auth_kind.clone(),
+        auth_secret_id: m.auth_secret_id,
+        auth_secret_name: auth_secret_name.clone(),
+        auth_user,
+        auth_header: m.auth_header.clone(),
+        created_at: m.created_at,
+        next_check_at: m.next_check_at,
+        state: state.clone(),
+        paused_at: m.paused_at,
+        last,
+    }
+}
+
+priv fn to_heartbeat_view(
+    h: arbo.server.checks.Heartbeat,
+    last: Option<arbo.server.checks.LastPing>,
+    state: str,
+    now: i64,
+) -> HeartbeatView {
+    HeartbeatView {
+        id: h.id,
+        name: h.name.clone(),
+        period_s: h.period_s,
+        grace_s: h.grace_s,
+        every: arbo.server.checks.input.duration_label(arbo.server.checks.input.PERIODS_S, h.period_s),
+        grace: arbo.server.checks.input.duration_label(arbo.server.checks.input.GRACES_S, h.grace_s),
+        severity: h.severity.clone(),
+        is_public: h.is_public,
+        alert: h.alert,
+        auto_incident: h.auto_incident,
+        last_ping_at: h.last_ping_at,
+        last: last.clone(),
+        deadline_at: h.deadline_at,
+        created_at: h.created_at,
+        state: state.clone(),
+        paused_at: h.paused_at,
+        due: arbo.server.checks.chart.due(h, now),
+    }
+}
+
+priv fn handle_options(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let intervals: Vec<ChoiceView> = []
+    for i in 0..arbo.server.checks.input.INTERVALS_S.len() {
+        let s = arbo.server.checks.input.INTERVALS_S[i]
+        intervals.push(ChoiceView {
+            value: s,
+            label: arbo.server.checks.chart.interval_label(s),
+        })
+    }
+    let periods: Vec<ChoiceView> = []
+    for i in 0..arbo.server.checks.input.PERIODS_S.len() {
+        let p = arbo.server.checks.input.PERIODS_S[i]
+        periods.push(ChoiceView { value: p.seconds, label: p.label.clone() })
+    }
+    let graces: Vec<ChoiceView> = []
+    for i in 0..arbo.server.checks.input.GRACES_S.len() {
+        let g = arbo.server.checks.input.GRACES_S[i]
+        graces.push(ChoiceView { value: g.seconds, label: g.label.clone() })
+    }
+    let locations = arbo.server.checks.locations.names()?
+    let m = arbo.server.checks.input.MonitorInput.defaults()
+    let h = arbo.server.checks.input.HeartbeatInput.defaults()
+    let view = OptionsView {
+        intervals,
+        periods,
+        graces,
+        fails: FailsBoundsView { min: 1, max: 99 },
+        monitor: MonitorDefaultsView {
+            interval_s: m.interval_s,
+            timeout_s: m.timeout_ms / 1_000,
+            expected_status: m.expected_status,
+            severity: m.severity,
+        },
+        locations,
+        heartbeat: HeartbeatDefaultsView {
+            period_s: h.period_s,
+            grace_s: h.grace_s,
+            severity: h.severity,
+        },
+    }
+    arbo.server.ui.data_json(200, std.json.encode(view))
+}
+
+priv fn handle_mon_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let monitors = arbo.server.checks.list_monitors(p.id)?
+    let states = arbo.server.incidents.team_states_for(p.id, now)?
+    let covered_map = arbo.server.maintenance.covered(p.id, now)?
+    let days = arbo.server.checks.series.last_day_sparklines(p.id, now)?
+    let pinned = arbo.server.checks.pin_ids(user.pin_owner(), p.id, .Monitor)?
+    let ro = user.is_read_only()
+    let states_out: Vec<str> = Vec.with_capacity(monitors.len())
+    let rows: Vec<MonitorRowView> = Vec.with_capacity(monitors.len())
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Monitor, id: m.id }
+        let s = m.state(states.get_cloned(key)).0
+        states_out.push(s.clone())
+        let v = to_monitor_view(m, s, ro, .None)
+        rows.push(MonitorRowView {
+            id: v.id,
+            name: v.name,
+            kind: v.kind,
+            url: v.url,
+            expected_address: v.expected_address,
+            cert_warn_days: v.cert_warn_days,
+            cert_expires_at: v.cert_expires_at,
+            interval_s: v.interval_s,
+            every: v.every,
+            timeout_s: v.timeout_s,
+            expected_status: v.expected_status,
+            keyword: v.keyword,
+            skip_tls_verify: v.skip_tls_verify,
+            severity: v.severity,
+            is_public: v.is_public,
+            alert: v.alert,
+            auto_incident: v.auto_incident,
+            fails_to_open: v.fails_to_open,
+            quorum: v.quorum,
+            method: v.method,
+            headers: v.headers,
+            body: v.body,
+            auth_kind: v.auth_kind,
+            auth_secret_id: v.auth_secret_id,
+            auth_secret_name: v.auth_secret_name,
+            auth_user: v.auth_user,
+            auth_header: v.auth_header,
+            created_at: v.created_at,
+            next_check_at: v.next_check_at,
+            state: v.state,
+            paused_at: v.paused_at,
+            last: v.last,
+            day: days.get_cloned(m.id),
+            pinned: contains_id(pinned.view_of(), m.id),
+            covered: covered_map.get_cloned(key) is .Some(_),
+        })
+    }
+    let (skind, stext) = arbo.server.checks.chart.summary(states_out.view_of(), "monitor")
+    arbo.server.ui.data_json(200, std.json.encode(MonitorListView {
+        monitors: rows,
+        summary: SummaryView { kind: skind, text: stext },
+    }))
+}
+
+priv fn handle_mon_detail(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(m) = arbo.server.checks.find_monitor(p.id, id)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let cursor = parse_cursor(arbo.server.ui.query_param(req, "before"))
+    let range = arbo.server.checks.chart.Range.parse(arbo.server.ui.query_param(req, "range"))
+    let off = arbo.server.settings.utc_offset()?
+    let checks = arbo.server.checks.recent_checks(id, cursor, MONITORS_PAGE, now)?
+    let older: Option<str> = if checks.len().to_i64() == MONITORS_PAGE && !checks.is_empty() {
+        let last_row = checks[checks.len() - 1]
+        .Some("${last_row.checked_at}.${last_row.id}")
+    } else {
+        .None
+    }
+    let item = arbo.server.incidents.ItemRef { kind: .Monitor, id }
+    let states = arbo.server.incidents.team_states_for(p.id, now)?
+    let s = m.state(states.get_cloned(item)).0
+    let ser = arbo.server.checks.series.monitor_series(m, range, now, off)?
+    let report = arbo.server.incidents.availability_periods(item, m.created_at, now, off)?
+    let maint_opt: Option<MaintenanceView> = match arbo.server.maintenance.covering(p.id, .Monitor, id, now)? {
+        .Some(w) => .Some(MaintenanceView { id: w.id, title: w.title, ends_at: w.ends_at }),
+        .None => .None,
+    }
+    let mean_label = match ser.mean_ms {
+        .Some(v) => "$v ms",
+        .None => "–",
+    }
+    let streak_stat = if m.last is .Some(_) {
+        let lbl = if report.streak.down { "Down for" } else { "Up for" }
+        let tone = if report.streak.down { "down" } else { "up" }
+        arbo.server.checks.chart.Stat {
+            label: lbl,
+            value: arbo.core.time.duration(std.i64.saturating_sub(now, report.streak.since)),
+            sub: "since ${arbo.core.time.local(report.streak.since, off)}",
+            tone,
+        }
+    } else {
+        arbo.server.checks.chart.Stat {
+            label: "Created",
+            value: arbo.core.time.ago(report.streak.since, now),
+            sub: "nothing recorded yet",
+            tone: "plain",
+        }
+    }
+    let last_stat = match m.last {
+        .Some(c) => arbo.server.checks.chart.Stat {
+            label: "Last check",
+            value: arbo.core.time.ago(c.checked_at, now),
+            sub: arbo.server.checks.chart.check_summary(c),
+            tone: if c.ok { "up" } else { "down" },
+        },
+        .None => arbo.server.checks.chart.Stat {
+            label: "Last check",
+            value: "Never",
+            sub: "the first runs soon",
+            tone: "plain",
+        },
+    }
+    let inc_stat = if report.periods.len() > 2 {
+        let p30 = report.periods[2]
+        let sub = match p30.longest_s {
+            .Some(ls) => if p30.incidents > 0 { "longest ${arbo.core.time.duration(ls)}" } else { "none in 30 days" },
+            .None => "none in 30 days",
+        }
+        arbo.server.checks.chart.Stat {
+            label: "Incidents, 30 days",
+            value: std.text.show(p30.incidents),
+            sub,
+            tone: if p30.incidents > 0 { "down" } else { "up" },
+        }
+    } else {
+        arbo.server.checks.chart.Stat {
+            label: "Incidents, 30 days",
+            value: "0",
+            sub: "none in 30 days",
+            tone: "up",
+        }
+    }
+    let stats: Vec<arbo.server.checks.chart.Stat> = [
+        streak_stat,
+        last_stat,
+        arbo.server.checks.chart.Stat {
+            label: "Mean response",
+            value: mean_label,
+            sub: "last ${std.text.lower(range.label())}",
+            tone: "plain",
+        },
+        inc_stat,
+    ]
+    let secret_name: Option<str> = match m.auth_secret_id {
+        .Some(sid) => sql.tx(|mut tx: sql.Tx| -> Option<str> {
+            arbo.server.projects.secrets.name_of_tx(mut tx, p.id, sid)?
+        })?,
+        .None => .None,
+    }
+    let insight = InsightView {
+        title: "Response time",
+        range: range.key(),
+        total: ser.total,
+        ok: ser.ok,
+        mean_ms: ser.mean_ms,
+        chart: ser.chart,
+        periods: report.periods,
+    }
+    let (location_ids, places) = arbo.server.checks.locations.places(id)?
+    arbo.server.ui.data_json(200, std.json.encode(MonitorDetailView {
+        monitor: to_monitor_view(m, s, user.is_read_only(), secret_name),
+        stats,
+        insight,
+        checks,
+        older,
+        location_ids,
+        places,
+        maintenance: maint_opt,
+    }))
+}
+
+priv fn handle_mon_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let input = match parse_monitor_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let errors = input.validate()
+    if !errors.is_empty() {
+        return field_errors_response(errors.view_of(), true)
+    }
+    match arbo.server.checks.create_monitor(p.id, input, now)? {
+        .Done { id } => {
+            if arbo.server.checks.find_monitor(p.id, id)? is .Some(m) {
+                arbo.server.checks.bump_monitor_due(state, m.next_check_at)
+            }
+            arbo.server.ui.created_json(std.json.encode(IdView { id }))
+        }
+        other => refused_monitor(other),
+    }
+}
+
+priv fn handle_mon_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let input = match parse_monitor_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let errors = input.validate()
+    if !errors.is_empty() {
+        return field_errors_response(errors.view_of(), true)
+    }
+    match arbo.server.checks.update_monitor(p.id, id, input, now)? {
+        .Done { id: updated_id } => {
+            if arbo.server.checks.find_monitor(p.id, updated_id)? is .Some(m) {
+                if m.paused_at is .None {
+                    arbo.server.checks.bump_monitor_due(state, m.next_check_at)
+                }
+            }
+            http.Response.no_content()
+        }
+        other => refused_monitor(other),
+    }
+}
+
+priv fn handle_mon_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.checks.delete_monitor(p.id, id, now, state.config.base_url)? {
+        arbo.server.notify.bump_outbox_due(state, now)
+    }
+    http.Response.no_content()
+}
+
+priv fn handle_paused(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    kind: arbo.core.incidents.SourceKind,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let paused = match arbo.server.ui.json_bool_req(c, "paused") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    if !arbo.server.checks.set_paused(p.id, kind, id, paused, now)? {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if !paused {
+        match kind {
+            .Monitor => arbo.server.checks.bump_monitor_due(state, now),
+            .Heartbeat => {
+                if arbo.server.checks.find_heartbeat(p.id, id)? is .Some(hb) {
+                    if hb.deadline_at is .Some(d) {
+                        arbo.server.checks.bump_heartbeat_due(state, d)
+                    }
+                }
+            }
+        }
+    }
+    http.Response.no_content()
+}
+
+priv fn handle_batch(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    kind: arbo.core.incidents.SourceKind,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let action_raw = match arbo.server.ui.json_str_or(c, "action", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(action) = arbo.server.checks.BatchAction.parse(std.text.trim(action_raw)) else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("action", "Pick pause, resume or delete."))
+    }
+    let ids = match json_i64_array(c, "ids") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let res: Result<u64, http.Response> = try {
+        .Ok(arbo.server.checks.batch_apply(p.id, kind, ids.view_of(), action, now, state.config.base_url)?)
+    } catch {
+        arbo.server.checks.BatchError.Unknown => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.checks.BatchError.Empty => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("ids", "Select at least one item."))),
+        arbo.server.checks.BatchError.TooMany { max } => .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("ids", "Select at most $max items."))),
+        err => fail err,
+    }
+    match res {
+        .Ok(count) => {
+            if action is .Resume {
+                arbo.server.checks.refresh_due_caches(state)?
+            } else if action is .Delete {
+                arbo.server.notify.bump_outbox_due(state, now)
+            }
+            arbo.server.ui.data_json(200, std.json.encode(CountView { count }))
+        }
+        .Err(resp) => resp,
+    }
+}
+
+priv fn handle_pin(
+    req: http.Request,
+    path: str,
+    kind: arbo.core.incidents.SourceKind,
+    on: bool,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.account_user(req, path, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let name_opt: Option<str> = match kind {
+        .Monitor => match arbo.server.checks.find_monitor(p.id, id)? {
+            .Some(m) => .Some(m.name),
+            .None => .None,
+        },
+        .Heartbeat => match arbo.server.checks.find_heartbeat(p.id, id)? {
+            .Some(h) => .Some(h.name),
+            .None => .None,
+        },
+    }
+    let .Some(name) = name_opt else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    try {
+        arbo.server.checks.pin_set(user.id, p.id, kind, id, name, on, now)?
+        http.Response.no_content()
+    } catch {
+        arbo.server.checks.PinError.Full { noun, name: full_name } => {
+            arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(
+                "${arbo.core.caps.PINS} $noun are pinned in this project, which is the most, so unpin one to pin $full_name.",
+            ))
+        }
+        err => fail err,
+    }
+}
+
+priv fn handle_hb_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let beats = arbo.server.checks.list_heartbeats(p.id)?
+    let lasts = arbo.server.checks.last_pings(p.id)?
+    let states_map = arbo.server.incidents.team_states_for(p.id, now)?
+    let covered_map = arbo.server.maintenance.covered(p.id, now)?
+    let pinned = arbo.server.checks.pin_ids(user.pin_owner(), p.id, .Heartbeat)?
+    let states: Vec<str> = Vec.with_capacity(beats.len())
+    let rows: Vec<HeartbeatRowView> = Vec.with_capacity(beats.len())
+    for i in 0..beats.len() {
+        let h = beats[i]
+        let key = arbo.server.incidents.ItemRef { kind: .Heartbeat, id: h.id }
+        let s = h.state(states_map.get_cloned(key)).0
+        states.push(s.clone())
+        let last = lasts.get_cloned(h.id)
+        let v = to_heartbeat_view(h, last, s, now)
+        rows.push(HeartbeatRowView {
+            id: v.id,
+            name: v.name,
+            period_s: v.period_s,
+            grace_s: v.grace_s,
+            every: v.every,
+            grace: v.grace,
+            severity: v.severity,
+            is_public: v.is_public,
+            alert: v.alert,
+            auto_incident: v.auto_incident,
+            last_ping_at: v.last_ping_at,
+            last: v.last,
+            deadline_at: v.deadline_at,
+            created_at: v.created_at,
+            state: v.state,
+            paused_at: v.paused_at,
+            due: v.due,
+            pinned: contains_id(pinned.view_of(), h.id),
+            covered: covered_map.get_cloned(key) is .Some(_),
+        })
+    }
+    let (skind, stext) = arbo.server.checks.chart.summary(states.view_of(), "heartbeat")
+    arbo.server.ui.data_json(200, std.json.encode(HeartbeatListView {
+        heartbeats: rows,
+        summary: SummaryView { kind: skind, text: stext },
+    }))
+}
+
+priv fn handle_hb_detail(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let .Some(hb) = arbo.server.checks.find_heartbeat(p.id, id)? else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let cursor = parse_cursor(arbo.server.ui.query_param(req, "before"))
+    let range = arbo.server.checks.chart.Range.parse(arbo.server.ui.query_param(req, "range"))
+    let off = arbo.server.settings.utc_offset()?
+    let pings = arbo.server.checks.recent_pings(id, cursor, now)?
+    let older: Option<str> = if pings.len().to_i64() == arbo.core.caps.PINGS_PAGE && !pings.is_empty() {
+        let last_row = pings[pings.len() - 1]
+        .Some("${last_row.received_at}.${last_row.id}")
+    } else {
+        .None
+    }
+    let newest = arbo.server.checks.last_pings(p.id)?.get_cloned(id)
+    let item = arbo.server.incidents.ItemRef { kind: .Heartbeat, id }
+    let states = arbo.server.incidents.team_states_for(p.id, now)?
+    let s = hb.state(states.get_cloned(item)).0
+    let ser = arbo.server.checks.series.heartbeat_series(hb, range, now, off)?
+    let report = arbo.server.incidents.availability_periods(item, hb.created_at, now, off)?
+    let maint_opt: Option<MaintenanceView> = match arbo.server.maintenance.covering(p.id, .Heartbeat, id, now)? {
+        .Some(w) => .Some(MaintenanceView { id: w.id, title: w.title, ends_at: w.ends_at }),
+        .None => .None,
+    }
+    let streak_stat = if newest is .Some(_) {
+        let lbl = if report.streak.down { "Down for" } else { "Up for" }
+        let tone = if report.streak.down { "down" } else { "up" }
+        arbo.server.checks.chart.Stat {
+            label: lbl,
+            value: arbo.core.time.duration(std.i64.saturating_sub(now, report.streak.since)),
+            sub: "since ${arbo.core.time.local(report.streak.since, off)}",
+            tone,
+        }
+    } else {
+        arbo.server.checks.chart.Stat {
+            label: "Created",
+            value: arbo.core.time.ago(report.streak.since, now),
+            sub: "nothing recorded yet",
+            tone: "plain",
+        }
+    }
+    let last_stat = match newest {
+        .Some(l) => arbo.server.checks.chart.Stat {
+            label: "Last ping",
+            value: arbo.core.time.ago(l.at, now),
+            sub: if l.ok { "the job reported success" } else { "the job reported a failure" },
+            tone: if l.ok { "plain" } else { "down" },
+        },
+        .None => arbo.server.checks.chart.Stat {
+            label: "Last ping",
+            value: "Never",
+            sub: "the job has not called yet",
+            tone: "plain",
+        },
+    }
+    let inc_stat = if report.periods.len() > 2 {
+        let p30 = report.periods[2]
+        let sub = match p30.longest_s {
+            .Some(ls) => if p30.incidents > 0 { "longest ${arbo.core.time.duration(ls)}" } else { "none in 30 days" },
+            .None => "none in 30 days",
+        }
+        arbo.server.checks.chart.Stat {
+            label: "Incidents, 30 days",
+            value: std.text.show(p30.incidents),
+            sub,
+            tone: if p30.incidents > 0 { "down" } else { "up" },
+        }
+    } else {
+        arbo.server.checks.chart.Stat {
+            label: "Incidents, 30 days",
+            value: "0",
+            sub: "none in 30 days",
+            tone: "up",
+        }
+    }
+    let stats: Vec<arbo.server.checks.chart.Stat> = [
+        streak_stat,
+        arbo.server.checks.chart.next_ping_stat(hb.deadline_at, now, off),
+        last_stat,
+        inc_stat,
+    ]
+    let ping_url: Option<str> = if user.is_read_only() {
+        .None
+    } else {
+        .Some("${state.config.base_url}/ping/${hb.token}")
+    }
+    let insight = InsightView {
+        title: "Recorded pings",
+        range: range.key(),
+        total: ser.total,
+        ok: ser.ok,
+        mean_ms: ser.mean_ms,
+        chart: ser.chart,
+        periods: report.periods,
+    }
+    arbo.server.ui.data_json(200, std.json.encode(HeartbeatDetailView {
+        heartbeat: to_heartbeat_view(hb, newest, s, now),
+        ping_url,
+        stats,
+        insight,
+        pings,
+        older,
+        maintenance: maint_opt,
+    }))
+}
+
+priv fn handle_hb_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let input = match parse_heartbeat_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let errors = input.validate()
+    if !errors.is_empty() {
+        return field_errors_response(errors.view_of(), false)
+    }
+    let created = arbo.server.checks.create_heartbeat(p.id, input, now) catch {
+        std.os.Errno { .. } => return internal_err(),
+        err => fail err,
+    }
+    match created {
+        .Some(id) => {
+            if arbo.server.checks.find_heartbeat(p.id, id)? is .Some(hb) {
+                if hb.deadline_at is .Some(d) {
+                    arbo.server.checks.bump_heartbeat_due(state, d)
+                }
+            }
+            arbo.server.ui.created_json(std.json.encode(IdView { id }))
+        }
+        .None => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", arbo.core.caps.HEARTBEATS_FULL)),
+    }
+}
+
+priv fn handle_hb_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let input = match parse_heartbeat_input(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let errors = input.validate()
+    if !errors.is_empty() {
+        return field_errors_response(errors.view_of(), false)
+    }
+    if !arbo.server.checks.update_heartbeat(p.id, id, input)? {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.checks.find_heartbeat(p.id, id)? is .Some(hb) {
+        if hb.paused_at is .None {
+            if hb.deadline_at is .Some(d) {
+                arbo.server.checks.bump_heartbeat_due(state, d)
+            }
+        }
+    }
+    http.Response.no_content()
+}
+
+priv fn handle_hb_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.checks.delete_heartbeat(p.id, id, now, state.config.base_url)? {
+        arbo.server.notify.bump_outbox_due(state, now)
+    }
+    http.Response.no_content()
+}
+
+priv fn extract_fail_cause(body: [u8]) -> Option<str> {
+    if body.is_empty() {
+        return .None
+    }
+    let cause = arbo.server.checks.cause.Cause.new()
+    let pos: u64 = 0
+    while pos < body.len() && !cause.is_full() {
+        let rem = body.len() - pos
+        let take = if rem < CAUSE_CHUNK_BYTES { rem } else { CAUSE_CHUNK_BYTES }
+        cause.push(body[pos..pos + take])
+        pos = pos + take
+    }
+    cause.finish()
+}
+
+priv fn handle_ping(
+    req: http.Request,
+    state: arbo.server.state.AppState,
+    kind: arbo.server.checks.PingKind,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(token) = req.param(0) else {
+        return plain_response(404, "not found")
+    }
+    let ping = arbo.server.checks.Ping {
+        token: token.clone(),
+        kind,
+        source_ip: arbo.server.auth.caller_ip_text(req, state.config.trust_proxy),
+    }
+    // Admit before touching the request body so unknown/rate-limited pings never parse payload bytes.
+    let admitted = match arbo.server.checks.admit_ping_shared(state.limiter, ping, now)? {
+        .Admitted { admitted } => admitted,
+        .UnknownToken => return plain_response(404, "not found"),
+        .Limited { retry_after_s } => {
+            let retry = if retry_after_s < 1 { 1i64 } else { retry_after_s }
+            return plain_response(429, "slow down").with_header("Retry-After", std.text.show(retry))
+        }
+    }
+    let cause: Option<str> = match kind {
+        .Fail => extract_fail_cause(req.body_bytes()),
+        .Ok => .None,
+    }
+    if !arbo.server.checks.record_ping(admitted, cause, now, state.config.base_url)? {
+        return plain_response(404, "not found")
+    }
+    arbo.server.notify.bump_outbox_due(state, now)
+    if kind is .Ok {
+        if arbo.server.checks.store.find_heartbeat_by_token(token)? is .Some(hb) {
+            if hb.paused_at is .None {
+                if hb.deadline_at is .Some(d) {
+                    arbo.server.checks.bump_heartbeat_due(state, d)
+                }
+            }
+        }
+    }
+    plain_response(200, "OK")
+}
+
+/// Registers monitor, heartbeat, batch, pin, check-options, and `/ping/` routes.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/check-options", R_OPTIONS)?
+
+    b.add(.Get, "/api/ui/projects/{slug}/monitors", R_MON_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/monitors", R_MON_CREATE)?
+    b.add(.Post, "/api/ui/projects/{slug}/monitors/batch", R_MON_BATCH)?
+    b.add(.Get, "/api/ui/projects/{slug}/monitors/{id}", R_MON_DETAIL)?
+    b.add(.Put, "/api/ui/projects/{slug}/monitors/{id}", R_MON_UPDATE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/monitors/{id}", R_MON_DELETE)?
+    b.add(.Put, "/api/ui/projects/{slug}/monitors/{id}/paused", R_MON_PAUSED)?
+    b.add(.Put, "/api/ui/projects/{slug}/monitors/{id}/pin", R_MON_PIN_PUT)?
+    b.add(.Delete, "/api/ui/projects/{slug}/monitors/{id}/pin", R_MON_PIN_DEL)?
+
+    b.add(.Get, "/api/ui/projects/{slug}/heartbeats", R_HB_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/heartbeats", R_HB_CREATE)?
+    b.add(.Post, "/api/ui/projects/{slug}/heartbeats/batch", R_HB_BATCH)?
+    b.add(.Get, "/api/ui/projects/{slug}/heartbeats/{id}", R_HB_DETAIL)?
+    b.add(.Put, "/api/ui/projects/{slug}/heartbeats/{id}", R_HB_UPDATE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/heartbeats/{id}", R_HB_DELETE)?
+    b.add(.Put, "/api/ui/projects/{slug}/heartbeats/{id}/paused", R_HB_PAUSED)?
+    b.add(.Put, "/api/ui/projects/{slug}/heartbeats/{id}/pin", R_HB_PIN_PUT)?
+    b.add(.Delete, "/api/ui/projects/{slug}/heartbeats/{id}/pin", R_HB_PIN_DEL)?
+
+    b.add(.Get, "/api/v1/projects/{slug}/monitors", R_V1_MON_LIST)?
+    b.add(.Post, "/api/v1/projects/{slug}/monitors", R_V1_MON_CREATE)?
+    b.add(.Post, "/api/v1/projects/{slug}/monitors/batch", R_V1_MON_BATCH)?
+    b.add(.Get, "/api/v1/projects/{slug}/monitors/{id}", R_V1_MON_DETAIL)?
+    b.add(.Put, "/api/v1/projects/{slug}/monitors/{id}", R_V1_MON_UPDATE)?
+    b.add(.Delete, "/api/v1/projects/{slug}/monitors/{id}", R_V1_MON_DELETE)?
+    b.add(.Put, "/api/v1/projects/{slug}/monitors/{id}/paused", R_V1_MON_PAUSED)?
+
+    b.add(.Get, "/api/v1/projects/{slug}/heartbeats", R_V1_HB_LIST)?
+    b.add(.Post, "/api/v1/projects/{slug}/heartbeats", R_V1_HB_CREATE)?
+    b.add(.Post, "/api/v1/projects/{slug}/heartbeats/batch", R_V1_HB_BATCH)?
+    b.add(.Get, "/api/v1/projects/{slug}/heartbeats/{id}", R_V1_HB_DETAIL)?
+    b.add(.Put, "/api/v1/projects/{slug}/heartbeats/{id}", R_V1_HB_UPDATE)?
+    b.add(.Delete, "/api/v1/projects/{slug}/heartbeats/{id}", R_V1_HB_DELETE)?
+    b.add(.Put, "/api/v1/projects/{slug}/heartbeats/{id}/paused", R_V1_HB_PAUSED)?
+
+    b.add(.Get, "/ping/{token}", R_PING_GET)?
+    b.add(.Head, "/ping/{token}", R_PING_HEAD)?
+    b.add(.Post, "/ping/{token}", R_PING_POST)?
+    b.add(.Get, "/ping/{token}/fail", R_PING_FAIL_GET)?
+    b.add(.Head, "/ping/{token}/fail", R_PING_FAIL_HEAD)?
+    b.add(.Post, "/ping/{token}/fail", R_PING_FAIL_POST)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if rid == R_OPTIONS {
+        .Some(handle_options(req, path, state, now)?)
+    } else if rid == R_MON_LIST || rid == R_V1_MON_LIST {
+        .Some(handle_mon_list(req, path, state, now)?)
+    } else if rid == R_MON_CREATE || rid == R_V1_MON_CREATE {
+        .Some(handle_mon_create(req, path, state, now)?)
+    } else if rid == R_MON_DETAIL || rid == R_V1_MON_DETAIL {
+        .Some(handle_mon_detail(req, path, state, now)?)
+    } else if rid == R_MON_UPDATE || rid == R_V1_MON_UPDATE {
+        .Some(handle_mon_update(req, path, state, now)?)
+    } else if rid == R_MON_DELETE || rid == R_V1_MON_DELETE {
+        .Some(handle_mon_delete(req, path, state, now)?)
+    } else if rid == R_MON_PAUSED || rid == R_V1_MON_PAUSED {
+        .Some(handle_paused(req, path, state, .Monitor, now)?)
+    } else if rid == R_MON_BATCH || rid == R_V1_MON_BATCH {
+        .Some(handle_batch(req, path, state, .Monitor, now)?)
+    } else if rid == R_MON_PIN_PUT {
+        .Some(handle_pin(req, path, .Monitor, true, now)?)
+    } else if rid == R_MON_PIN_DEL {
+        .Some(handle_pin(req, path, .Monitor, false, now)?)
+    } else if rid == R_HB_LIST || rid == R_V1_HB_LIST {
+        .Some(handle_hb_list(req, path, state, now)?)
+    } else if rid == R_HB_CREATE || rid == R_V1_HB_CREATE {
+        .Some(handle_hb_create(req, path, state, now)?)
+    } else if rid == R_HB_DETAIL || rid == R_V1_HB_DETAIL {
+        .Some(handle_hb_detail(req, path, state, now)?)
+    } else if rid == R_HB_UPDATE || rid == R_V1_HB_UPDATE {
+        .Some(handle_hb_update(req, path, state, now)?)
+    } else if rid == R_HB_DELETE || rid == R_V1_HB_DELETE {
+        .Some(handle_hb_delete(req, path, state, now)?)
+    } else if rid == R_HB_PAUSED || rid == R_V1_HB_PAUSED {
+        .Some(handle_paused(req, path, state, .Heartbeat, now)?)
+    } else if rid == R_HB_BATCH || rid == R_V1_HB_BATCH {
+        .Some(handle_batch(req, path, state, .Heartbeat, now)?)
+    } else if rid == R_HB_PIN_PUT {
+        .Some(handle_pin(req, path, .Heartbeat, true, now)?)
+    } else if rid == R_HB_PIN_DEL {
+        .Some(handle_pin(req, path, .Heartbeat, false, now)?)
+    } else if rid == R_PING_GET || rid == R_PING_HEAD || rid == R_PING_POST {
+        .Some(handle_ping(req, state, .Ok, now)?)
+    } else if rid == R_PING_FAIL_GET || rid == R_PING_FAIL_HEAD || rid == R_PING_FAIL_POST {
+        .Some(handle_ping(req, state, .Fail, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched check, heartbeat, batch, pin, options, and `/ping/` route ids.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

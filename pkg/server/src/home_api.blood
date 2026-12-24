@@ -1,0 +1,247 @@
+namespace arbo.server.home.api
+
+priv const R_INCIDENTS: u32 = 636
+priv const R_TICKETS: u32 = 637
+
+@derive(std.Json)
+priv struct ProjectView {
+    name: str
+    slug: str
+    owner_email: str
+    owner_id: i64
+    owner_avatar_at: Option<i64>
+    description: Option<str>
+    icon_url: Option<str>
+    ip_allowlist: Option<str>
+    created_at: i64
+    pages: arbo.server.projects.PublicPages
+    indonesian: bool
+    homepage_url: Option<str>
+}
+
+@derive(std.Json)
+priv struct IncidentWithProjectView {
+    project: ProjectView
+    id: i64
+    origin: str
+    title: str
+    severity: str
+    cause: Option<str>
+    started_at: i64
+    resolved_at: Option<i64>
+    last_label: Option<str>
+    excluded: Option<str>
+    excluded_at: Option<i64>
+    excluded_by: Option<str>
+}
+
+@derive(std.Json)
+priv struct IncidentsPageView {
+    incidents: Vec<IncidentWithProjectView>
+    total: i64
+    page: i64
+    page_size: i64
+}
+
+@derive(std.Json)
+priv struct TicketWithProjectView {
+    project: ProjectView
+    number: i64
+    title: str
+    created_at: i64
+    image_count: i64
+}
+
+@derive(std.Json)
+priv struct TicketsPageView {
+    tickets: Vec<TicketWithProjectView>
+    total: i64
+    page: i64
+    page_size: i64
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "home operation failed" })
+}
+
+priv fn owner_filter(user: arbo.server.accounts.User) -> Option<i64> {
+    if user.sees_all() { .None } else { .Some(user.id) }
+}
+
+priv fn page_from_req(req: http.Request) -> i64 {
+    let raw = arbo.server.ui.query_param(req, "page") ?? "1"
+    let parsed = std.num.parse_i64(std.text.trim(raw)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64,
+    }
+    if parsed < 1 { 1i64 } else { parsed }
+}
+
+priv fn to_project_view(p: arbo.server.projects.Project) -> ProjectView {
+    ProjectView {
+        name: p.name.clone(),
+        slug: p.slug.clone(),
+        owner_email: p.owner_email.clone(),
+        owner_id: p.owner_id,
+        owner_avatar_at: p.owner_avatar_at,
+        description: p.description.clone(),
+        icon_url: arbo.server.projects.icon_url(p),
+        ip_allowlist: p.ip_allowlist.clone(),
+        created_at: p.created_at,
+        pages: p.pages,
+        indonesian: p.indonesian,
+        homepage_url: p.homepage_url.clone(),
+    }
+}
+
+priv fn handle_incidents(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let off = arbo.server.settings.utc_offset()?
+    let page = page_from_req(req)
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let st = arbo.server.ui.query_param(req, "state") ?? ""
+    let severity = arbo.server.ui.query_param(req, "severity") ?? ""
+    let sort = arbo.server.ui.query_param(req, "sort") ?? ""
+    let from_raw = arbo.server.ui.query_param(req, "from") ?? ""
+    let to_raw = arbo.server.ui.query_param(req, "to") ?? ""
+    let range = arbo.core.time.day_range(from_raw, to_raw, off)
+    let filter = arbo.server.incidents.AcrossFilter {
+        q,
+        state: st,
+        severity,
+        sort,
+        from: range.0,
+        to: range.1,
+    }
+    let (rows, total) = arbo.server.incidents.across(owner_filter(user), filter, page)?
+    let ids: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        ids.push(rows[i].0)
+    }
+    let projects = arbo.server.projects.by_ids(ids.view_of())?
+    let by_id: std.Map<i64, ProjectView> = std.Map.new()
+    for i in 0..projects.len() {
+        let p = projects[i].clone()
+        by_id.insert(p.id, to_project_view(p))
+    }
+    let out: Vec<IncidentWithProjectView> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let entry = rows[i].clone()
+        if by_id.get_cloned(entry.0) is .Some(pv) {
+            let r = entry.1
+            out.push(IncidentWithProjectView {
+                project: pv,
+                id: r.id,
+                origin: r.origin,
+                title: r.title,
+                severity: r.severity,
+                cause: r.cause,
+                started_at: r.started_at,
+                resolved_at: r.resolved_at,
+                last_label: r.last_label,
+                excluded: r.excluded,
+                excluded_at: r.excluded_at,
+                excluded_by: r.excluded_by,
+            })
+        }
+    }
+    let body = IncidentsPageView {
+        incidents: out,
+        total,
+        page,
+        page_size: arbo.core.caps.ACROSS_PAGE,
+    }
+    arbo.server.ui.data_json(200, std.json.encode(body))
+}
+
+priv fn handle_tickets(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let page = page_from_req(req)
+    let q = arbo.server.ui.query_param(req, "q") ?? ""
+    let sort = arbo.server.ui.query_param(req, "sort") ?? ""
+    let (rows, total) = arbo.server.tickets.triage_across(owner_filter(user), q, sort, page)?
+    let ids: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        ids.push(rows[i].project_id)
+    }
+    let projects = arbo.server.projects.by_ids(ids.view_of())?
+    let by_id: std.Map<i64, ProjectView> = std.Map.new()
+    for i in 0..projects.len() {
+        let p = projects[i].clone()
+        by_id.insert(p.id, to_project_view(p))
+    }
+    let out: Vec<TicketWithProjectView> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if by_id.get_cloned(r.project_id) is .Some(pv) {
+            out.push(TicketWithProjectView {
+                project: pv,
+                number: r.number,
+                title: r.title,
+                created_at: r.created_at,
+                image_count: r.image_count,
+            })
+        }
+    }
+    let body = TicketsPageView {
+        tickets: out,
+        total,
+        page,
+        page_size: arbo.core.caps.ACROSS_PAGE,
+    }
+    arbo.server.ui.data_json(200, std.json.encode(body))
+}
+
+/// Registers cross-project home routes (`636..637`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/incidents", R_INCIDENTS)?
+    b.add(.Get, "/api/ui/tickets", R_TICKETS)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if rid == R_INCIDENTS {
+        .Some(handle_incidents(req, path, state, now)?)
+    } else if rid == R_TICKETS {
+        .Some(handle_tickets(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched home route ids, returning `None` for other routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

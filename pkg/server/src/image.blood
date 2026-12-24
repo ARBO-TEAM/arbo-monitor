@@ -1,0 +1,81 @@
+namespace arbo.server.image
+
+/// Maximum stored image size (32 KiB) for avatars and project icons.
+pub const MAX_BYTES: u64 = 32 * 1024
+
+/// Maximum base64 length before decoding (`ceil(MAX_BYTES / 3) * 4`).
+pub const MAX_B64_LEN: u64 = ((MAX_BYTES + 2) / 3) * 4
+
+/// Error returned when a submitted image field fails size, base64, or format checks.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+/// Validated image bytes paired with the detected MIME type (`image/png` or `image/webp`).
+@derive(Eq, Show)
+pub struct Image {
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+priv fn is_png(data: [u8]) -> bool {
+    data.len() >= 8
+        && data[0] == 0x89
+        && data[1] == 0x50
+        && data[2] == 0x4E
+        && data[3] == 0x47
+        && data[4] == 0x0D
+        && data[5] == 0x0A
+        && data[6] == 0x1A
+        && data[7] == 0x0A
+}
+
+priv fn is_webp(data: [u8]) -> bool {
+    data.len() > 12
+        && data[0] == 'R'
+        && data[1] == 'I'
+        && data[2] == 'F'
+        && data[3] == 'F'
+        && data[8] == 'W'
+        && data[9] == 'E'
+        && data[10] == 'B'
+        && data[11] == 'P'
+}
+
+/// Parses an optional base64 PNG or WebP field (with optional `data:...;base64,` prefix).
+/// Returns `None` for blank input and refuses oversized, malformed, SVG, JPEG, or other inputs.
+pub fn parse(field: str) -> Option<Image> fails { Error } {
+    let trimmed = std.text.trim(field)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let b64 = try {
+        let pair = std.text.split_once(trimmed, ";base64,")?
+        pair.after
+    } catch {
+        NotFound { .. } => trimmed
+    }
+    // Check encoded length before decoding so oversized inputs allocate nothing.
+    if b64.len() > MAX_B64_LEN {
+        fail Error { message: "The picture must be 32 KB or less." }
+    }
+    let raw = std.bytes.of_str(b64)
+    let data = std.enc.base64_decode_vec(raw.view_of(), .Standard) catch {
+        std.Malformed { .. } => {
+            fail Error { message: "The picture did not arrive whole, so pick it again." }
+        }
+    }
+    if data.len() > MAX_BYTES {
+        fail Error { message: "The picture must be 32 KB or less." }
+    }
+    let view_bytes = data.view_of()
+    let mime = if is_png(view_bytes) {
+        "image/png"
+    } else if is_webp(view_bytes) {
+        "image/webp"
+    } else {
+        fail Error { message: "Use a PNG or WebP picture." }
+    }
+    .Some(Image { mime, data })
+}

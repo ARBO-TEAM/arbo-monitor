@@ -1,0 +1,198 @@
+namespace arbo.server.checks.scheduler
+
+/// Maximum check results committed inside a single SQLite write transaction.
+pub const COMMIT_BATCH_MAX: u64 = 16
+
+priv const DEFAULT_CONCURRENCY: i64 = 50
+priv const MIN_CONCURRENCY: i64 = 1
+priv const MAX_CONCURRENCY: i64 = 500
+
+/// Observable accounting returned by `tick_once` so tests verify zero-query idle ticks and batching.
+@derive(Copy, Eq, Show)
+pub struct TickReport {
+    pub queries_run: u64
+    pub monitors_claimed: u64
+    pub monitors_committed: u64
+    pub heartbeats_swept: u64
+    pub outbox_sent: u64
+    pub tx_count: u64
+}
+
+priv fn idle_report() -> TickReport {
+    TickReport {
+        queries_run: 0,
+        monitors_claimed: 0,
+        monitors_committed: 0,
+        heartbeats_swept: 0,
+        outbox_sent: 0,
+        tx_count: 0,
+    }
+}
+
+priv fn read_concurrency() -> u64 needs { sql.Db } {
+    let raw = arbo.server.settings.get_or("check_concurrency", DEFAULT_CONCURRENCY)
+    let clamped = if raw < MIN_CONCURRENCY {
+        MIN_CONCURRENCY
+    } else if raw > MAX_CONCURRENCY {
+        MAX_CONCURRENCY
+    } else {
+        raw
+    }
+    clamped.to_u64()
+}
+
+/// Runs one scheduler tick.
+///
+/// Zero-query idle invariant: compares `now` against `state.next_monitor_at`,
+/// `state.next_heartbeat_at`, and `state.next_outbox_at`; when all are strictly in the future
+/// (or `i64.MAX`), returns immediately with 0 SQLite queries. When work is due, claims all
+/// picked monitors BEFORE probing (claim-before-probe), runs probes via `Prober`, commits results
+/// in micro-batches of up to `COMMIT_BATCH_MAX` (16) per write transaction, sweeps overdue
+/// heartbeats, refreshes due-time caches, and runs outbox delivery when `now >= next_outbox_at`.
+///
+/// Note: `http.serve_on_signals` invokes its tick callback inline on the reactor thread.
+/// Idle ticks are non-blocking and query-free; active ticks run synchronously in a single shot
+/// so `sql.sqlite.Open`, `http.ClientFetch`, and `Mailer` remain safely scoped on the owning thread.
+pub fn tick_once(
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> TickReport needs { sql.Db, arbo.server.checks.probe.Prober, http.Client, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    let next_mon = arbo.server.state.atomic_get_i64(state.next_monitor_at)
+    let next_hb = arbo.server.state.atomic_get_i64(state.next_heartbeat_at)
+    let next_out = arbo.server.state.atomic_get_i64(state.next_outbox_at)
+    let mon_due = next_mon != std.i64.MAX && now >= next_mon
+    let hb_due = next_hb != std.i64.MAX && now >= next_hb
+    let out_due = next_out != std.i64.MAX && now >= next_out
+    if !mon_due && !hb_due && !out_due {
+        return idle_report()
+    }
+
+    let queries_run: u64 = 0
+    let monitors_claimed: u64 = 0
+    let monitors_committed: u64 = 0
+    let heartbeats_swept: u64 = 0
+    let outbox_sent: u64 = 0
+    let tx_count: u64 = 0
+
+    if mon_due {
+        let cap = read_concurrency()
+        queries_run = std.u64.saturating_add(queries_run, 1)
+        let raw_due = arbo.server.checks.store.due(now, cap)?
+        queries_run = std.u64.saturating_add(queries_run, 1)
+        if !raw_due.is_empty() {
+            let claimed: Vec<arbo.server.checks.Monitor> = Vec.with_capacity(raw_due.len())
+            let claim_pairs: Vec<(i64, i64)> = Vec.with_capacity(raw_due.len())
+            for i in 0..raw_due.len() {
+                let m = arbo.server.checks.monitor_from_raw(raw_due[i].clone())
+                claim_pairs.push((m.id, m.interval_s))
+                claimed.push(m)
+            }
+            // Claim-before-probe: advance `next_check_at` before running any probe.
+            sql.tx_write(|mut tx: sql.Tx| {
+                arbo.server.checks.store.claim_tx(mut tx, now, claim_pairs.view_of())?
+            })?
+            tx_count = std.u64.saturating_add(tx_count, 1)
+            queries_run = std.u64.saturating_add(queries_run, claimed.len())
+            monitors_claimed = claimed.len()
+
+            let batch: Vec<arbo.server.checks.CheckCommit> = Vec.with_capacity(COMMIT_BATCH_MAX)
+            for i in 0..claimed.len() {
+                let m = claimed[i]
+                let signs_in = m.kind == "http" && m.auth_kind != "none" && m.auth_secret_id is .Some(_)
+                if signs_in {
+                    queries_run = std.u64.saturating_add(queries_run, 1)
+                }
+                let result = arbo.server.checks.run_check(m)?
+                batch.push(arbo.server.checks.CheckCommit {
+                    monitor: m.clone(),
+                    result,
+                })
+                if batch.len() >= COMMIT_BATCH_MAX {
+                    let committed = arbo.server.checks.record_check_batch(batch.view_of(), state.config.base_url)?
+                    tx_count = std.u64.saturating_add(tx_count, 1)
+                    queries_run = std.u64.saturating_add(queries_run, batch.len() * 2)
+                    monitors_committed = std.u64.saturating_add(monitors_committed, committed)
+                    batch.clear()
+                }
+            }
+            if !batch.is_empty() {
+                let committed = arbo.server.checks.record_check_batch(batch.view_of(), state.config.base_url)?
+                tx_count = std.u64.saturating_add(tx_count, 1)
+                queries_run = std.u64.saturating_add(queries_run, batch.len() * 2)
+                monitors_committed = std.u64.saturating_add(monitors_committed, committed)
+            }
+        }
+    }
+
+    if hb_due {
+        let swept = arbo.server.checks.sweep_missed(now, state.config.base_url)?
+        queries_run = std.u64.saturating_add(queries_run, 1)
+        if swept > 0 {
+            let batch_i = if arbo.core.caps.MISSED_BATCH < 1 { 1u64 } else { arbo.core.caps.MISSED_BATCH.to_u64() }
+            let sweep_txs = (swept + batch_i - 1) / batch_i
+            tx_count = std.u64.saturating_add(tx_count, sweep_txs)
+            queries_run = std.u64.saturating_add(queries_run, swept * 3 + sweep_txs)
+        }
+        heartbeats_swept = swept
+    }
+
+    if mon_due || hb_due {
+        arbo.server.checks.refresh_due_caches(state)?
+        queries_run = std.u64.saturating_add(queries_run, 3)
+    }
+
+    let post_out = arbo.server.state.atomic_get_i64(state.next_outbox_at)
+    if post_out != std.i64.MAX && now >= post_out {
+        outbox_sent = arbo.server.notify.delivery.deliver_due(state, now)?
+        queries_run = std.u64.saturating_add(queries_run, 1)
+    }
+
+    TickReport {
+        queries_run,
+        monitors_claimed,
+        monitors_committed,
+        heartbeats_swept,
+        outbox_sent,
+        tx_count,
+    }
+}
+
+/// Runs daily retention/rollup, orphan ticket image sweep, daily ticket digest, scheduled
+/// PDF summary reports, and verified SQLite backup once per UTC day without querying SQLite on
+/// repeat checks.
+pub fn run_daily_if_due(
+    base_url: str,
+    db_path: str,
+    backup_dir: Option<str>,
+    backup_keep: u64,
+    now: i64,
+    last_day_slot: std.sync.Shared<std.sync.Atomic<i64>>,
+) -> bool needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, arbo.server.storage.BlobStore } fails { sql.Error } {
+    let today = arbo.core.time.day_start(now)
+    let last = arbo.server.state.atomic_get_i64(last_day_slot)
+    if today <= last {
+        return false
+    }
+    let _ = arbo.server.checks.retention.run(now)?
+    let _ = arbo.server.tickets.images.sweep(now)?
+    let _ = arbo.server.tickets.digest.run_due(base_url, now)?
+    let _ = arbo.server.reports.schedule.run_due(base_url, now)?
+    let backup_res: Result<Option<arbo.server.backup.Outcome>, arbo.server.backup.Error> = try {
+        .Ok(arbo.server.backup.run_detailed(db_path, backup_dir, backup_keep, now)?)
+    } catch {
+        err => .Err(err),
+    }
+    match backup_res {
+        .Ok(.Some(out)) => {
+            if out.prune_error is .Some(_) {
+                fail sql.Error.Internal
+            }
+        }
+        .Ok(.None) => {}
+        .Err(_) => {
+            fail sql.Error.Internal
+        }
+    }
+    arbo.server.state.atomic_set_i64(last_day_slot, today)
+    true
+}

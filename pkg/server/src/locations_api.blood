@@ -1,0 +1,480 @@
+namespace arbo.server.checks.locations.api
+
+priv const R_ADMIN_LOC_LIST: u32 = 800
+priv const R_ADMIN_LOC_CREATE: u32 = 801
+priv const R_ADMIN_LOC_DELETE: u32 = 802
+priv const R_ADMIN_LOC_ROTATE: u32 = 803
+priv const R_ADMIN_LOC_MONITORS: u32 = 804
+priv const R_PROBE_WORK: u32 = 805
+priv const R_PROBE_RESULTS: u32 = 806
+
+priv const PROBE_PER_MIN: u32 = 300
+
+@derive(std.Json)
+priv struct LocationsListView {
+    locations: Vec<arbo.server.checks.locations.LocationRow>
+    max: i64
+}
+
+@derive(std.Json)
+priv struct CreatedLocationView {
+    id: i64
+    name: str
+    token: str
+}
+
+@derive(std.Json)
+priv struct TokenView {
+    token: str
+}
+
+@derive(std.Json)
+priv struct LocationMonitorView {
+    id: i64
+    name: str
+    project: str
+    slug: str
+}
+
+@derive(std.Json)
+priv struct LocationMonitorsView {
+    monitors: Vec<LocationMonitorView>
+    shown_max: i64
+}
+
+@derive(std.Json)
+priv struct WorkView {
+    jobs: Vec<arbo.server.checks.locations.ProbeJob>
+}
+
+@derive(Copy, std.Json)
+priv struct ResultsAckView {
+    stored: u64
+    skipped: u64
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "location operation failed" })
+}
+
+priv fn unauthorized_probe() -> http.Response {
+    arbo.server.ui.api_error(401, "unauthorized", "Missing or invalid location token.")
+}
+
+priv fn bearer_token(req: http.Request) -> Option<str> {
+    let .Some(header) = req.header("authorization") else {
+        return .None
+    }
+    let pair = std.text.split_once(header, " ") catch {
+        NotFound { .. } => return .None,
+    }
+    if !std.text.eq_ignore_ascii_case(pair.before, "bearer") {
+        return .None
+    }
+    let tok = std.text.trim(pair.after)
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+priv fn limiter_hit(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    limit: u32,
+    window_s: i64,
+    now: i64,
+) -> arbo.core.rate_limit.Verdict {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, arbo.core.rate_limit.Verdict>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| -> arbo.core.rate_limit.Verdict {
+            l.hit(key, limit, window_s, now)
+        },
+    )
+}
+
+priv fn authenticate_probe(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Result<(i64, Option<i64>), http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = bearer_token(req) else {
+        return .Err(unauthorized_probe())
+    }
+    let .Some(found) = arbo.server.checks.locations.authenticate(raw)? else {
+        return .Err(unauthorized_probe())
+    }
+    let id = found.0
+    if limiter_hit(state.limiter, "probe:$id", PROBE_PER_MIN, 60, now) is .Deny { retry_after_s } {
+        return .Err(arbo.server.ui.too_many(path, retry_after_s))
+    }
+    .Ok(found)
+}
+
+priv fn contains_id(ids: [i64], target: i64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_project_by_id(list: [arbo.server.projects.Project], id: i64) -> Option<arbo.server.projects.Project> {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn load_projects_batched(ids: [i64]) -> Vec<arbo.server.projects.Project> needs { sql.Db } fails { sql.Error } {
+    let unique: Vec<i64> = []
+    for i in 0..ids.len() {
+        if !contains_id(unique.view_of(), ids[i]) {
+            unique.push(ids[i])
+        }
+    }
+    let out: Vec<arbo.server.projects.Project> = []
+    let chunk_max = arbo.core.caps.ACROSS_PAGE.to_u64()
+    let pos: u64 = 0
+    while pos < unique.len() {
+        let rem = unique.len() - pos
+        let take = if rem < chunk_max { rem } else { chunk_max }
+        let found = arbo.server.projects.by_ids(unique.view_of()[pos..pos + take])?
+        for j in 0..found.len() {
+            out.push(found[j].clone())
+        }
+        pos = pos + take
+    }
+    out
+}
+
+priv fn handle_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let rows = arbo.server.checks.locations.list()?
+    arbo.server.ui.data_json(200, std.json.encode(LocationsListView {
+        locations: rows,
+        max: arbo.core.caps.LOCATIONS,
+    }))
+}
+
+priv fn handle_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let raw_name = match arbo.server.ui.json_str_or(c, "name", "") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let created = arbo.server.checks.locations.create(raw_name, now) catch {
+        std.os.Errno { .. } => return internal_err(),
+        err => fail err,
+    }
+    match created {
+        .Ok(pair) => arbo.server.ui.created_json(std.json.encode(CreatedLocationView {
+            id: pair.0,
+            name: std.text.trim(raw_name),
+            token: pair.1,
+        })),
+        .Err(err) => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", err.message())),
+    }
+}
+
+priv fn handle_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if arbo.server.checks.locations.delete(id)? {
+        http.Response.no_content()
+    } else {
+        arbo.server.ui.Error.into_response(.NotFound)
+    }
+}
+
+priv fn handle_rotate(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let rotated = arbo.server.checks.locations.rotate(id) catch {
+        std.os.Errno { .. } => return internal_err(),
+        err => fail err,
+    }
+    match rotated {
+        .Some(tok) => arbo.server.ui.data_json(200, std.json.encode(TokenView { token: tok })),
+        .None => arbo.server.ui.Error.into_response(.NotFound),
+    }
+}
+
+priv fn handle_monitors(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(0)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let rows = arbo.server.checks.locations.monitors_of(id)?
+    let pids: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        pids.push(rows[i].project_id)
+    }
+    let projects = load_projects_batched(pids.view_of())?
+    let list: Vec<LocationMonitorView> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if find_project_by_id(projects.view_of(), r.project_id) is .Some(p) {
+            list.push(LocationMonitorView {
+                id: r.id,
+                name: r.name.clone(),
+                project: p.name.clone(),
+                slug: p.slug.clone(),
+            })
+        }
+    }
+    arbo.server.ui.data_json(200, std.json.encode(LocationMonitorsView {
+        monitors: list,
+        shown_max: arbo.core.caps.LOCATION_MONITORS_SHOWN,
+    }))
+}
+
+priv fn parse_bounded_i64(raw_opt: Option<str>, default: i64, lo: i64, hi: i64) -> Option<i64> {
+    let .Some(raw) = raw_opt else {
+        return .Some(default)
+    }
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Some(default)
+    }
+    let v = std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if v < lo || v > hi { .None } else { .Some(v) }
+}
+
+/// Handles `GET /api/v1/probe/work?free=&wait=`.
+/// Note: inside Blood 0.0.22's single-threaded `http.serve_on_signals` reactor, sleeping for
+/// `wait` seconds would block HTTP accept and scheduler ticks, so this validates `wait`
+/// (`0..=25`) and returns immediately with any due jobs.
+priv fn handle_probe_work(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (location_id, last_seen_at) = match authenticate_probe(req, path, state, now)? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(free) = parse_bounded_i64(arbo.server.ui.query_param(req, "free"), arbo.core.caps.PROBE_BATCH, 1, arbo.core.caps.PROBE_BATCH) else {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("free", "Ask for 1 to 50 jobs."))
+    }
+    let wait_max = arbo.core.caps.PROBE_WAIT_S.to_i64()
+    if parse_bounded_i64(arbo.server.ui.query_param(req, "wait"), 0, 0, wait_max) is .None {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("wait", "Wait 0 to $wait_max seconds."))
+    }
+    let raw_jobs = arbo.server.checks.locations.claim_work(location_id, last_seen_at, free, now)?
+    let jobs: Vec<arbo.server.checks.locations.ProbeJob> = Vec.with_capacity(raw_jobs.len())
+    for i in 0..raw_jobs.len() {
+        jobs.push(arbo.server.checks.locations.probe_job_from_job(raw_jobs[i]))
+    }
+    arbo.server.ui.data_json(200, std.json.encode(WorkView { jobs }))
+}
+
+priv fn parse_reported_array(body: [u8]) -> Result<Vec<arbo.server.checks.locations.Reported>, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let arr_opt = c.get_field("results") catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(arr) = arr_opt else {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("results", "Send 1 to 50 results.")))
+    }
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    if !(kind is .Array) {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+    }
+    let out: Vec<arbo.server.checks.locations.Reported> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        if out.len().to_i64() >= arbo.core.caps.PROBE_BATCH {
+            return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("results", "Send 1 to 50 results.")))
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        if !(ekind is .Object) {
+            return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+        }
+        let monitor_id = (try {
+            elem.field("monitor_id")?.as_i64()?
+        } catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        })
+        let ok = match arbo.server.ui.json_bool_req(elem, "ok") {
+            .Ok(v) => v,
+            .Err(res) => return .Err(res),
+        }
+        let latency_ms = (try {
+            elem.field("latency_ms")?.as_i64()?
+        } catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        })
+        let status_code: Option<u16> = {
+            let sf = elem.get_field("status_code") catch {
+                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+            match sf {
+                .None => .None,
+                .Some(f) => {
+                    let fk = f.kind() catch {
+                        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                    }
+                    match fk {
+                        .Null => .None,
+                        .Number => {
+                            let code = f.as_i64() catch {
+                                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                            }
+                            if code < 0 || code > 65_535 {
+                                return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body.")))
+                            }
+                            .Some(code.to_u16())
+                        }
+                        _ => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                    }
+                }
+            }
+        }
+        let error: Option<str> = {
+            let ef = elem.get_field("error") catch {
+                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+            }
+            match ef {
+                .None => .None,
+                .Some(f) => {
+                    let fk = f.kind() catch {
+                        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                    }
+                    match fk {
+                        .Null => .None,
+                        .Str => {
+                            let s = f.as_str() catch {
+                                std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                            }
+                            .Some(s)
+                        }
+                        _ => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+                    }
+                }
+            }
+        }
+        out.push(arbo.server.checks.locations.Reported {
+            monitor_id,
+            ok,
+            status_code,
+            latency_ms,
+            error,
+        })
+    }
+    if out.is_empty() {
+        return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("results", "Send 1 to 50 results.")))
+    }
+    .Ok(out)
+}
+
+priv fn handle_probe_results(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (location_id, _) = match authenticate_probe(req, path, state, now)? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let items = match parse_reported_array(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let (stored, skipped) = arbo.server.checks.locations.post_results(location_id, items.view_of(), now)?
+    arbo.server.ui.data_json(200, std.json.encode(ResultsAckView { stored, skipped }))
+}
+
+/// Registers Admin Locations routes and `/api/v1/probe/*` routes (route IDs 800..806).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/admin/locations", R_ADMIN_LOC_LIST)?
+    b.add(.Post, "/api/ui/admin/locations", R_ADMIN_LOC_CREATE)?
+    b.add(.Delete, "/api/ui/admin/locations/{id}", R_ADMIN_LOC_DELETE)?
+    b.add(.Post, "/api/ui/admin/locations/{id}/token", R_ADMIN_LOC_ROTATE)?
+    b.add(.Get, "/api/ui/admin/locations/{id}/monitors", R_ADMIN_LOC_MONITORS)?
+    b.add(.Get, "/api/v1/probe/work", R_PROBE_WORK)?
+    b.add(.Post, "/api/v1/probe/results", R_PROBE_RESULTS)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if rid == R_ADMIN_LOC_LIST {
+        .Some(handle_list(req, path, state, now)?)
+    } else if rid == R_ADMIN_LOC_CREATE {
+        .Some(handle_create(req, path, state, now)?)
+    } else if rid == R_ADMIN_LOC_DELETE {
+        .Some(handle_delete(req, path, state, now)?)
+    } else if rid == R_ADMIN_LOC_ROTATE {
+        .Some(handle_rotate(req, path, state, now)?)
+    } else if rid == R_ADMIN_LOC_MONITORS {
+        .Some(handle_monitors(req, path, state, now)?)
+    } else if rid == R_PROBE_WORK {
+        .Some(handle_probe_work(req, path, state, now)?)
+    } else if rid == R_PROBE_RESULTS {
+        .Some(handle_probe_results(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched location admin and probe API routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

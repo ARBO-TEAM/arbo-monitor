@@ -1,0 +1,19 @@
+[Unit]
+Description=ARBO probe: runs checks for one location of another ARBO
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/arbo/probe.env
+ExecStart=/usr/local/bin/arbo probe
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

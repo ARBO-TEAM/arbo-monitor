@@ -1,0 +1,111 @@
+namespace arbo.server.reports.period
+
+/// Longest range a summary report covers, in days.
+pub const MAX_DAYS: i64 = 366
+priv const SECS_PER_DAY: i64 = 86_400
+
+/// Half-open report range `[from, to)` in Unix seconds.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: i64
+    pub to: i64
+}
+
+/// Validation errors returned for custom report day ranges.
+@derive(Copy, Eq, Show)
+pub enum RangeError {
+    BadDay
+    Backwards
+    Future
+    TooLong
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn RangeError.message(e: RangeError) -> str {
+    match e {
+        .BadDay => "Pick a first and a last day as YYYY-MM-DD.",
+        .Backwards => "The last day comes before the first.",
+        .Future => "The first day is in the future.",
+        .TooLong => "A report covers $MAX_DAYS days at most.",
+    }
+}
+
+/// The seven whole days ending at midnight before `now` in offset `off`.
+pub fn last_7_days(now: i64, off: i64) -> Range {
+    let today = arbo.core.time.day_start_at(now, off)
+    Range {
+        from: std.i64.saturating_sub(today, 7 * SECS_PER_DAY),
+        to: today,
+    }
+}
+
+/// The calendar month before the one containing `now` in offset `off`.
+pub fn last_month(now: i64, off: i64) -> Range {
+    let this = arbo.core.time.month_start_at(now, off)
+    Range {
+        from: arbo.core.time.prev_month_at(this, off),
+        to: this,
+    }
+}
+
+priv fn month_of(ts: i64, off: i64) -> u32 {
+    let shifted = std.i64.saturating_add(ts, std.i64.saturating_mul(off, 60))
+    let (_, m, _) = arbo.core.time.civil_from_days(std.i64.div_floor(shifted, SECS_PER_DAY))
+    m
+}
+
+/// The calendar quarter (Jan-Mar, Apr-Jun, Jul-Sep, Oct-Dec) before the current one.
+pub fn last_quarter(now: i64, off: i64) -> Range {
+    let start = arbo.core.time.month_start_at(now, off)
+    while (month_of(start, off) % 3) != 1 {
+        start = arbo.core.time.prev_month_at(start, off)
+    }
+    let from = start
+    for _ in 0..3 {
+        from = arbo.core.time.prev_month_at(from, off)
+    }
+    Range { from, to: start }
+}
+
+/// Monday through Sunday of the week before the one containing `now` in offset `off`.
+pub fn last_week(now: i64, off: i64) -> Range {
+    let today = arbo.core.time.day_start_at(now, off)
+    // 1970-01-01 was a Thursday: days since epoch plus 3 counts from Monday.
+    let shifted = std.i64.saturating_add(today, std.i64.saturating_mul(off, 60))
+    let local_day = std.i64.div_floor(shifted, SECS_PER_DAY)
+    let since_monday = std.i64.rem_floor(std.i64.saturating_add(local_day, 3), 7)
+    let monday = std.i64.saturating_sub(today, std.i64.saturating_mul(since_monday, SECS_PER_DAY))
+    Range {
+        from: std.i64.saturating_sub(monday, 7 * SECS_PER_DAY),
+        to: monday,
+    }
+}
+
+/// Inclusive custom `YYYY-MM-DD` range clamped so `to <= now`.
+pub fn days(from: str, to: str, now: i64, off: i64) -> Result<Range, RangeError> {
+    let (.Some(start), .Some(end_day)) = (
+        arbo.core.time.parse_day_at(from, off),
+        arbo.core.time.parse_day_at(to, off),
+    ) else {
+        return .Err(.BadDay)
+    }
+    let end = std.i64.checked_add(end_day, SECS_PER_DAY) catch {
+        std.Overflow { .. } => return .Err(.BadDay),
+    }
+    if end <= start {
+        return .Err(.Backwards)
+    }
+    if start >= now {
+        return .Err(.Future)
+    }
+    let span = std.i64.checked_sub(end, start) catch {
+        std.Overflow { .. } => return .Err(.TooLong),
+    }
+    if (span / SECS_PER_DAY) > MAX_DAYS {
+        return .Err(.TooLong)
+    }
+    .Ok(Range {
+        from: start,
+        to: if end < now { end } else { now },
+    })
+}

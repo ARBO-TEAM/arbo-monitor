@@ -1,0 +1,81 @@
+namespace arbo.core.totp
+
+priv const RFC_SECRET: str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+test "hmac sha1 matches rfc 2202" {
+    let key: [u8; 20] = [0x0Bu8; 20]
+    let msg = std.bytes.of_str("Hi There")
+    let mac = std.crypto.hmac_sha1(key, msg.view_of())
+    assert std.enc.hex_str(mac) == "b617318655057264e28bc0b6fb378c8ef146be00"
+}
+
+test "codes match rfc 6238 sha1 vectors" {
+    assert code_at(RFC_SECRET, 59) == .Some("287082")
+    assert code_at(RFC_SECRET, 1_111_111_109) == .Some("081804")
+    assert code_at(RFC_SECRET, 1_234_567_890) == .Some("005924")
+    assert code_at(RFC_SECRET, 20_000_000_000) == .Some("353130")
+    assert code_at(RFC_SECRET, -1) == .None
+    assert code_at("GEZ1", 59) == .None
+}
+
+test "base32 decodes ignoring case, spaces, and padding and rejects invalid chars" {
+    let .Some(decoded) = decode_secret(RFC_SECRET) else {
+        assert false
+        return
+    }
+    assert decoded.view_of() == std.bytes.of_str("12345678901234567890").view_of()
+    assert decode_secret("gezd gnbv") == decode_secret("GEZDGNBV")
+    assert decode_secret("GEZDGNBV====") == decode_secret("GEZDGNBV")
+    assert decode_secret("GEZ1") == .None
+    assert decode_secret("GEZ0") == .None
+    assert decode_secret("GEZ8") == .None
+    assert decode_secret("GEZ9") == .None
+
+    let entropy: [u8; 20] = [
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30,
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30,
+    ]
+    let s = secret_from_entropy(entropy)
+    assert s == RFC_SECRET
+    assert s.len() == 32
+    if decode_secret(s) is .Some(rt) {
+        assert rt.len() == SECRET_BYTES
+    } else {
+        assert false
+    }
+}
+
+test "a code works one step either side and never twice" {
+    let now: i64 = 1_234_567_890
+    let step = now / STEP_S
+    let .Some(before) = code_at(RFC_SECRET, now - 30) else {
+        assert false
+        return
+    }
+    let .Some(after) = code_at(RFC_SECRET, now + 30) else {
+        assert false
+        return
+    }
+    let .Some(too_old) = code_at(RFC_SECRET, now - 60) else {
+        assert false
+        return
+    }
+    assert check(RFC_SECRET, before, now, .None) == .Some(step - 1)
+    assert check(RFC_SECRET, after, now, .None) == .Some(step + 1)
+    assert check(RFC_SECRET, too_old, now, .None) == .None
+    assert check(RFC_SECRET, "005 924", now, .None) == .Some(step)
+    assert check(RFC_SECRET, "005924", now, .Some(step)) == .None
+    assert check(RFC_SECRET, after, now, .Some(step)) == .Some(step + 1)
+    assert check(RFC_SECRET, "12345", now, .None) == .None
+    assert check(RFC_SECRET, "1234567", now, .None) == .None
+    assert check(RFC_SECRET, "abcdef", now, .None) == .None
+    assert check(RFC_SECRET, "005924", -1, .None) == .None
+    assert check("BAD9", "005924", now, .None) == .None
+}
+
+test "otpauth link names issuer and escapes email" {
+    assert otpauth_link("ARBO", "a+b@x.co", "ABC")
+        == "otpauth://totp/ARBO:a%2Bb%40x.co?secret=ABC&issuer=ARBO&algorithm=SHA1&digits=6&period=30"
+    assert otpauth_link("My Org", "user_1-2.3~4@example.com", "SECRET")
+        == "otpauth://totp/My%20Org:user_1-2.3~4%40example.com?secret=SECRET&issuer=My%20Org&algorithm=SHA1&digits=6&period=30"
+}

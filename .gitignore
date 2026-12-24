@@ -1,0 +1,9 @@
+.blood/
+target/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+web/dist/
+web/node_modules/
+docs/

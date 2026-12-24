@@ -1,0 +1,498 @@
+namespace arbo.server.notify.telegram
+
+/// Connect link lifetime in seconds (10 minutes).
+pub const LINK_TTL_S: i64 = 600
+
+priv const CALL_TIMEOUT_MS: u64 = 10_000
+priv const MAX_API_BYTES: u64 = 256 * 1024
+
+/// Failure returned when configuring or polling the global Telegram bot.
+/// Errors never contain the bot token or full Bot API URL.
+@derive(Eq, Show)
+pub enum Error {
+    BadToken
+    WebhookSet
+    NoBot
+    Unreachable
+    Internal { message: str }
+}
+
+/// Human-readable error copy matching Monita's contract.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BadToken => "Telegram refused this token, so copy it again from @BotFather.",
+        .WebhookSet => "This bot sends its messages to a webhook, so ARBO cannot read them and needs a bot of its own.",
+        .NoBot => "Ask a super admin to set the global Telegram bot first.",
+        .Unreachable => "ARBO could not reach Telegram, so try again.",
+        .Internal { message } => message.clone(),
+    }
+}
+
+/// Connect link returned when linking a project chat to the global Telegram bot.
+@derive(Eq, Show, std.Json)
+pub struct Link {
+    pub code: str
+    pub private: str
+    pub group: str
+    pub qr: str
+    pub expires_at: i64
+}
+
+/// Telegram chat proved by a project's connect link.
+@derive(Eq, Show, std.Json)
+pub struct Chat {
+    pub chat_id: str
+    pub title: str
+}
+
+/// Returns the configured bot's `@username` without `@`, never the token.
+pub fn bot_name() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.notify.store.tg_bot()? {
+        .Some(pair) => .Some(pair.1),
+        .None => .None,
+    }
+}
+
+/// True when `chat_id` was proved by one of `project_id`'s connect links (SEC-31).
+pub fn chat_proved(project_id: i64, chat_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    arbo.server.notify.store.tg_proved(project_id, chat_id)?
+}
+
+/// Builds the `sendMessage` URL at delivery time so no alert card or outbox row stores the token.
+pub fn send_url(api: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match arbo.server.notify.store.tg_bot()? {
+        .Some(pair) => .Some("$api/bot${pair.0}/sendMessage"),
+        .None => .None,
+    }
+}
+
+/// Checks `@BotFather` token syntax (`123456:ABC-def_ghi`) before interpolating it into a URL path.
+pub fn token_shape(t: str) -> bool {
+    let pair = std.text.split_once(t, ":") catch {
+        NotFound { .. } => return false,
+    }
+    let id = pair.before
+    let secret = pair.after
+    if id.is_empty() || id.len() > 20 || secret.len() < 20 || secret.len() > 80 {
+        return false
+    }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_digit(id.byte(i)) {
+            return false
+        }
+    }
+    for i in 0..secret.len() {
+        let b = secret.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv struct ApiCall {
+    api: str
+    token: str
+    method: str
+    query: str
+}
+
+priv fn api_call(req_in: ApiCall) -> Result<(u16, Vec<u8>), Error> needs { http.Client } {
+    let url = if req_in.query.is_empty() {
+        "${req_in.api}/bot${req_in.token}/${req_in.method}"
+    } else {
+        "${req_in.api}/bot${req_in.token}/${req_in.method}?${req_in.query}"
+    }
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CALL_TIMEOUT_MS,
+            headers_ms: CALL_TIMEOUT_MS,
+            total_ms: CALL_TIMEOUT_MS,
+            idle_ms: CALL_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_API_BYTES)
+    let res = http.Client.execute(req) catch {
+        _ => return .Err(.Unreachable),
+    }
+    let http.ClientResponse { status, body, .. } = move res
+    .Ok((status, body))
+}
+
+priv fn json_str_field(bytes: [u8], path1: str, path2: str) -> Option<str> {
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let inner = c.get_field(path1)?
+        let .Some(obj) = inner else {
+            return .None
+        }
+        let val = obj.get_field(path2)?
+        let .Some(leaf) = val else {
+            return .None
+        }
+        if leaf.kind()? is .Str {
+            .Some(leaf.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn extract_description(bytes: [u8]) -> Option<str> {
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let f = c.get_field("description")?
+        match f {
+            .Some(leaf) => if leaf.kind()? is .Str { .Some(leaf.as_str()?) } else { .None },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Posts one JSON alert to a Telegram `sendMessage` URL. Never includes the URL/token in errors.
+pub fn post(url: str, body: str) -> Result<(), (Option<u16>, str)> needs { http.Client } {
+    let req = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CALL_TIMEOUT_MS,
+            headers_ms: CALL_TIMEOUT_MS,
+            total_ms: CALL_TIMEOUT_MS,
+            idle_ms: CALL_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_API_BYTES)
+        .with_text_body(body)
+    let req2 = req.with_header("content-type", "application/json") catch {
+        _ => return .Err((.None, "invalid content-type header")),
+    }
+    let res = http.Client.execute(req2) catch {
+        _ => return .Err((.None, "Telegram request failed")),
+    }
+    let status = res.status
+    if status >= 200 && status <= 299 {
+        return .Ok(())
+    }
+    let why = extract_description(res.body.view_of()) ?? ""
+    .Err((.Some(status), "Telegram answered HTTP $status: $why"))
+}
+
+/// Saves the global Telegram bot after verifying `getMe` and `getWebhookInfo`.
+/// Passing an empty/blank token clears the bot.
+pub fn set_bot(
+    api: str,
+    token_raw: str,
+) -> Result<Option<str>, Error> needs { sql.Db, http.Client } fails { sql.Error } {
+    let token = std.text.trim(token_raw)
+    if token.is_empty() {
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.notify.store.tg_set_bot_tx(mut tx, .None)?
+        })?
+        return .Ok(.None)
+    }
+    if !token_shape(token) {
+        return .Err(.BadToken)
+    }
+    let (me_status, me_body) = match api_call(ApiCall { api: api.clone(), token: token.clone(), method: "getMe", query: "" }) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if me_status == 401 || me_status == 404 {
+        return .Err(.BadToken)
+    }
+    let .Some(username) = json_str_field(me_body.view_of(), "result", "username") else {
+        return .Err(.Internal { message: "getMe answered HTTP $me_status without a username" })
+    }
+    let (_, hook_body) = match api_call(ApiCall { api: api.clone(), token: token.clone(), method: "getWebhookInfo", query: "" }) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if json_str_field(hook_body.view_of(), "result", "url") is .Some(hook_url) {
+        if !hook_url.is_empty() {
+            return .Err(.WebhookSet)
+        }
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.notify.store.tg_set_bot_tx(mut tx, .Some((token, username.clone())))?
+    })?
+    .Ok(.Some(username))
+}
+
+priv fn random_code() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch {
+        _ => fail .Internal { message: "random entropy unavailable" },
+    }
+    if raw.len() != 16 {
+        fail .Internal { message: "random entropy returned short buffer" }
+    }
+    let bytes: [u8; 16] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    arbo.core.token.token_from_entropy(bytes)
+}
+
+/// Generates a 10-minute connect link for `project_id`, storing only its SHA-256 hash.
+pub fn new_link(
+    project_id: i64,
+    now: i64,
+) -> Result<Link, Error> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(name) = bot_name()? else {
+        return .Err(.NoBot)
+    }
+    let code = try {
+        random_code()?
+    } catch {
+        e => return .Err(e),
+    }
+    let hash = arbo.core.token.hash(code)
+    let expires_at = std.i64.saturating_add(now, LINK_TTL_S)
+    sql.tx_write(|mut tx: sql.Tx| {
+        arbo.server.notify.store.tg_new_link_tx(mut tx, hash, project_id, expires_at, now)?
+    })?
+    let private_url = "https://t.me/$name?start=$code"
+    let group_url = "https://t.me/$name?startgroup=$code"
+    let qr_svg = arbo.core.qr.svg(private_url) catch {
+        err => return .Err(.Internal { message: "QR code failed: ${err.message}" }),
+    }
+    .Ok(Link {
+        code,
+        private: private_url,
+        group: group_url,
+        qr: qr_svg,
+        expires_at,
+    })
+}
+
+priv fn split_first_ws(s: str) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            let left = std.text.with_capacity(i)
+            left.push(s[0..i])
+            let right = std.text.with_capacity(s.len() - i)
+            right.push(s[i..s.len()])
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+/// Extracts `<code>` from `/start <code>` or `/start@Bot <code>`.
+pub fn parse_start(text: str, bot: str) -> Option<str> {
+    let trimmed = std.text.trim(text)
+    if !trimmed.starts_with("/start") {
+        return .None
+    }
+    let rest_raw = trimmed[6..trimmed.len()]
+    if rest_raw.is_empty() {
+        return .None
+    }
+    let after: str = if rest_raw.byte(0) == '@' {
+        let .Some(pair) = split_first_ws(rest_raw[1..rest_raw.len()]) else {
+            return .None
+        }
+        if !std.text.eq_ignore_ascii_case(pair.0, bot) {
+            return .None
+        }
+        pair.1
+    } else {
+        let first = rest_raw.byte(0)
+        if first != ' ' && first != '\t' && first != '\r' && first != '\n' {
+            return .None
+        }
+        rest_raw
+    }
+    let code = std.text.trim(after)
+    if code.is_empty() || code.len() > 64 {
+        return .None
+    }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+            return .None
+        }
+    }
+    .Some(code)
+}
+
+priv fn chat_title_from_cursor(chat: std.json.Cursor, id: i64) -> str {
+    let title_opt: Option<str> = try {
+        match chat.get_field("title")? {
+            .Some(v) => if v.kind()? is .Str { .Some(v.as_str()?) } else { .None },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if title_opt is .Some(t) {
+        return t
+    }
+    let user_opt: Option<str> = try {
+        match chat.get_field("username")? {
+            .Some(v) => if v.kind()? is .Str { .Some("@${v.as_str()?}") } else { .None },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if user_opt is .Some(u) {
+        return u
+    }
+    let first_opt: Option<str> = try {
+        match chat.get_field("first_name")? {
+            .Some(v) => if v.kind()? is .Str { .Some(v.as_str()?) } else { .None },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if first_opt is .Some(f) {
+        return f
+    }
+    std.text.show(id)
+}
+
+/// Parses Telegram `getUpdates` JSON into `(heard_codes, next_offset)`.
+pub fn heard_codes(bytes: [u8], bot: str) -> (Vec<(str, Chat)>, Option<i64>) {
+    let codes: Vec<(str, Chat)> = []
+    let next: Option<i64> = .None
+    let root = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try {
+        root.get_field("result")?
+    } catch {
+        std.json.Bad { .. } => return (codes, next),
+    }
+    let .Some(arr) = arr_opt else {
+        return (codes, next)
+    }
+    let is_arr = try { arr.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return (codes, next)
+    }
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(u) = elem_opt else {
+            break
+        }
+        let uid_opt: Option<i64> = try {
+            match u.get_field("update_id")? {
+                .Some(v) => .Some(v.as_i64()?),
+                .None => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if uid_opt is .Some(uid) {
+            let cand = std.i64.saturating_add(uid, 1)
+            next = match next {
+                .Some(n) => .Some(if cand > n { cand } else { n }),
+                .None => .Some(cand),
+            }
+        }
+        let msg_opt: Option<std.json.Cursor> = try {
+            match u.get_field("message")? {
+                .Some(m) => if m.kind()? is .Object { .Some(m) } else { u.get_field("channel_post")? },
+                .None => u.get_field("channel_post")?,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(msg) = msg_opt else {
+            continue
+        }
+        let text_opt: Option<str> = try {
+            match msg.get_field("text")? {
+                .Some(t) => if t.kind()? is .Str { .Some(t.as_str()?) } else { .None },
+                .None => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(text) = text_opt else {
+            continue
+        }
+        let chat_opt: Option<std.json.Cursor> = try {
+            msg.get_field("chat")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(chat) = chat_opt else {
+            continue
+        }
+        let id_opt: Option<i64> = try {
+            match chat.get_field("id")? {
+                .Some(v) => .Some(v.as_i64()?),
+                .None => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(chat_id) = id_opt else {
+            continue
+        }
+        if parse_start(text, bot) is .Some(code) {
+            codes.push((code, Chat {
+                chat_id: std.text.show(chat_id),
+                title: chat_title_from_cursor(chat, chat_id),
+            }))
+        }
+    }
+    (codes, next)
+}
+
+/// Polls `getUpdates`, advances offset, records every heard connect link, and proves the chat
+/// for `project_id` when `code` was heard (SEC-31).
+pub fn check_link(
+    api: str,
+    project_id: i64,
+    code: str,
+    now: i64,
+) -> Result<Option<Chat>, Error> needs { sql.Db, http.Client } fails { sql.Error } {
+    let .Some(bot) = arbo.server.notify.store.tg_bot()? else {
+        return .Err(.NoBot)
+    }
+    let offset = arbo.server.notify.store.tg_offset()?
+    let query = "offset=$offset&timeout=0&limit=100&allowed_updates=%5B%22message%22%2C%22channel_post%22%5D"
+    let (status, body) = match api_call(ApiCall { api: api.clone(), token: bot.0, method: "getUpdates", query }) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if status == 409 {
+        return .Err(.WebhookSet)
+    }
+    if status == 401 || status == 404 {
+        return .Err(.BadToken)
+    }
+    if status < 200 || status > 299 {
+        return .Err(.Internal { message: "getUpdates answered HTTP $status" })
+    }
+    let (codes, next) = heard_codes(body.view_of(), bot.1)
+    let code_hash = arbo.core.token.hash(code)
+    let found = sql.tx_write(|mut tx: sql.Tx| -> Option<(str, str)> {
+        for i in 0..codes.len() {
+            let entry = codes[i].clone()
+            let _ = arbo.server.notify.store.tg_heard_tx(
+                mut tx,
+                arbo.core.token.hash(entry.0),
+                entry.1.chat_id,
+                entry.1.title,
+                now,
+            )?
+        }
+        if next is .Some(n) {
+            arbo.server.notify.store.tg_advance_offset_tx(mut tx, n)?
+        }
+        let taken = arbo.server.notify.store.tg_take_heard_tx(mut tx, project_id, code_hash, now)?
+        if taken is .Some(chat) {
+            arbo.server.notify.store.tg_prove_tx(mut tx, project_id, chat.0, chat.1, now)?
+        }
+        taken
+    })?
+    match found {
+        .Some(pair) => .Ok(.Some(Chat { chat_id: pair.0, title: pair.1 })),
+        .None => .Ok(.None),
+    }
+}

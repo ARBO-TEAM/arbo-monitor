@@ -1,0 +1,40 @@
+name: Bug report
+description: Report broken behaviour or a regression in ARBO.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start ARBO with ...
+        2. Open ...
+        3. See error ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ARBO version
+      description: Output of `arbo --version`
+      placeholder: "arbo 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Deployment method
+      options:
+        - Docker (scratch image)
+        - Linux binary / systemd
+        - Local source build
+    validations:
+      required: true

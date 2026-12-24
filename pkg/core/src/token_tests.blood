@@ -1,0 +1,56 @@
+namespace arbo.core.token
+
+priv const BASE32_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz234567"
+
+test "base32 matches RFC 4648 lowercase without padding" {
+    let raw = std.bytes.of_str("foobar")
+    assert base32_lower(raw.view_of()) == "mzxw6ytboi"
+    assert base32_lower([]) == ""
+}
+
+test "token from entropy is 26 lowercase base32 chars and deterministic" {
+    let a: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let b: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]
+    let ta = token_from_entropy(a)
+    let tb = token_from_entropy(b)
+    assert ta.len() == 26
+    assert tb.len() == 26
+    assert ta != tb
+    for i in 0..ta.len() {
+        let ch = std.text.from_scalar(ta.byte(i).to_u32())
+        assert BASE32_ALPHABET.contains(ch)
+    }
+}
+
+test "hash is SHA-256 lowercase hex and hash_eq compares digests" {
+    assert hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hash("abc").len() == 64
+    assert hash_eq("abc", "abc")
+    assert !hash_eq("abc", "abd")
+    assert !hash_eq("abc", "abcd")
+    assert hash_eq("", "")
+}
+
+test "random below from decodes little endian and guards zero" {
+    let bytes: [u8; 8] = [5, 1, 0, 0, 0, 0, 0, 0]
+    assert random_below_from(bytes, 100) == 61
+    assert random_below_from(bytes, 1) == 0
+    assert random_below_from(bytes, 0) == 0
+    assert random_below_from(bytes, 1000) == 261
+}
+
+test "prefix and tail stay on UTF-8 boundaries and clamp bounds" {
+    assert prefix_of("abcdef", 3) == "abc"
+    assert prefix_of("abcdef", 99) == "abcdef"
+    assert prefix_of("abcdef", 0) == ""
+    assert tail_of("abcdef", 3) == "def"
+    assert tail_of("abcdef", 99) == "abcdef"
+    assert tail_of("abcdef", 0) == ""
+
+    assert prefix_of("éé", 1) == ""
+    assert prefix_of("éé", 2) == "é"
+    assert prefix_of("éé", 3) == "é"
+    assert tail_of("éé", 1) == ""
+    assert tail_of("éé", 2) == "é"
+    assert tail_of("éé", 3) == "é"
+}

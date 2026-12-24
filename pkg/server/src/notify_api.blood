@@ -1,0 +1,962 @@
+namespace arbo.server.notify.api
+
+priv const R_PREVIEW: u32 = 500
+priv const R_CARDS_LIST: u32 = 501
+priv const R_CARDS_CREATE: u32 = 502
+priv const R_CARDS_UPDATE: u32 = 503
+priv const R_CARDS_DELETE: u32 = 504
+priv const R_CARDS_ENABLED: u32 = 505
+priv const R_CARDS_TEST: u32 = 506
+priv const R_TG_BOT: u32 = 507
+priv const R_ADMIN_TG_PUT: u32 = 508
+priv const R_TG_LINK: u32 = 509
+priv const R_TG_CHECK: u32 = 510
+priv const R_ADMIN_MAIL_PUT: u32 = 511
+priv const R_ADMIN_MAIL_DEL: u32 = 512
+priv const R_ADMIN_MAIL_TEST_CONN: u32 = 513
+priv const R_ADMIN_MAIL_TEST_SEND: u32 = 514
+priv const R_ADMIN_SYSTEM: u32 = 515
+
+priv const TESTS_PER_MINUTE: u32 = 6
+priv const EMAIL_DAYS: i64 = 7
+priv const HIDDEN: str = "(hidden)"
+
+@derive(Copy, std.Json)
+priv struct IdView {
+    id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct SentToView {
+    sent_to: u64
+}
+
+@derive(std.Json)
+priv struct BotView {
+    bot: Option<str>
+}
+
+@derive(std.Json)
+priv struct ChatView {
+    chat: Option<arbo.server.notify.telegram.Chat>
+}
+
+@derive(std.Json)
+priv struct TestConnOkView {
+    ok: bool
+    server: str
+}
+
+@derive(std.Json)
+priv struct TestConnErrView {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+priv struct TestSendOkView {
+    ok: bool
+    to: str
+    source: str
+}
+
+@derive(std.Json)
+priv struct TestSendErrView {
+    ok: bool
+    to: str
+    source: str
+    error: str
+}
+
+@derive(std.Json)
+priv struct MailView {
+    source: str
+    server: Option<str>
+    user: Option<str>
+    from: str
+    host: Option<str>
+    port: Option<u16>
+    security: Option<str>
+    has_password: bool
+    skip_verify: bool
+}
+
+@derive(std.Json)
+priv struct LimitView {
+    key: str
+    label: str
+    group: str
+    help: str
+    value: i64
+    default: i64
+    max: i64
+    at: f64
+    default_at: f64
+}
+
+@derive(std.Json)
+priv struct CapView {
+    label: str
+    max: i64
+    used: Option<i64>
+}
+
+priv struct ServerRowView {
+    label: str
+    value: str
+}
+
+impl std.Json for ServerRowView {
+    fn to_json(r: ServerRowView, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json<str>(r.label, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json<str>(r.value, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ServerRowView fails { std.json.Bad } {
+        std.Json.from_json_at<ServerRowView>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ServerRowView fails { std.json.Bad } {
+        arbo.server.ui.json_begin_tuple(bytes, mut at, depth)?
+        let label: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .Comma, ",")?
+        let value: str = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        arbo.server.ui.json_expect_token(bytes, mut at, .CloseList, "]")?
+        ServerRowView { label, value }
+    }
+    fn absent() -> ServerRowView fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ServerRowView", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+priv struct StorageSummaryView {
+    place: str
+    endpoint: Option<str>
+    bucket: Option<str>
+    has_secret: bool
+}
+
+@derive(std.Json)
+priv struct SystemView {
+    limits: Vec<LimitView>
+    groups: Vec<str>
+    mail: MailView
+    storage: StorageSummaryView
+    email: arbo.server.outbox.EmailHealth
+    email_days: i64
+    server: Vec<ServerRowView>
+    caps: Vec<CapView>
+    utc_offset_min: i64
+    digest_utc_hour: u32
+}
+
+priv fn internal_err() -> http.Response {
+    arbo.server.ui.Error.into_response(.Internal { message: "notify operation failed" })
+}
+
+priv fn find_project_ui(
+    user: arbo.server.accounts.User,
+    slug_opt: Option<str>,
+) -> Result<arbo.server.projects.Project, http.Response> needs { sql.Db } fails { sql.Error } {
+    let .Some(slug) = slug_opt else {
+        return .Err(arbo.server.ui.Error.into_response(.NotFound))
+    }
+    try {
+        .Ok(arbo.server.projects.find_for(user, slug)?)
+    } catch {
+        arbo.server.projects.Error.NotFound => .Err(arbo.server.ui.Error.into_response(.NotFound)),
+        arbo.server.projects.Error.InvalidName
+            | arbo.server.projects.Error.UnknownOwner
+            | arbo.server.projects.Error.CannotOwn
+            | arbo.server.projects.Error.LongDescription
+            | arbo.server.projects.Error.Invalid { .. }
+            | arbo.server.projects.Error.BadIcon { .. }
+            | arbo.server.projects.Error.InvalidCidr { .. }
+            | arbo.server.projects.Error.ConfirmMismatch
+            | arbo.server.projects.Error.Full { .. }
+            | arbo.server.projects.Error.PinFull { .. }
+            | arbo.server.projects.Error.Internal { .. } => .Err(internal_err()),
+        err => fail err,
+    }
+}
+
+priv fn map_alert_error(e: arbo.server.notify.format.AlertError) -> http.Response {
+    let msg = e.message()
+    match e {
+        .NotFound => arbo.server.ui.Error.into_response(.NotFound),
+        .Fixed | .Full => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .BadFormat | .NoBot | .TicketPagerDuty => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("kind", msg)),
+        .NoName => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("name", msg)),
+        .NoLevel => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("levels", msg)),
+        .NoEvent => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("events", msg)),
+        .BadEmail { .. } | .TooManyEmails | .NoEmails => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("emails", msg)),
+        .BadWebhook | .NtfyTopic => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("url", msg)),
+        .BadKey { .. } | .UnprovedChat => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("key", msg)),
+    }
+}
+
+priv fn map_telegram_error(e: arbo.server.notify.telegram.Error) -> http.Response {
+    let msg = e.message()
+    match e {
+        .BadToken | .WebhookSet => arbo.server.ui.Error.into_response(arbo.server.ui.Error.field("token", msg)),
+        .NoBot | .Unreachable => arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid(msg)),
+        .Internal { .. } => internal_err(),
+    }
+}
+
+priv fn parse_card_form(body: [u8]) -> Result<arbo.server.notify.cards.CardForm, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let section = match arbo.server.ui.json_str_or(c, "section", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let kind = match arbo.server.ui.json_str_or(c, "kind", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let name = match arbo.server.ui.json_str_or(c, "name", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let critical = match arbo.server.ui.json_bool_or(c, "critical", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let warning = match arbo.server.ui.json_bool_or(c, "warning", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let new_tickets = match arbo.server.ui.json_bool_or(c, "new_tickets", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let ticket_moves = match arbo.server.ui.json_bool_or(c, "ticket_moves", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let emails = match arbo.server.ui.json_str_or(c, "emails", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let url = match arbo.server.ui.json_str_or(c, "url", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let key = match arbo.server.ui.json_str_or(c, "key", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    .Ok(arbo.server.notify.cards.CardForm {
+        section,
+        kind,
+        name,
+        critical,
+        warning,
+        new_tickets,
+        ticket_moves,
+        emails,
+        url,
+        key,
+    })
+}
+
+priv fn redact_card(move c: arbo.server.notify.store.AlertCard) -> arbo.server.notify.store.AlertCard {
+    let url: Option<str> = match c.url {
+        .Some(_) => .Some(HIDDEN),
+        .None => .None,
+    }
+    let key: Option<str> = match c.key {
+        .Some(_) => .Some(HIDDEN),
+        .None => .None,
+    }
+    arbo.server.notify.store.AlertCard { url, key, ..c }
+}
+
+priv fn handle_preview(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    arbo.server.ui.data_json(200, arbo.server.notify.preview.previews_json(p.name, p.slug, state.config.base_url, now))
+}
+
+priv fn handle_cards_list(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let raw = arbo.server.notify.cards.list(p.id)?
+    let out: Vec<arbo.server.notify.store.AlertCard> = Vec.with_capacity(raw.len())
+    let read_only = user.is_read_only()
+    for i in 0..raw.len() {
+        let card = raw[i].clone()
+        out.push(if read_only { redact_card(card) } else { card })
+    }
+    arbo.server.ui.data_json(200, std.json.encode(out))
+}
+
+priv fn handle_cards_create(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let form = match parse_card_form(req.body_bytes()) {
+        .Ok(f) => f,
+        .Err(res) => return res,
+    }
+    match arbo.server.notify.cards.create(p.id, form)? {
+        .Ok(id) => arbo.server.ui.created_json(std.json.encode(IdView { id })),
+        .Err(e) => map_alert_error(e),
+    }
+}
+
+priv fn handle_cards_update(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let form = match parse_card_form(req.body_bytes()) {
+        .Ok(f) => f,
+        .Err(res) => return res,
+    }
+    match arbo.server.notify.cards.update(p.id, id, form)? {
+        .Ok(()) => http.Response.no_content(),
+        .Err(e) => map_alert_error(e),
+    }
+}
+
+priv fn handle_cards_delete(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    match arbo.server.notify.cards.delete(p.id, id)? {
+        .Ok(()) => http.Response.no_content(),
+        .Err(e) => map_alert_error(e),
+    }
+}
+
+priv fn handle_cards_enabled(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let enabled = match arbo.server.ui.json_bool_req(c, "enabled") {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    match arbo.server.notify.cards.set_enabled(p.id, id, enabled)? {
+        .Ok(()) => http.Response.no_content(),
+        .Err(e) => map_alert_error(e),
+    }
+}
+
+priv fn limiter_hit(
+    limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
+    key: str,
+    limit: u32,
+    window_s: i64,
+    now: i64,
+) -> arbo.core.rate_limit.Verdict {
+    std.sync.Shared.with_mutex<arbo.core.rate_limit.Limiter, arbo.core.rate_limit.Verdict>(
+        limiter,
+        |mut l: arbo.core.rate_limit.Limiter| -> arbo.core.rate_limit.Verdict {
+            l.hit(key, limit, window_s, now)
+        },
+    )
+}
+
+priv fn handle_cards_test(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let .Some(id) = arbo.server.ui.parse_i64_param(req.param(1)) else {
+        return arbo.server.ui.Error.into_response(.NotFound)
+    }
+    if limiter_hit(state.limiter, "cardtest:${p.id}", TESTS_PER_MINUTE, 60, now) is .Deny { retry_after_s } {
+        return arbo.server.ui.Error.into_response(.TooMany {
+            message: "Too many test alerts for this project, so wait $retry_after_s seconds and try again.",
+        })
+    }
+    match arbo.server.notify.cards.send_test(p.id, id, state.config.base_url, now)? {
+        .Ok(sent_to) => {
+            arbo.server.notify.bump_outbox_due(state, now)
+            arbo.server.ui.data_json(200, std.json.encode(SentToView { sent_to }))
+        }
+        .Err(e) => map_alert_error(e),
+    }
+}
+
+priv fn handle_tg_bot(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let bot = arbo.server.notify.telegram.bot_name()?
+    arbo.server.ui.data_json(200, std.json.encode(BotView { bot }))
+}
+
+priv fn handle_admin_tg_put(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let token = match arbo.server.ui.json_str_or(c, "token", "") { .Ok(v) => v, .Err(r) => return r }
+    match arbo.server.notify.telegram.set_bot(state.config.telegram_api, token)? {
+        .Ok(bot) => arbo.server.ui.data_json(200, std.json.encode(BotView { bot })),
+        .Err(e) => map_telegram_error(e),
+    }
+}
+
+priv fn handle_tg_link(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    match arbo.server.notify.telegram.new_link(p.id, now)? {
+        .Ok(link) => arbo.server.ui.data_json(200, std.json.encode(link)),
+        .Err(e) => map_telegram_error(e),
+    }
+}
+
+priv fn handle_tg_check(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    let user = match arbo.server.auth.current_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let p = match find_project_ui(user, req.param(0))? {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let code = match arbo.server.ui.json_str_or(c, "code", "") { .Ok(v) => v, .Err(r) => return r }
+    match arbo.server.notify.telegram.check_link(state.config.telegram_api, p.id, code, now)? {
+        .Ok(chat) => arbo.server.ui.data_json(200, std.json.encode(ChatView { chat })),
+        .Err(e) => map_telegram_error(e),
+    }
+}
+
+priv fn mail_view(
+    saved: Option<arbo.core.config.MailSettings>,
+    smtp_url: Option<str>,
+    env_from: str,
+) -> MailView {
+    match saved {
+        .Some(m) => {
+            let scheme = if m.security == "tls" { "smtps" } else { "smtp" }
+            MailView {
+                source: "saved",
+                server: .Some("$scheme://${m.host}:${m.port}"),
+                user: m.user.clone(),
+                from: m.from.clone(),
+                host: .Some(m.host.clone()),
+                port: .Some(m.port),
+                security: .Some(m.security.clone()),
+                has_password: m.password is .Some(_),
+                skip_verify: m.skip_verify,
+            }
+        }
+        .None => {
+            let (server, user, from) = arbo.server.notify.smtp.env_smtp_view(smtp_url, env_from)
+            MailView {
+                source: if server is .Some(_) { "env" } else { "none" },
+                server,
+                user,
+                from,
+                host: .None,
+                port: .None,
+                security: .None,
+                has_password: false,
+                skip_verify: false,
+            }
+        }
+    }
+}
+
+priv fn read_saved_mail() -> Option<arbo.core.config.MailSettings> needs { sql.Db } fails { sql.Error } {
+    arbo.server.settings.mail() catch {
+        arbo.server.settings.Error.UnknownKey { .. }
+            | arbo.server.settings.Error.OutOfRange { .. }
+            | arbo.server.settings.Error.InvalidValue { .. } => .None,
+        err => fail err,
+    }
+}
+
+priv fn json_port_str(c: std.json.Cursor) -> Result<str, http.Response> {
+    let field_opt = c.get_field("port") catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    let .Some(v) = field_opt else {
+        return .Ok("")
+    }
+    let kind = v.kind() catch {
+        std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+    }
+    if kind is .Str {
+        let s = v.as_str() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        .Ok(s)
+    } else if kind is .Number {
+        let n = v.as_i64() catch {
+            std.json.Bad { .. } => return .Err(arbo.server.ui.Error.into_response(arbo.server.ui.Error.invalid("Invalid JSON body."))),
+        }
+        .Ok(std.text.show(n))
+    } else if kind is .Null {
+        .Ok("")
+    } else {
+        .Ok("bad")
+    }
+}
+
+priv fn has_ws(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_mail_settings(
+    body: [u8],
+    saved: Option<arbo.core.config.MailSettings>,
+) -> Result<arbo.core.config.MailSettings, http.Response> {
+    let c = match arbo.server.ui.parse_json_object(body) {
+        .Ok(v) => v,
+        .Err(res) => return .Err(res),
+    }
+    let host_raw = match arbo.server.ui.json_str_or(c, "host", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let port_raw = match json_port_str(c) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let security = match arbo.server.ui.json_str_or(c, "security", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let user_raw = match arbo.server.ui.json_str_or(c, "user", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let password_raw = match arbo.server.ui.json_str_or(c, "password", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let remove_password = match arbo.server.ui.json_bool_or(c, "remove_password", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let from_raw = match arbo.server.ui.json_str_or(c, "from", "") { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let skip_verify = match arbo.server.ui.json_bool_or(c, "skip_verify", false) { .Ok(v) => v, .Err(r) => return .Err(r) }
+
+    let fields: Vec<(str, str)> = []
+    let host = std.text.trim(host_raw)
+    if host.is_empty() || has_ws(host) || host.contains("://") {
+        fields.push(("host", "Enter the server's name, for example mail.company.co.id."))
+    }
+    let port_opt: Option<u16> = {
+        let p = std.num.parse_u16(std.text.trim(port_raw)) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u16,
+        }
+        if p > 0 { .Some(p) } else { .None }
+    }
+    if port_opt is .None {
+        fields.push(("port", "Enter a port from 1 to 65535."))
+    }
+    if security != "tls" && security != "starttls" && security != "none" {
+        fields.push(("security", "Pick how ARBO connects."))
+    }
+    let user_trimmed = std.text.trim(user_raw)
+    let user: Option<str> = if user_trimmed.is_empty() { .None } else { .Some(user_trimmed) }
+    let password: Option<str> = if remove_password {
+        .None
+    } else if password_raw.is_empty() {
+        match saved {
+            .Some(s) => s.password.clone(),
+            .None => .None,
+        }
+    } else {
+        .Some(password_raw)
+    }
+    if password is .Some(_) && user is .None {
+        fields.push(("user", "Enter the user name that goes with the password."))
+    }
+    let from = std.text.trim(from_raw)
+    if arbo.server.notify.smtp.parse_mailbox(from) is .None {
+        fields.push(("from", "Enter an address, for example ARBO <arbo@company.co.id>."))
+    }
+    if !fields.is_empty() {
+        return .Err(arbo.server.ui.Error.into_response(.Invalid {
+            message: fields[0].1.clone(),
+            fields,
+        }))
+    }
+    let skip_eff = skip_verify && security != "none"
+    .Ok(arbo.core.config.MailSettings {
+        host,
+        port: port_opt ?? 587u16,
+        security,
+        user,
+        password,
+        from,
+        skip_verify: skip_eff,
+    })
+}
+
+priv fn handle_admin_mail_put(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let saved = read_saved_mail()?
+    let m = match parse_mail_settings(req.body_bytes(), saved) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    arbo.server.settings.set_mail(.Some(m))?
+    http.Response.no_content()
+}
+
+priv fn handle_admin_mail_del(req: http.Request, path: str, state: arbo.server.state.AppState, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    arbo.server.settings.set_mail(.None)?
+    http.Response.no_content()
+}
+
+priv fn handle_admin_mail_test_conn(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let saved = read_saved_mail()?
+    let m = match parse_mail_settings(req.body_bytes(), saved) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let json = try {
+        arbo.server.notify.smtp.Mailer.test_conn(m)?
+        std.json.encode(TestConnOkView { ok: true, server: "${m.host}:${m.port}" })
+    } catch {
+        arbo.server.notify.smtp.Error { message } => {
+            std.json.encode(TestConnErrView { ok: false, error: message })
+        }
+    }
+    arbo.server.ui.data_json(200, json)
+}
+
+priv fn handle_admin_mail_test_send(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    let user = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    if !user.is_admin() {
+        return arbo.server.ui.Error.into_response(.Forbidden)
+    }
+    let c = match arbo.server.ui.parse_json_object(req.body_bytes()) {
+        .Ok(v) => v,
+        .Err(res) => return res,
+    }
+    let to_raw = match arbo.server.ui.json_str_or(c, "to", "") { .Ok(v) => v, .Err(r) => return r }
+    let to = std.text.trim(to_raw)
+    if arbo.server.notify.smtp.bare_address(to) is .None {
+        return arbo.server.ui.Error.into_response(arbo.server.ui.Error.field(
+            "to",
+            "Enter an email address, for example you@company.co.id.",
+        ))
+    }
+    let saved = read_saved_mail()?
+    let source = mail_view(saved, state.config.smtp_url, state.config.mail_from).source
+    let email = arbo.server.notify.smtp.SentEmail {
+        to: to.clone(),
+        subject: "ARBO test email",
+        body: "This is a test email from ARBO at ${state.config.base_url}. If you can read it, alerts reach you.",
+        attachment: .None,
+    }
+    let target = arbo.server.notify.smtp.resolve_mail_settings(state.config.smtp_url, state.config.mail_from)?
+    let json = try {
+        arbo.server.notify.smtp.Mailer.send(email, target)?
+        std.json.encode(TestSendOkView { ok: true, to, source })
+    } catch {
+        arbo.server.notify.smtp.Error { message } => {
+            std.json.encode(TestSendErrView { ok: false, to, source, error: message })
+        }
+    }
+    arbo.server.ui.data_json(200, json)
+}
+
+priv fn position(value: i64, max: i64) -> f64 {
+    let v_i: i64 = if value < 1 { 1i64 } else { value }
+    let m_i: i64 = if max < 2 { 2i64 } else { max }
+    let pct = std.f64.ln(std.i64.to_f64(v_i)) / std.f64.ln(std.i64.to_f64(m_i)) * 100.0
+    if pct < 0.0 {
+        0.0
+    } else if pct > 100.0 {
+        100.0
+    } else {
+        pct
+    }
+}
+
+priv fn limit_meta(key: str) -> (str, str, i64) {
+    if key == "check_concurrency" {
+        (
+            "Monitoring",
+            "How many checks ARBO runs at once. When every slot is busy the next check waits a moment, so raise it if you have many monitors and their checks run late.",
+            50,
+        )
+    } else if key == "rl_key_per_min" {
+        (
+            "Visitors and apps",
+            "How often one of your apps can call the ARBO API with its key, each minute.",
+            120,
+        )
+    } else if key == "rl_ping_per_s" {
+        (
+            "Visitors and apps",
+            "How often one heartbeat can ping ARBO each second. Extra pings in the same second are turned away, but the first one still keeps the heartbeat alive.",
+            1,
+        )
+    } else if key == "tickets_per_ref_per_day" {
+        (
+            "Bug reports",
+            "How many bug reports one user can send each day, counted by their ref ID.",
+            5,
+        )
+    } else {
+        (
+            "Bug reports",
+            "How many bug reports one project accepts each day, from all its users together.",
+            100,
+        )
+    }
+}
+
+priv fn two_digit_hour(h: u32) -> str {
+    if h < 10 { "0$h:00 UTC" } else { "$h:00 UTC" }
+}
+
+priv fn server_rows(c: arbo.core.config.Config) -> Vec<ServerRowView> {
+    let mode = match c.env {
+        .Dev => "Development",
+        .Test => "Test",
+        .Prod => "Production",
+    }
+    let backups = match c.backup_dir {
+        .Some(d) => "Every night to $d, keeping the last ${c.backup_keep}",
+        .None => "Off",
+    }
+    [
+        ServerRowView { label: "Mode", value: mode },
+        ServerRowView { label: "Address people open", value: c.base_url.clone() },
+        ServerRowView { label: "Listens on", value: "${c.bind_host}:${c.bind_port}" },
+        ServerRowView { label: "Data file", value: c.db_path.clone() },
+        ServerRowView { label: "Backups", value: backups },
+        ServerRowView { label: "Check history kept", value: "${arbo.server.checks.retention.RAW_KEEP_S / 86_400} days" },
+        ServerRowView { label: "Sent alert history kept", value: "${arbo.server.checks.retention.OUTBOX_KEEP_S / 86_400} days" },
+        ServerRowView { label: "Tells an outside service it is up", value: if c.ping_url is .Some(_) { "Yes" } else { "No" } },
+        ServerRowView { label: "Runs behind a proxy", value: if c.trust_proxy { "Yes" } else { "No" } },
+        ServerRowView { label: "Daily bug report email", value: two_digit_hour(c.digest_utc_hour) },
+        ServerRowView { label: "Log style", value: if c.log_json { "JSON" } else { "Plain text" } },
+    ]
+}
+
+priv fn handle_admin_system(
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = match arbo.server.auth.admin_user(req, path, state, now) {
+        .Ok(u) => u,
+        .Err(res) => return res,
+    }
+    let specs = arbo.core.config.setting_keys()
+    let limits: Vec<LimitView> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let (group, help, def_val) = limit_meta(spec.key)
+        let val = arbo.server.settings.get_or(spec.key, def_val)
+        let max = arbo.core.config.max_for_setting(spec.key) ?? 1_000_000
+        limits.push(LimitView {
+            key: spec.key.clone(),
+            label: spec.label.clone(),
+            group,
+            help,
+            value: val,
+            default: def_val,
+            max,
+            at: position(val, max),
+            default_at: position(def_val, max),
+        })
+    }
+    let saved_mail = read_saved_mail()?
+    let saved_storage = arbo.server.storage.saved()?
+    let latest_bucket = arbo.server.storage.Settings.latest(saved_storage)
+    let storage = StorageSummaryView {
+        place: if arbo.server.storage.Settings.place(saved_storage) is .Local { "local" } else { "bucket" },
+        endpoint: match latest_bucket { .Some(b) => .Some(b.endpoint.clone()), .None => .None },
+        bucket: match latest_bucket { .Some(b) => .Some(b.bucket.clone()), .None => .None },
+        has_secret: latest_bucket is .Some(_),
+    }
+    let utc_offset_min = arbo.server.settings.utc_offset()?
+    let email = arbo.server.notify.email_health(std.i64.saturating_sub(now, EMAIL_DAYS * 86_400))?
+    let user_count = arbo.server.accounts.list_users()?.len().to_i64()
+    let location_count = arbo.server.checks.locations.count()?
+    let caps: Vec<CapView> = [
+        CapView { label: "User accounts", max: arbo.core.caps.USERS, used: .Some(user_count) },
+        CapView { label: "Remote probe locations", max: arbo.core.caps.LOCATIONS, used: .Some(location_count) },
+        CapView { label: "Monitors in one project", max: arbo.core.caps.MONITORS_PER_PROJECT, used: .None },
+        CapView { label: "Heartbeats in one project", max: arbo.core.caps.HEARTBEATS_PER_PROJECT, used: .None },
+        CapView { label: "Active API keys in one project", max: arbo.core.caps.KEYS_PER_PROJECT, used: .None },
+        CapView { label: "Alert cards in each section of one project, besides the owner's", max: arbo.core.caps.ALERT_CARDS, used: .None },
+        CapView { label: "Email addresses in one alert card", max: arbo.core.caps.EMAILS_PER_CARD.to_i64(), used: .None },
+        CapView { label: "Images on one ticket", max: arbo.core.caps.IMAGES_PER_TICKET.to_i64(), used: .None },
+        CapView { label: "Updates on one incident", max: arbo.core.caps.UPDATES_PER_INCIDENT, used: .None },
+        CapView { label: "Open incidents you reported by hand, in one project", max: arbo.core.caps.OPEN_MANUAL_PER_PROJECT, used: .None },
+    ]
+    let view = SystemView {
+        limits,
+        groups: ["Monitoring", "Visitors and apps", "Bug reports"],
+        mail: mail_view(saved_mail, state.config.smtp_url, state.config.mail_from),
+        storage,
+        email,
+        email_days: EMAIL_DAYS,
+        server: server_rows(state.config),
+        caps,
+        utc_offset_min,
+        digest_utc_hour: state.config.digest_utc_hour,
+    }
+    arbo.server.ui.data_json(200, std.json.encode(view))
+}
+
+/// Registers alert-card, preview, telegram, admin mail, admin telegram, and admin system routes.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ui/projects/{slug}/alerts-preview", R_PREVIEW)?
+    b.add(.Get, "/api/ui/projects/{slug}/alert-cards", R_CARDS_LIST)?
+    b.add(.Post, "/api/ui/projects/{slug}/alert-cards", R_CARDS_CREATE)?
+    b.add(.Put, "/api/ui/projects/{slug}/alert-cards/{id}", R_CARDS_UPDATE)?
+    b.add(.Delete, "/api/ui/projects/{slug}/alert-cards/{id}", R_CARDS_DELETE)?
+    b.add(.Put, "/api/ui/projects/{slug}/alert-cards/{id}/enabled", R_CARDS_ENABLED)?
+    b.add(.Post, "/api/ui/projects/{slug}/alert-cards/{id}/test", R_CARDS_TEST)?
+
+    b.add(.Get, "/api/ui/telegram", R_TG_BOT)?
+    b.add(.Put, "/api/ui/admin/telegram", R_ADMIN_TG_PUT)?
+    b.add(.Post, "/api/ui/projects/{slug}/telegram-link", R_TG_LINK)?
+    b.add(.Post, "/api/ui/projects/{slug}/telegram-link/check", R_TG_CHECK)?
+
+    b.add(.Put, "/api/ui/admin/mail", R_ADMIN_MAIL_PUT)?
+    b.add(.Delete, "/api/ui/admin/mail", R_ADMIN_MAIL_DEL)?
+    b.add(.Post, "/api/ui/admin/mail/test-connection", R_ADMIN_MAIL_TEST_CONN)?
+    b.add(.Post, "/api/ui/admin/mail/test-send", R_ADMIN_MAIL_TEST_SEND)?
+    b.add(.Get, "/api/ui/admin/system", R_ADMIN_SYSTEM)?
+}
+
+priv fn dispatch_inner(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, http.Client, arbo.server.notify.smtp.Mailer } fails { sql.Error } {
+    if rid == R_PREVIEW {
+        .Some(handle_preview(req, path, state, now)?)
+    } else if rid == R_CARDS_LIST {
+        .Some(handle_cards_list(req, path, state, now)?)
+    } else if rid == R_CARDS_CREATE {
+        .Some(handle_cards_create(req, path, state, now)?)
+    } else if rid == R_CARDS_UPDATE {
+        .Some(handle_cards_update(req, path, state, now)?)
+    } else if rid == R_CARDS_DELETE {
+        .Some(handle_cards_delete(req, path, state, now)?)
+    } else if rid == R_CARDS_ENABLED {
+        .Some(handle_cards_enabled(req, path, state, now)?)
+    } else if rid == R_CARDS_TEST {
+        .Some(handle_cards_test(req, path, state, now)?)
+    } else if rid == R_TG_BOT {
+        .Some(handle_tg_bot(req, path, state, now)?)
+    } else if rid == R_ADMIN_TG_PUT {
+        .Some(handle_admin_tg_put(req, path, state, now)?)
+    } else if rid == R_TG_LINK {
+        .Some(handle_tg_link(req, path, state, now)?)
+    } else if rid == R_TG_CHECK {
+        .Some(handle_tg_check(req, path, state, now)?)
+    } else if rid == R_ADMIN_MAIL_PUT {
+        .Some(handle_admin_mail_put(req, path, state, now)?)
+    } else if rid == R_ADMIN_MAIL_DEL {
+        .Some(handle_admin_mail_del(req, path, state, now)?)
+    } else if rid == R_ADMIN_MAIL_TEST_CONN {
+        .Some(handle_admin_mail_test_conn(req, path, state, now)?)
+    } else if rid == R_ADMIN_MAIL_TEST_SEND {
+        .Some(handle_admin_mail_test_send(req, path, state, now)?)
+    } else if rid == R_ADMIN_SYSTEM {
+        .Some(handle_admin_system(req, path, state, now)?)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches matched notify, telegram, admin mail, and admin system routes.
+pub fn dispatch(
+    rid: u32,
+    req: http.Request,
+    path: str,
+    state: arbo.server.state.AppState,
+    now: i64,
+) -> Option<http.Response> needs { sql.Db, std.sys.Random, http.Client, arbo.server.notify.smtp.Mailer } {
+    try {
+        dispatch_inner(rid, req, path, state, now)?
+    } catch {
+        sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => .Some(internal_err()),
+    }
+}

@@ -1,0 +1,467 @@
+namespace arbo.server.cli.service
+
+/// Installed systemd unit path for the ARBO server.
+pub const UNIT_PATH: str = "/etc/systemd/system/arbo.service"
+
+/// Installed systemd unit path for a remote ARBO probe.
+pub const PROBE_UNIT_PATH: str = "/etc/systemd/system/arbo-probe.service"
+
+/// Environment file path read by `arbo-probe.service`.
+pub const PROBE_ENV_PATH: str = "/etc/arbo/probe.env"
+
+/// Dedicated system user owning the ARBO server process and data directory.
+pub const SERVICE_USER: str = "arbo"
+
+/// Systemd service name for the ARBO server.
+pub const SERVICE_NAME: str = "arbo"
+
+/// Systemd service name for the ARBO probe.
+pub const PROBE_SERVICE_NAME: str = "arbo-probe"
+
+/// Known installation locations printed by `arbo whereis`.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    Env
+    Data
+    Backups
+    Bin
+    Service
+    Logs
+}
+
+/// Parses a `whereis` sub-argument.
+pub fn Place.parse(raw: str) -> Option<Place> {
+    if raw == "env" {
+        .Some(.Env)
+    } else if raw == "data" {
+        .Some(.Data)
+    } else if raw == "backups" {
+        .Some(.Backups)
+    } else if raw == "bin" {
+        .Some(.Bin)
+    } else if raw == "service" {
+        .Some(.Service)
+    } else if raw == "logs" {
+        .Some(.Logs)
+    } else {
+        .None
+    }
+}
+
+/// Errors returned by systemd unit generation or service management commands.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPath { message: str }
+    InvalidConfig { message: str }
+    NotLinux { message: str }
+    Io { message: str }
+    CommandFailed { message: str }
+}
+
+/// Human-readable message for a service error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidPath { message } => message.clone(),
+        .InvalidConfig { message } => message.clone(),
+        .NotLinux { message } => message.clone(),
+        .Io { message } => message.clone(),
+        .CommandFailed { message } => message.clone(),
+    }
+}
+
+priv fn check_abs_no_ws(p: str, label: str) fails { Error } {
+    if p.is_empty() || p.byte(0) != '/' {
+        fail .InvalidPath { message: "$label ($p) must be an absolute path without spaces" }
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b <= 0x20 || b == 0x7F {
+            fail .InvalidPath { message: "$label ($p) must be an absolute path without spaces" }
+        }
+    }
+}
+
+priv fn data_dir_of(db_path: str) -> str fails { Error } {
+    let trimmed = db_path.trim()
+    check_abs_no_ws(trimmed, "ARBO_DB_PATH")?
+    let pair = std.text.rsplit_once(trimmed, "/") catch {
+        NotFound { .. } => fail .InvalidPath { message: "ARBO_DB_PATH ($trimmed) needs a parent folder" },
+    }
+    if pair.before.is_empty() {
+        "/"
+    } else {
+        pair.before
+    }
+}
+
+priv fn rw_folders(config: arbo.core.config.Config) -> Vec<str> fails { Error } {
+    let data = data_dir_of(config.db_path)?
+    let out: Vec<str> = [data]
+    if config.backup_dir is .Some(b) {
+        let bt = b.trim()
+        if !bt.is_empty() {
+            check_abs_no_ws(bt, "ARBO_BACKUP_DIR")?
+            out.push(bt)
+        }
+    }
+    out
+}
+
+/// Generates the systemd unit file (`arbo.service`) pointing at `exe`, `env_file`, and `config`'s
+/// data and backup directories.
+pub fn systemd_unit(exe: str, env_file: str, config: arbo.core.config.Config) -> str fails { Error } {
+    check_abs_no_ws(exe, "binary path")?
+    check_abs_no_ws(env_file, "env file")?
+    let folders = rw_folders(config)?
+    let rw = std.text.with_capacity(128)
+    for i in 0..folders.len() {
+        if i > 0 {
+            rw.push(" ")
+        }
+        rw.push(folders[i])
+    }
+    """
+[Unit]
+Description=ARBO uptime and incident service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SERVICE_USER
+Group=$SERVICE_USER
+EnvironmentFile=$env_file
+ExecStart=$exe serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=$SERVICE_USER
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$rw
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+}
+
+/// Generates the systemd unit file (`arbo-probe.service`) running `exe probe`.
+pub fn probe_systemd_unit(exe: str) -> str fails { Error } {
+    check_abs_no_ws(exe, "binary path")?
+    """
+[Unit]
+Description=ARBO probe: runs checks for one location of another ARBO
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=$PROBE_ENV_PATH
+ExecStart=$exe probe
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    if end == 0 {
+        ""
+    } else if std.text.get_view(s, 0, end) is .Some(v) {
+        let out = std.text.with_capacity(end)
+        out.push(v)
+        out
+    } else {
+        s.clone()
+    }
+}
+
+priv fn has_ws_or_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates and builds the contents of `/etc/arbo/probe.env`.
+pub fn probe_env_file(server: str, token: str) -> str fails { Error } {
+    let clean_server = trim_trailing_slashes(server.trim())
+    let clean_token = token.trim()
+    if (!clean_server.starts_with("https://") && !clean_server.starts_with("http://"))
+        || has_ws_or_ctrl(clean_server)
+    {
+        fail .InvalidConfig {
+            message: "--server must be your ARBO address, such as https://arbo.company.co.id",
+        }
+    }
+    if !clean_token.starts_with(arbo.server.checks.locations.TOKEN_PREFIX)
+        || has_ws_or_ctrl(clean_token)
+    {
+        fail .InvalidConfig {
+            message: "the token must be the al_ token from Admin, Locations",
+        }
+    }
+    "ARBO_PROBE_SERVER=$clean_server\nARBO_PROBE_TOKEN=$clean_token\n"
+}
+
+priv fn var_non_empty(lookup: |str| -> Option<str>, primary: str, fallback: str) -> Option<str> {
+    if lookup(primary) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if lookup(fallback) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Formats `arbo whereis [place]` output without validating settings.
+pub fn whereis(
+    lookup: |str| -> Option<str>,
+    env_path: Option<str>,
+    exe: str,
+    what: Option<Place>,
+) -> str {
+    let env_val = env_path ?? "none: ARBO_* come from the environment"
+    let data_val = var_non_empty(lookup, "ARBO_DB_PATH", "MONITA_DB_PATH")
+        ?? arbo.core.config.DEFAULT_DB_PATH
+    let backup_val = var_non_empty(lookup, "ARBO_BACKUP_DIR", "MONITA_BACKUP_DIR") ?? "none"
+    let logs_val = "journalctl -u $SERVICE_NAME"
+    match what {
+        .Some(.Env) => "$env_val\n",
+        .Some(.Data) => "$data_val\n",
+        .Some(.Backups) => "$backup_val\n",
+        .Some(.Bin) => "$exe\n",
+        .Some(.Service) => "$UNIT_PATH\n",
+        .Some(.Logs) => "$logs_val\n",
+        .None => "env      $env_val\ndata     $data_val\nbackups  $backup_val\nbin      $exe\nservice  $UNIT_PATH\nlogs     $logs_val\n",
+    }
+}
+
+priv fn require_linux(cmd: str) fails { Error } {
+    if !(std.os.target() is .Linux) {
+        fail .NotLinux {
+            message: "`$cmd` needs Linux with systemd; on other systems run `arbo serve` or `arbo probe`",
+        }
+    }
+}
+
+priv fn run_cmd(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.Process.run_status(cmd) catch {
+        err => fail .CommandFailed { message: "could not run $program (${err.kind})" },
+    }
+}
+
+priv fn run_checked(program: str, args: [str]) needs { std.sys.Process } fails { Error } {
+    let out = run_cmd(program, args)?
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0 {
+                let detail = out.stderr.trim()
+                if detail.is_empty() {
+                    fail .CommandFailed { message: "$program exited with code $code" }
+                }
+                fail .CommandFailed { message: "$program exited with code $code: $detail" }
+            }
+        }
+        std.sys.Exit.Signal { number } => {
+            fail .CommandFailed { message: "$program terminated by signal $number" }
+        }
+        std.sys.Exit.Unknown => {
+            fail .CommandFailed { message: "$program exited with unknown status" }
+        }
+    }
+}
+
+priv fn write_unit_file(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    arbo.server.cli.env.write_atomic(path, text) catch {
+        err => fail .Io { message: "could not write $path: ${err.message()}" },
+    }
+}
+
+priv fn is_under_home(exe: str) -> bool {
+    exe.starts_with("/home/") || exe.starts_with("/root/") || exe == "/home" || exe == "/root"
+}
+
+/// Installs `arbo.service` on Linux with systemd. Fails cleanly on non-Linux hosts.
+pub fn service_install(
+    config: arbo.core.config.Config,
+    env_file: Option<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo service install")?
+    let .Some(env_path_raw) = env_file else {
+        fail .InvalidPath { message: "no env file to point the unit at: run `sudo arbo setup` first" }
+    }
+    let env_path = std.sys.Fs.resolve(env_path_raw) catch {
+        err => fail .Io { message: "could not resolve $env_path_raw (${err.kind})" },
+    }
+    let exe = std.sys.Process.self_path() catch {
+        err => fail .Io { message: "could not determine binary path (${err.kind})" },
+    }
+    if is_under_home(exe) {
+        fail .InvalidPath {
+            message: "$exe is under a home folder, which ProtectHome hides; install it to /usr/local/bin",
+        }
+    }
+    let unit_text = systemd_unit(exe, env_path, config)?
+    let id_out = run_cmd("id", ["-u", SERVICE_USER])?
+    let user_exists = match id_out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if !user_exists {
+        let data = data_dir_of(config.db_path)?
+        run_checked("useradd", [
+            "--system",
+            "--user-group",
+            "--shell",
+            "/usr/sbin/nologin",
+            "--home-dir",
+            data,
+            SERVICE_USER,
+        ])?
+        std.sys.Stdio.eprintln("created the system user $SERVICE_USER")
+    }
+    let folders = rw_folders(config)?
+    for i in 0..folders.len() {
+        let dir = folders[i].clone()
+        std.sys.Fs.make_dir_all(dir) catch {
+            err => fail .Io { message: "could not create $dir (${err.kind})" },
+        }
+        run_checked("chown", ["-R", "$SERVICE_USER:$SERVICE_USER", dir.clone()])?
+        run_checked("chmod", ["0700", dir.clone()])?
+    }
+    write_unit_file(UNIT_PATH, unit_text)?
+    std.sys.Stdio.eprintln("wrote $UNIT_PATH")
+    run_checked("systemctl", ["daemon-reload"])?
+    run_checked("systemctl", ["enable", SERVICE_NAME])?
+    run_checked("systemctl", ["restart", SERVICE_NAME])?
+}
+
+/// Stops and removes `arbo.service` on Linux. Leaves env file, data, backups, and user intact.
+pub fn service_uninstall() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo service uninstall")?
+    run_checked("systemctl", ["disable", "--now", SERVICE_NAME])?
+    let has_unit = std.sys.Fs.exists(UNIT_PATH) catch {
+        err => fail .Io { message: "could not inspect $UNIT_PATH (${err.kind})" },
+    }
+    if has_unit {
+        std.sys.Fs.remove(UNIT_PATH) catch {
+            err => fail .Io { message: "could not remove $UNIT_PATH (${err.kind})" },
+        }
+        std.sys.Stdio.eprintln("removed $UNIT_PATH")
+    }
+    run_checked("systemctl", ["daemon-reload"])?
+    std.sys.Stdio.eprintln("kept the env file, the data, the backups and the $SERVICE_USER user")
+}
+
+/// Shows `systemctl status arbo --no-pager` on Linux.
+pub fn service_status() -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo service status")?
+    let out = run_cmd("systemctl", ["status", SERVICE_NAME, "--no-pager"])?
+    std.sys.Stdio.write_out(out.stdout) catch {
+        err => fail .Io { message: "could not write status output (${err.kind})" },
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+/// Shows `journalctl -u arbo` logs on Linux.
+pub fn service_logs(follow: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo service logs")?
+    let args: Vec<str> = ["-u", SERVICE_NAME, "--no-pager", "-n", "200"]
+    if follow {
+        args.push("-f")
+    }
+    let out = run_cmd("journalctl", args.view_of())?
+    std.sys.Stdio.write_out(out.stdout) catch {
+        err => fail .Io { message: "could not write log output (${err.kind})" },
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+/// Installs `arbo-probe.service` and `/etc/arbo/probe.env` on Linux.
+pub fn probe_install(
+    server: str,
+    token: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo probe install")?
+    let env_text = probe_env_file(server, token)?
+    let exe = std.sys.Process.self_path() catch {
+        err => fail .Io { message: "could not determine binary path (${err.kind})" },
+    }
+    if is_under_home(exe) {
+        fail .InvalidPath {
+            message: "$exe is under a home folder, which ProtectHome hides; install it to /usr/local/bin",
+        }
+    }
+    let unit_text = probe_systemd_unit(exe)?
+    write_unit_file(PROBE_ENV_PATH, env_text)?
+    std.sys.Stdio.eprintln("wrote $PROBE_ENV_PATH, readable by root only")
+    write_unit_file(PROBE_UNIT_PATH, unit_text)?
+    std.sys.Stdio.eprintln("wrote $PROBE_UNIT_PATH")
+    run_checked("systemctl", ["daemon-reload"])?
+    run_checked("systemctl", ["enable", PROBE_SERVICE_NAME])?
+    run_checked("systemctl", ["restart", PROBE_SERVICE_NAME])?
+    std.sys.Stdio.eprintln("arbo-probe is running; follow it with: journalctl -u arbo-probe -f")
+}
+
+/// Stops and removes `arbo-probe.service` and `/etc/arbo/probe.env` on Linux.
+pub fn probe_uninstall() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    require_linux("arbo probe uninstall")?
+    run_checked("systemctl", ["disable", "--now", PROBE_SERVICE_NAME])?
+    let has_unit = std.sys.Fs.exists(PROBE_UNIT_PATH) catch {
+        err => fail .Io { message: "could not inspect $PROBE_UNIT_PATH (${err.kind})" },
+    }
+    if has_unit {
+        std.sys.Fs.remove(PROBE_UNIT_PATH) catch {
+            err => fail .Io { message: "could not remove $PROBE_UNIT_PATH (${err.kind})" },
+        }
+        std.sys.Stdio.eprintln("removed $PROBE_UNIT_PATH")
+    }
+    let has_env = std.sys.Fs.exists(PROBE_ENV_PATH) catch {
+        err => fail .Io { message: "could not inspect $PROBE_ENV_PATH (${err.kind})" },
+    }
+    if has_env {
+        std.sys.Fs.remove(PROBE_ENV_PATH) catch {
+            err => fail .Io { message: "could not remove $PROBE_ENV_PATH (${err.kind})" },
+        }
+        std.sys.Stdio.eprintln("removed $PROBE_ENV_PATH")
+    }
+    run_checked("systemctl", ["daemon-reload"])?
+}
