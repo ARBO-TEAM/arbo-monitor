@@ -1,7 +1,7 @@
 namespace arbo.server.checks.probe
 
 /// User-Agent sent on outgoing ARBO HTTP uptime checks.
-pub const USER_AGENT: str = "ARBO/0.1.1 (uptime check)"
+pub const USER_AGENT: str = "ARBO/0.1.2 (uptime check)"
 
 /// Failure message recorded when a monitor's referenced secret no longer exists.
 pub const SECRET_GONE: str = "The secret this monitor signs in with was deleted, so pick another one in Edit."

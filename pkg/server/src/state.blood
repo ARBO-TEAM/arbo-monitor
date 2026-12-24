@@ -7,7 +7,7 @@ pub const MAX_BODY_BYTES: u64 = 128 * 1024
 pub const MAX_SCHEDULER_LAG_S: i64 = 30
 
 /// Server binary and `/healthz` version string.
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Shared process state passed to HTTP handlers and background loops.
 pub linear struct AppState {

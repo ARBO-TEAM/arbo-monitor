@@ -1,6 +1,6 @@
 services:
   arbo:
-    image: ghcr.io/arbo-team/arbo-monitor:v0.1.1
+    image: ghcr.io/arbo-team/arbo-monitor:v0.1.2
     restart: unless-stopped
     environment:
       ARBO_ENV: prod

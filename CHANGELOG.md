@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+Operational hardening release adding automatic SQLite pragma restoration after writer replacement, production Docker Compose + Caddy deployment files, and updated GitHub Actions.
+
 ### Added
 
 - `ensure_pragmas()` in `pkg/server/src/app.blood` restores `synchronous = FULL`, `foreign_keys = ON`, and `cache_size = -1024` after scheduler or daily database errors, guarding against `sql.sqlite` poisoned writer replacement (`anomalyco/blood#2657`, `#3982`).
