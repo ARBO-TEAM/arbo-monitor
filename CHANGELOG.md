@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `ensure_pragmas()` in `pkg/server/src/app.blood` restores `synchronous = FULL`, `foreign_keys = ON`, and `cache_size = -1024` after scheduler or daily database errors, guarding against `sql.sqlite` poisoned writer replacement (`anomalyco/blood#2657`, `#3982`).
+- `docker-compose.yml` and `deploy/Caddyfile` for one-command production deployment behind Caddy HTTPS with a read-only root filesystem and dropped Linux capabilities.
+
+### Changed
+
+- Upgraded GitHub Actions in `.github/workflows/ci.yml` and `.github/workflows/release.yml` (`actions/checkout@v7`, `actions/upload-artifact@v7`, `docker/login-action@v4`, `docker/build-push-action@v7`).
+
 ## [0.1.1] - 2026-12-24
 
 Performance and footprint release cutting Docker image size by 24% and median RAM under 500 active monitors by 73.7% compared to the initial dynamic glibc build.

@@ -102,7 +102,12 @@ docker run -d --name arbo \
   arbo:local
 ```
 
-For production, set `ARBO_ENV=prod` and an `https://` `ARBO_BASE_URL` behind Caddy or nginx.
+For production, set `ARBO_ENV=prod` and an `https://` `ARBO_BASE_URL` behind Caddy or nginx, or use the included Compose stack:
+
+```sh
+ARBO_DOMAIN=status.example.com docker compose up -d
+docker compose run --rm -T arbo admin create --email admin@example.com
+```
 
 ### Build from source
 
@@ -153,7 +158,8 @@ Configuration reads `ARBO_*` environment variables with fallback to `MONITA_*` w
 - `pkg/server/` — modular monolith HTTP server, SQLite store, scheduler, SMTP, image pipeline, and CLI
 - `migrations/0001_init.sql` — squashed 40-table SQLite schema (26 indexes, 2 slot triggers)
 - `web/` & `static/` — React 19 SPA and static assets
-- `deploy/` — `arbo.service` and `arbo-probe.service` systemd units
+- `deploy/` — `arbo.service`, `arbo-probe.service`, and `Caddyfile`
+- `docker-compose.yml` — production stack with read-only rootfs and Caddy HTTPS proxy
 - `scripts/benchmark/run.ts` — Docker benchmark runner comparing ARBO and Monita
 - `.github/workflows/ci.yml` & `release.yml` — CI checks/tests/Docker smoke test and tagged releases with GHCR publishing
 - `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `PRODUCT.md`, `ROADMAP.md`, `SECURITY.md` — project and community docs

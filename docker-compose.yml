@@ -1,0 +1,44 @@
+services:
+  arbo:
+    image: ghcr.io/arbo-team/arbo-monitor:v0.1.1
+    restart: unless-stopped
+    environment:
+      ARBO_ENV: prod
+      ARBO_BIND: 0.0.0.0:7466
+      ARBO_BASE_URL: https://${ARBO_DOMAIN:-status.example.com}
+      ARBO_TRUST_PROXY: "true"
+      ARBO_DB_PATH: /data/arbo.db
+      ARBO_BACKUP_DIR: /data/backups
+      ARBO_BACKUP_KEEP: "14"
+      BLOOD_RT_NOCACHE: "1"
+    volumes:
+      - arbo-data:/data
+    expose:
+      - "7466"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - arbo
+    environment:
+      ARBO_DOMAIN: ${ARBO_DOMAIN:-status.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  arbo-data:
+  caddy-data:
+  caddy-config:

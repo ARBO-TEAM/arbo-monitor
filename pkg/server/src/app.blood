@@ -127,11 +127,20 @@ pub layer ArboApp(move state: arbo.server.state.AppState): http.App needs { sql.
     }
 }
 
-/// Ensures SQLite durability pragmas, runs forward migrations, and seeds default settings.
-pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+/// Applies ARBO's required SQLite durability, integrity, and cache pragmas.
+///
+/// Called at startup and after scheduler/daily database errors so a poisoned writer replacement
+/// in `sql.sqlite` (which reopens with `synchronous = NORMAL` and default `cache_size = -16384`)
+/// does not silently drop durability or cache settings.
+pub fn ensure_pragmas() needs { sql.sqlite.Sqlite } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     sql.sqlite.Sqlite.pragma_exec("cache_size = -1024")?
+}
+
+/// Ensures SQLite durability pragmas, runs forward migrations, and seeds default settings.
+pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ensure_pragmas()?
     let applied = arbo.server.schema.apply_init()?
     arbo.server.settings.seed_defaults()?
     applied
@@ -268,6 +277,9 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
                             }
                             if tick_res is .Err(err) {
                                 std.sys.Stdio.eprintln("arbo scheduler: tick error: $err")
+                                ensure_pragmas() catch {
+                                    pe => std.sys.Stdio.eprintln("arbo scheduler: pragma recovery error: $pe"),
+                                }
                             }
                             let idx = arbo.server.state.atomic_get_i64(tick_count_slot)
                             arbo.server.state.atomic_set_i64(tick_count_slot, std.i64.saturating_add(idx, 1))
@@ -287,6 +299,9 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
                                 }
                                 if daily_res is .Err(err) {
                                     std.sys.Stdio.eprintln("arbo scheduler: daily error: $err")
+                                    ensure_pragmas() catch {
+                                        pe => std.sys.Stdio.eprintln("arbo scheduler: pragma recovery error: $pe"),
+                                    }
                                 }
                             }
                             if arbo.server.state.atomic_get_bool(stopping_slot) {

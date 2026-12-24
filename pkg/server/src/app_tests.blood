@@ -120,6 +120,38 @@ test "security headers apply to all responses and private API gets no-store" {
     assert custom_csp.header("x-content-type-options") == .Some("nosniff")
 }
 
+test "ensure_pragmas restores durability and cache_size after writer replacement" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk(), std.sim.SimEnvStore() } {
+        std.sim.Env.seed(1)
+        provide { std.sim.SimHost } {
+            provide { sql.sqlite.Open("/arbo_pragma_recover.db", .{}) } {
+                sql.exec_script("CREATE TABLE t(n INTEGER)")?
+                ensure_pragmas()?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+                assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
+                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -1024
+
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 26, space: 0 })
+                let errs = 0i64
+                for i in 0i64..6 {
+                    match (try sql"INSERT INTO t VALUES(${i})".exec()) {
+                        .Ok(_) => {},
+                        .Err(_) => { errs += 1 },
+                    }
+                }
+                assert errs > 0
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -16384
+
+                ensure_pragmas()?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+                assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
+                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -1024
+            }
+        }
+    }
+}
+
 test "CSRF origin check allows loopback alias and machine paths, rejects cross-origin" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = init_database()?

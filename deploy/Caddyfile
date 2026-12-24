@@ -1,0 +1,4 @@
+{$ARBO_DOMAIN:status.example.com} {
+	encode zstd gzip
+	reverse_proxy arbo:7466
+}
