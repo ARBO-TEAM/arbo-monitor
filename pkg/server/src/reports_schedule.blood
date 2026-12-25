@@ -95,12 +95,16 @@ pub fn save(
     emails_raw: str,
     now: i64,
 ) -> Result<(), arbo.server.notify.format.AlertError> needs { sql.Db } fails { sql.Error } {
-    let parsed: Vec<str> = match arbo.server.notify.cards.email_list(emails_raw) {
-        .Ok(list) => list,
-        .Err(.NoEmails) => if !enabled { [] } else { return .Err(.NoEmails) },
+    let joined: str = match arbo.server.notify.cards.email_list(emails_raw) {
+        .Ok(list) => join_lines(list.view_of()),
+        .Err(.NoEmails) => {
+            if enabled {
+                return .Err(.NoEmails)
+            }
+            ""
+        }
         .Err(err) => return .Err(err),
     }
-    let joined = join_lines(parsed.view_of())
     let cname = Cadence.as_str(cadence)
     sql.tx_write(|mut tx: sql.Tx| {
         let raw_off = tx.scalar_opt<str>(sql"SELECT value FROM settings WHERE key = 'utc_offset_min'")?

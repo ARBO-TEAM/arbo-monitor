@@ -12,7 +12,7 @@ Thank you for contributing to ARBO. This guide covers local setup, required chec
 
 | Tool | Version | Note |
 | --- | --- | --- |
-| Blood | `0.0.22` | Pinned in `Dockerfile` and `.github/workflows/ci.yml` |
+| Blood | `0.0.23` | Pinned in `Dockerfile` and `.github/workflows/ci.yml` |
 | Clang / lld | 16+ | Needed for native linking (`BLOOD_CC` if multiple versions are installed) |
 | Bun | 1.x | Builds `web/dist` and runs frontend tests and type-checking |
 | Docker | Optional | Builds and smoke-tests the `scratch` container image |

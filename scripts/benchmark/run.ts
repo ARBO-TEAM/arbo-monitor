@@ -111,7 +111,7 @@ const TOOLS: Record<string, Tool> = {
   },
   monita: {
     name: "Monita",
-    image: "ghcr.io/pt-perkasa-pilar-utama/monita:1.3.0",
+    image: "ghcr.io/pt-perkasa-pilar-utama/monita:1.4.1",
     port: 7466,
     health: "/healthz",
     run: ["/data", "-e", "MONITA_ENV=dev", "-e", `MONITA_BASE_URL=http://${TOOL}:7466`],

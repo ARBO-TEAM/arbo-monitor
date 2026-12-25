@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-25
+
+Toolchain upgrade to Blood `0.0.23` (including the upstream `anomalyco/blood#3975` fix returning Argon2id and scrypt scratch buffers immediately via `mmap`/`munmap` on Linux), shrinking the static binary by 16.3% and RSS under 500 active monitors by 10.8%.
+
+### Changed
+
+- Upgraded Blood toolchain pin from `0.0.22` to `0.0.23` in `workspace.blood`, `package.lock`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (verified SHA-256).
+- Fixed two `0.0.23` ownership checker findings in `pkg/server/src/reports_postmortem.blood` and `pkg/server/src/reports_schedule.blood` by returning joined strings directly from match arms.
+- Updated `scripts/benchmark/run.ts` to compare against `ghcr.io/pt-perkasa-pilar-utama/monita:1.4.1`.
+- Static Linux musl binary shrunk from `9.37 MB` to `7.84 MB`, Docker image from `10.87 MB` to `9.34 MB`, idle RAM from `3.71 MiB` to `3.33 MiB`, and 500-monitor RSS median from `20.07 MiB` to `17.91 MiB` (`7.65 MiB` `docker stats` median, `0.696 s` start).
+- Kept `ensure_pragmas()` (`cache_size = -1024`, `synchronous = FULL`, `foreign_keys = ON`) because `anomalyco/blood#2657` and `#3982` remain open.
+
 ## [0.1.2] - 2026-12-25
 
 Operational hardening release adding automatic SQLite pragma restoration after writer replacement, production Docker Compose + Caddy deployment files, and updated GitHub Actions.

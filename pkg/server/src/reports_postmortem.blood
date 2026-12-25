@@ -394,12 +394,16 @@ pub fn save_recipients(
     enabled: bool,
     emails_raw: str,
 ) -> Result<(), Error> needs { sql.Db } fails { sql.Error } {
-    let list: Vec<str> = match arbo.server.notify.cards.email_list(emails_raw) {
-        .Ok(v) => v,
-        .Err(.NoEmails) => if !enabled { [] } else { return .Err(.Emails { error: .NoEmails }) },
+    let joined: str = match arbo.server.notify.cards.email_list(emails_raw) {
+        .Ok(v) => join_lines(v.view_of()),
+        .Err(.NoEmails) => {
+            if enabled {
+                return .Err(.Emails { error: .NoEmails })
+            }
+            ""
+        }
         .Err(error) => return .Err(.Emails { error }),
     }
-    let joined = join_lines(list.view_of())
     sql.tx_write(|mut tx: sql.Tx| {
         arbo.server.reports.store.save_recipients_tx(mut tx, project_id, enabled, joined)?
     })?
