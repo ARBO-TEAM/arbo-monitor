@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Scheduler `claim_tx` and `claim_for_location_tx` now advance `next_check_at` from the previous due time when less than half an interval behind, preventing interval drift on busy hosts (resets to `now + interval_s` when half an interval or more behind).
+- Web builds emit gzip-only pre-compressed `.gz` assets (no `.br`), and `pkg/server/src/assets.blood` serves `.gz` files directly when present to avoid runtime re-compression.
+- Normal states (`Up`, `Resolved`, `Fixed`) render as plain green text in `Tone.tsx` so exception pills (`Down`, `Issue`) stand out immediately.
+
 ## [0.1.3] - 2026-12-25
 
 Toolchain upgrade to Blood `0.0.23` (including the upstream `anomalyco/blood#3975` fix returning Argon2id and scrypt scratch buffers immediately via `mmap`/`munmap` on Linux), shrinking the static binary by 16.3% and RSS under 500 active monitors by 10.8%.

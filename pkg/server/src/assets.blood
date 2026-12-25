@@ -173,6 +173,28 @@ priv fn serve_file(
         return with_cache
     }
     if use_gzip {
+        let gz_path = "$file_path.gz"
+        let has_gz = match path_exists_checked(gz_path) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if has_gz {
+            let pre = std.sys.Fs.read(gz_path) catch {
+                std.sys.IoError { .. } => Vec.new(),
+            }
+            if !pre.is_empty() && pre.len() < bytes.len() {
+                let res = http.Response {
+                    status: 200,
+                    content_type: mime,
+                    headers: "",
+                    body: .Bytes(move pre),
+                }
+                return res
+                    .with_header("Cache-Control", cache_control)
+                    .with_header("Content-Encoding", "gzip")
+                    .with_added_header("Vary", "accept-encoding")
+            }
+        }
         let packed = std.compress.gzip.compress_level(bytes.view_of(), GZIP_LEVEL)
         if packed.len() < bytes.len() {
             let res = http.Response {

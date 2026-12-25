@@ -522,13 +522,14 @@ pub fn due(at: i64, limit: u64) -> Vec<RawMonitorRow> needs { sql.Db } fails { s
     out
 }
 
-/// Advances `next_check_at` by one `interval_s` for each claimed `(id, interval_s)`.
+/// Advances `next_check_at` by one `interval_s` from its previous due time so late starts catch
+/// up, or resets from `at + interval_s` when half an interval behind or more.
 pub fn claim_tx(mut tx: sql.Tx, at: i64, picked: [(i64, i64)]) needs { sql.Db } fails { sql.Error } {
     for i in 0..picked.len() {
         let entry = picked[i]
-        let next = std.i64.saturating_add(at, entry.1)
         let id = entry.0
-        let _ = tx.exec(sql"UPDATE monitors SET next_check_at = $next WHERE id = $id")?
+        let interval_s = entry.1
+        let _ = tx.exec(sql"UPDATE monitors SET next_check_at = CASE WHEN ($at - next_check_at) * 2 < $interval_s THEN next_check_at ELSE $at END + $interval_s WHERE id = $id")?
     }
 }
 

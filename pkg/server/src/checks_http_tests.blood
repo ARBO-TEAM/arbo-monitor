@@ -866,3 +866,45 @@ test "JSON wire contract encodes chart dots, column rows, periods, places, email
         }
     }
 }
+
+test "claim_tx catches up slightly late checks and resets far-behind checks" {
+    provide { std.sys.Clock.Live, CSeqRandom, sql.sqlite.Memory } {
+        let _ = init_database()?
+        let now = 1_700_000_000i64
+        let admin_u = arbo.server.accounts.create_super_admin("drift@example.com", "admin-pass-123", now)?
+        let p = arbo.server.projects.create(
+            admin_u,
+            arbo.server.projects.ProjectInput {
+                name: "Drift",
+                owner_email: "",
+                description: "",
+                homepage_url: "https://drift.example",
+                icon: "",
+            },
+            now,
+        )?
+        let mid = sql.tx_write(|mut tx: sql.Tx| {
+            let m = arbo.server.checks.input.MonitorInput.defaults()
+            m.name = "OK"
+            m.url = "https://drift.example/ok"
+            arbo.server.checks.store.insert_monitor_tx(mut tx, p.id, m, now)?
+        })?
+        // Late by 12s (< half of 60s): next_check_at catches up to due + 60.
+        let due_short: i64 = now - 12
+        let _ = sql"UPDATE monitors SET next_check_at = $due_short WHERE id = $mid".exec()?
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.checks.store.claim_tx(mut tx, now, [(mid, 60i64)])?
+        })?
+        let next_short = sql"SELECT next_check_at FROM monitors WHERE id = $mid".scalar<i64>()?
+        assert next_short == due_short + 60
+
+        // Late by 45s (>= half of 60s): resets from now + 60.
+        let due_long: i64 = now - 45
+        let _ = sql"UPDATE monitors SET next_check_at = $due_long WHERE id = $mid".exec()?
+        sql.tx_write(|mut tx: sql.Tx| {
+            arbo.server.checks.store.claim_tx(mut tx, now, [(mid, 60i64)])?
+        })?
+        let next_long = sql"SELECT next_check_at FROM monitors WHERE id = $mid".scalar<i64>()?
+        assert next_long == now + 60
+    }
+}

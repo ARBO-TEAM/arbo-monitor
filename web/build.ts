@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 
 // Builds the frontend into web/dist: hashed files under assets/, index.html for the team app and
 // status.html for the public pages, which share the core in a chunk. ARBO embeds the folder
@@ -85,13 +85,12 @@ ${preload.join("\n")}
 await Bun.write(`${OUT}/index.html`, await page(entryOf("main")));
 await Bun.write(`${OUT}/status.html`, await page(entryOf("public")));
 
-// Each file also ships as .br and .gz, which ARBO sends to a browser that takes them
-// (pkg/server/src/assets.blood): the JS goes from 1 MB to about 240 KB.
+// Each file also ships as .gz (gzip only, no .br), which ARBO serves directly to browsers
+// that accept gzip (pkg/server/src/assets.blood).
 for (const name of BASE ? [] : await readdir(`${OUT}/assets`)) {
   if (!/\.(js|css)$/.test(name)) continue;
   const path = `${OUT}/assets/${name}`;
   const raw = new Uint8Array(await Bun.file(path).arrayBuffer());
-  await Bun.write(`${path}.br`, brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }));
   await Bun.write(`${path}.gz`, gzipSync(raw, { level: 9 }));
 }
 console.log(`web: ${result.outputs.length} files, entries ${rel(entryOf("main"))} and ${rel(entryOf("public"))}`);

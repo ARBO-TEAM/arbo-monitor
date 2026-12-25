@@ -6,7 +6,7 @@ COPY static /src/static
 COPY web/build.ts web/tsconfig.json web/components.json ./
 COPY web/src ./src
 RUN bun run build \
-    && find /src/web/dist/assets \( -name '*.br' -o -name '*.gz' \) -delete
+    && find /src/web/dist/assets -name '*.br' -delete
 
 FROM debian:bookworm-slim AS builder
 ARG BLOOD_VERSION=0.0.23

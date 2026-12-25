@@ -25,7 +25,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
-          find dist/assets \( -name '*.br' -o -name '*.gz' \) -delete
+          find dist/assets -name '*.br' -delete
       - name: Install native toolchain
         run: |
           sudo apt-get update

@@ -287,11 +287,11 @@ priv fn claim_for_location_tx(
     """)?
     for i in 0..due.len() {
         let mid = due[i].id
-        let next = std.i64.saturating_add(at, due[i].interval_s)
+        let interval_s = due[i].interval_s
         // Claims a probe never answered expire with their newest claim so stale counts reset to 1.
         let _ = tx.exec(sql"""
             UPDATE monitor_locations
-            SET next_check_at = $next,
+            SET next_check_at = CASE WHEN ($at - next_check_at) * 2 < $interval_s THEN next_check_at ELSE $at END + $interval_s,
                 claimed_at = $at,
                 open_claims = CASE
                     WHEN claimed_at IS NULL
