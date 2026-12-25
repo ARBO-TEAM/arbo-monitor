@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-25
+
+Scheduler rhythm, pre-compressed gzip asset serving, and calmer status badge polish.
+
 ### Changed
 
 - Scheduler `claim_tx` and `claim_for_location_tx` now advance `next_check_at` from the previous due time when less than half an interval behind, preventing interval drift on busy hosts (resets to `now + interval_s` when half an interval or more behind).

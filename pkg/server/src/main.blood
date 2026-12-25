@@ -3,7 +3,7 @@ namespace arbo.server
 pub const VERSION: str = arbo.server.state.VERSION
 
 priv const USAGE: str = """
-arbo 0.1.3 - self-hosted uptime, heartbeat, incident and status page server
+arbo 0.1.4 - self-hosted uptime, heartbeat, incident and status page server
 
 Usage:
   arbo [--env-file PATH] serve
