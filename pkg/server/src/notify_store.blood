@@ -355,12 +355,16 @@ pub fn tg_set_bot_tx(
     mut tx: sql.Tx,
     bot: Option<(str, str)>,
 ) needs { sql.Db } fails { sql.Error } {
-    let (token, name) = match bot {
-        .Some(pair) => pair,
-        .None => ("", ""),
+    match bot {
+        .Some((token, name)) => {
+            set_raw_tx(mut tx, TG_TOKEN_KEY, token)?
+            set_raw_tx(mut tx, TG_NAME_KEY, name)?
+        }
+        .None => {
+            set_raw_tx(mut tx, TG_TOKEN_KEY, "")?
+            set_raw_tx(mut tx, TG_NAME_KEY, "")?
+        }
     }
-    set_raw_tx(mut tx, TG_TOKEN_KEY, token)?
-    set_raw_tx(mut tx, TG_NAME_KEY, name)?
     set_raw_tx(mut tx, TG_OFFSET_KEY, "0")?
 }
 

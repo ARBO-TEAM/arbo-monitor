@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-28
+
+Toolchain upgrade to Blood `0.0.25`, cutting static binary size by another 8.1% (`7.20 MB`), Docker image size to `9.04 MB`, and 500-monitor RSS median by 30.3% (`17.91 MiB` to `12.49 MiB`).
+
+### Changed
+
+- Upgraded Blood toolchain pin from `0.0.23` to `0.0.25` in `workspace.blood`, `package.lock`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (verified SHA-256).
+- Fixed one `0.0.25` ownership checker finding (`view_escapes`) in `pkg/server/src/notify_store.blood` (`tg_set_bot_tx`) by calling `set_raw_tx` inside each match arm.
+- Static Linux musl binary shrunk from `7.84 MB` to `7.20 MB` (`7,200,544 B`), Docker image from `9.34 MB` to `9.04 MB` (`9,044,674 B`, including pre-compressed `.gz` assets), idle RAM from `3.33 MiB` to `3.04 MiB`, and 500-monitor RSS median from `17.91 MiB` to `12.49 MiB` (`7.07 MiB` `docker stats` median, `0.62%` CPU mean, `0.693 s` start).
+- Kept `ensure_pragmas()` because `anomalyco/blood#2657` and `#3982` remain open.
+
 ## [0.1.4] - 2026-12-25
 
 Scheduler rhythm, pre-compressed gzip asset serving, and calmer status badge polish.
