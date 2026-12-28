@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Enabled a 60 s SipHash-keyed DNS cache (`http.HostLookup.CachedWithKey(sip_key, 60_000_000_000u64)`) in `pkg/server/src/app.blood` (`serve()`), cutting 500-monitor CPU median from `0.67%` to `0.47%` (`0.62%` to `0.51%` mean), `docker stats` median from `7.07 MiB` to `6.93 MiB` (max `9.30` to `7.11 MiB`), and RSS max from `14.54` to `12.66 MiB` (`+35 KB` binary).
+
 ## [0.1.5] - 2026-12-28
 
 Toolchain upgrade to Blood `0.0.25`, cutting static binary size by another 8.1% (`7.20 MB`), Docker image size to `9.04 MB`, and 500-monitor RSS median by 30.3% (`17.91 MiB` to `12.49 MiB`).

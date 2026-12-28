@@ -251,6 +251,7 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
             let images_root = arbo.server.storage.images_dir(config.db_path)
             let code: u8 = provide {
                 http.DnsLookup,
+                http.HostLookup.CachedWithKey(sip_key, 60_000_000_000u64),
                 std.sys.TlsRoots.Live,
                 http.ClientFetch(fetch_cfg),
                 arbo.server.storage.BlobStore.Dynamic(images_root, move storage_slot),
