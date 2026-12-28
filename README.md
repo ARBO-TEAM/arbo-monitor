@@ -38,7 +38,7 @@ Both tools ran on the same machine under Docker `linux/x86_64`, checking **500 H
 bun scripts/benchmark/run.ts --only arbo,monita --warm 60 --measure 120
 ```
 
-| Metric | ARBO (Blood `0.0.25`, static musl + DNS cache) | Monita v1.4.1 (Rust) |
+| Metric | ARBO v0.1.6 (Blood `0.0.25`, static musl + DNS cache) | Monita v1.4.1 (Rust) |
 | --- | ---: | ---: |
 | Linux x86-64 release binary | **7.24 MB** (`7,235,488 B`, static) | 9.38 MB (published) |
 | Docker image size (`inspect`) | **9.08 MB** (`9,079,618 B`) | 9.61 MB (`9,611,442 B`) |
@@ -57,6 +57,22 @@ Optimization progression for ARBO under the same 500-monitor workload:
 - Blood `0.0.23` (includes `anomalyco/blood#3975` Argon2id `mmap`/`munmap` fix): `7.65 MiB` median (`17.91 MiB` RSS), `9.34 MB` image (`7.84 MB` static binary)
 - Blood `0.0.25` (`v0.1.5`, interval drift catch-up and pre-gzipped assets): `7.07 MiB` median (`12.49 MiB` RSS, `0.62%` CPU mean), `9.04 MB` image (`7.20 MB` static binary)
 - Blood `0.0.25` + 60 s SipHash DNS cache (`http.HostLookup.CachedWithKey`): **`6.93 MiB` median (max `7.11 MiB`), `12.57 MiB` RSS (max `12.66 MiB`), `0.51%` CPU mean (median `0.47%`), `9.08 MB` image**
+
+### Idle footprint (`/proc/1/smaps_rollup`)
+
+Freshly started container with zero monitors (measured from `/proc/1/smaps_rollup` and `/proc/1/status` on Linux `x86_64`):
+
+| Metric | ARBO v0.1.6 (Blood `0.0.25`) | Monita v1.4.1 (Rust) |
+| --- | ---: | ---: |
+| Total RSS (`smaps_rollup`) | 8,740 kB | **8,620 kB** |
+| Anonymous (`Pss_Anon`) | 2,832 kB | **2,524 kB** |
+| Main stack (`[stack]`) | 372 kB | **44 kB** |
+| Non-stack anon (`Pss_Anon - stack`) | **2,460 kB** | 2,480 kB |
+| File pages (`Pss_File`) | **5,900 kB** | 6,092 kB |
+| Virtual memory (`VmSize`) | **17,748 kB** | 32,312 kB |
+| OS threads | **1** | 11 |
+
+A minimal Blood `0.0.25` musl binary (`233 KB`) uses `264 kB` RSS (`20 kB` anon, `4 kB` stack). The gap under 500 active monitors (`6.93 MiB` vs `5.18 MiB`) therefore comes from active working-set allocations and the lack of HTTP keep-alive pooling in `http.ClientFetch` (not Blood's idle runtime baseline).
 
 ### Scheduler micro-benchmark
 

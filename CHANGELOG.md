@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-28
+
+Adds a 60 s SipHash-keyed DNS cache for outbound checks and documents idle `/proc/1/smaps_rollup` measurements against Monita v1.4.1.
+
 ### Changed
 
 - Enabled a 60 s SipHash-keyed DNS cache (`http.HostLookup.CachedWithKey(sip_key, 60_000_000_000u64)`) in `pkg/server/src/app.blood` (`serve()`), cutting 500-monitor CPU median from `0.67%` to `0.47%` (`0.62%` to `0.51%` mean), `docker stats` median from `7.07 MiB` to `6.93 MiB` (max `9.30` to `7.11 MiB`), and RSS max from `14.54` to `12.66 MiB` (`+35 KB` binary).
