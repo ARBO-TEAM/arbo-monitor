@@ -52,7 +52,7 @@ priv fn read_concurrency() -> u64 needs { sql.Db } {
 ///
 /// Note: `http.serve_on_signals` invokes its tick callback inline on the reactor thread.
 /// Idle ticks are non-blocking and query-free; active ticks run synchronously in a single shot
-/// so `sql.sqlite.Open`, `http.ClientFetch`, and `Mailer` remain safely scoped on the owning thread.
+/// so `sql.sqlite.Open`, `http.Client.Reactor` (in `serve()`), and `Mailer` remain safely scoped on the owning thread.
 pub fn tick_once(
     state: arbo.server.state.AppState,
     now: i64,

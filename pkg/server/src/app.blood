@@ -78,52 +78,94 @@ priv fn dispatch_route(mut req: http.Request, path: str, state: arbo.server.stat
     }
 }
 
+priv fn register_all_routes(mut b: http.RouterBuilder, is_prod: bool) fails { http.RouteConflict } {
+    b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+    // SEC-17: the reset route is never registered in prod.
+    if !is_prod {
+        b.add(.Post, "/admin/reset-state", ROUTE_RESET_STATE)?
+    }
+    arbo.server.assets.register_routes(mut b)?
+    arbo.server.accounts.api.register_routes(mut b)?
+    arbo.server.projects.api.register_routes(mut b)?
+    arbo.server.checks.api.register_routes(mut b)?
+    arbo.server.checks.locations.api.register_routes(mut b)?
+    arbo.server.maintenance.api.register_routes(mut b)?
+    arbo.server.incidents.api.register_routes(mut b)?
+    arbo.server.notify.api.register_routes(mut b)?
+    arbo.server.status.api.register_routes(mut b)?
+    arbo.server.changelog.api.register_routes(mut b)?
+    arbo.server.home.api.register_routes(mut b)?
+    arbo.server.storage.api.register_routes(mut b)?
+    arbo.server.tickets.api.register_routes(mut b)?
+    arbo.server.reports.api.register_routes(mut b)?
+}
+
+priv fn handle_request(mut req: http.Request, state: arbo.server.state.AppState) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, arbo.server.notify.smtp.Mailer, arbo.server.storage.BlobStore } {
+    let .Some(path) = request_path_text(req) else {
+        let bad = http.Response.status(400)
+        arbo.server.middleware.apply_security_headers("", mut bad)
+        return bad
+    }
+    let method = req.method()
+    let accept_encoding = req.header("accept-encoding")
+    let sec_fetch_site = req.header("sec-fetch-site")
+    let has_cookie = req.header("cookie") is .Some(_)
+    let res = if arbo.server.middleware.check_body_limit(path, req.body_bytes().len()) is .Some(too_large) {
+        too_large
+    } else if arbo.server.middleware.check_origin(method, path, req.header("origin"), state.config.base_url) is .Some(blocked) {
+        blocked
+    } else {
+        dispatch_route(mut req, path, state)
+    }
+    arbo.server.middleware.maybe_gzip_json(method, accept_encoding, sec_fetch_site, has_cookie, mut res)
+    arbo.server.middleware.apply_security_headers(path, mut res)
+    res
+}
+
 /// Core ARBO HTTP application layer with body limit, Origin CSRF, gzip, and security headers.
 pub layer ArboApp(move state: arbo.server.state.AppState): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, arbo.server.notify.smtp.Mailer, arbo.server.storage.BlobStore } {
     defer arbo.server.state.AppState.release(move state)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
-        // SEC-17: the reset route is never registered in prod.
-        if state.config.env != .Prod {
-            b.add(.Post, "/admin/reset-state", ROUTE_RESET_STATE)?
-        }
-        arbo.server.assets.register_routes(mut b)?
-        arbo.server.accounts.api.register_routes(mut b)?
-        arbo.server.projects.api.register_routes(mut b)?
-        arbo.server.checks.api.register_routes(mut b)?
-        arbo.server.checks.locations.api.register_routes(mut b)?
-        arbo.server.maintenance.api.register_routes(mut b)?
-        arbo.server.incidents.api.register_routes(mut b)?
-        arbo.server.notify.api.register_routes(mut b)?
-        arbo.server.status.api.register_routes(mut b)?
-        arbo.server.changelog.api.register_routes(mut b)?
-        arbo.server.home.api.register_routes(mut b)?
-        arbo.server.storage.api.register_routes(mut b)?
-        arbo.server.tickets.api.register_routes(mut b)?
-        arbo.server.reports.api.register_routes(mut b)?
+        register_all_routes(mut b, state.config.env == .Prod)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let .Some(path) = request_path_text(req) else {
-            let bad = http.Response.status(400)
-            arbo.server.middleware.apply_security_headers("", mut bad)
-            return bad
-        }
-        let method = req.method()
-        let accept_encoding = req.header("accept-encoding")
-        let sec_fetch_site = req.header("sec-fetch-site")
-        let has_cookie = req.header("cookie") is .Some(_)
-        let res = if arbo.server.middleware.check_body_limit(path, req.body_bytes().len()) is .Some(too_large) {
-            too_large
-        } else if arbo.server.middleware.check_origin(method, path, req.header("origin"), state.config.base_url) is .Some(blocked) {
-            blocked
-        } else {
-            dispatch_route(mut req, path, state)
-        }
-        arbo.server.middleware.maybe_gzip_json(method, accept_encoding, sec_fetch_site, has_cookie, mut res)
-        arbo.server.middleware.apply_security_headers(path, mut res)
-        res
+        handle_request(mut req, state)
+    }
+}
+
+priv fn share_app_state(slot: view std.sync.Shared<std.sync.Mutex<arbo.server.state.AppState>>) -> arbo.server.state.AppState {
+    std.sync.Shared.with_mutex<arbo.server.state.AppState, arbo.server.state.AppState>(
+        slot,
+        |mut st: arbo.server.state.AppState| -> arbo.server.state.AppState {
+            arbo.server.state.AppState.share(st)
+        },
+    )
+}
+
+priv fn app_state_is_prod(slot: view std.sync.Shared<std.sync.Mutex<arbo.server.state.AppState>>) -> bool {
+    std.sync.Shared.with_mutex<arbo.server.state.AppState, bool>(
+        slot,
+        |mut st: arbo.server.state.AppState| -> bool {
+            st.config.env == .Prod
+        },
+    )
+}
+
+/// Thread-safe wrapper around `ArboApp` state so `std.tasks.PoolTasks` / `http.Client.Reactor`
+/// sees a `Portable + Shareable` layer handle.
+pub layer SharedArboApp(
+    slot: std.sync.Shared<std.sync.Mutex<arbo.server.state.AppState>>,
+): http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, arbo.server.notify.smtp.Mailer, arbo.server.storage.BlobStore } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_all_routes(mut b, app_state_is_prod(slot))?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let state = share_app_state(slot)
+        defer arbo.server.state.AppState.release(move state)
+        handle_request(mut req, state)
     }
 }
 
@@ -147,7 +189,7 @@ pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Er
 }
 
 /// Opens the configured database, binds the HTTP listener, and serves until SIGINT/SIGTERM.
-pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
+pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host, http.Client } {
     let bind_addr = parse_bind_ipv4(config.bind_host)
     // Bind before touching the database so a second instance fails cleanly.
     let listener = std.sys.Net.listen(
@@ -225,10 +267,6 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
                 tick_ms: .Some(TICK_MS),
                 drain_ms: DEFAULT_DRAIN_MS,
             }
-            let fetch_cfg = http.ClientFetchConfig {
-                allow_http: true,
-                allow_private_ips: true,
-            }
             let saved_storage_res: Result<arbo.server.storage.Settings, sql.Error> = try {
                 .Ok(arbo.server.storage.saved()?)
             } catch {
@@ -249,15 +287,15 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host } {
             )
             let storage_slot = std.sync.Shared.share(state.storage_cfg)
             let images_root = arbo.server.storage.images_dir(config.db_path)
+            let state_slot = std.sync.Shared.new_mutex<arbo.server.state.AppState>(move state)
+            defer std.sync.Shared.release_mutex_with<arbo.server.state.AppState>(move state_slot, |move s: arbo.server.state.AppState| {
+                arbo.server.state.AppState.release(move s)
+            })
             let code: u8 = provide {
-                http.DnsLookup,
-                http.HostLookup.CachedWithKey(sip_key, 60_000_000_000u64),
-                std.sys.TlsRoots.Live,
-                http.ClientFetch(fetch_cfg),
                 arbo.server.storage.BlobStore.Dynamic(images_root, move storage_slot),
                 arbo.server.checks.probe.Prober.Live,
                 arbo.server.notify.smtp.Mailer.SmtpLive,
-                ArboApp(move state),
+                SharedArboApp(state_slot),
             } {
                 std.sys.Stdio.eprintln("arbo listening on ${config.bind_host}:${config.bind_port} (${config.base_url})")
                 let served: Result<(), str> = try {

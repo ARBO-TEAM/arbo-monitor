@@ -30,7 +30,7 @@ ARBO (`arbo-monitor`) is a single-binary, single-SQLite-file rewrite of [Monita 
 | :---: | :---: |
 | ![ARBO public status page light theme](assets/screenshots/05-public-status.png) | ![ARBO public status page dark theme](assets/screenshots/06-public-status-dark.png) |
 
-## Benchmark: ARBO v0.1.5 vs Monita v1.4.1
+## Benchmark: ARBO v0.1.8 vs Monita v1.4.1
 
 Both tools ran on the same machine under Docker `linux/x86_64`, checking **500 HTTP endpoints every 60 seconds** against `nginx:1.29-alpine` (`--warm 60 --measure 120`, 11 samples, 5 container restarts). Check counts come from nginx's own access log. Reproduce with:
 
@@ -38,16 +38,16 @@ Both tools ran on the same machine under Docker `linux/x86_64`, checking **500 H
 bun scripts/benchmark/run.ts --only arbo,monita --warm 60 --measure 120
 ```
 
-| Metric | ARBO v0.1.7 (Blood `0.0.26`, static musl + DNS cache) | Monita v1.4.1 (Rust) |
+| Metric | ARBO v0.1.8 (Blood `0.0.26`, static musl + DNS cache + `Client.Reactor` keep-alive pool) | Monita v1.4.1 (Rust) |
 | --- | ---: | ---: |
-| Linux x86-64 release binary | **7.17 MB** (`7,166,496 B`, static) | 9.38 MB (published) |
-| Docker image size (`inspect`) | **9.01 MB** (`9,010,626 B`) | 9.61 MB (`9,611,442 B`) |
-| Docker unpacked (`export`) | **9.04 MB** (`9,040,384 B`) | 9.63 MB (`9,630,208 B`) |
-| Start to first `/healthz` (median of 5) | 0.699 s | **0.697 s** |
+| Linux x86-64 release binary | **7.40 MB** (`7,402,784 B`, static) | 9.38 MB (published) |
+| Docker image size (`inspect`) | **9.25 MB** (`9,246,914 B`) | 9.61 MB (`9,611,442 B`) |
+| Docker unpacked (`export`) | **9.28 MB** (`9,276,416 B`) | 9.63 MB (`9,630,208 B`) |
+| Start to first `/healthz` (median of 5) | 0.698 s | **0.697 s** |
 | Checks completed per minute (of 500) | 500 (0 failed) | 500 (0 failed) |
-| CPU mean (% of 1 core) | 0.49% (median 0.54%) | **0.32%** (median 0.39%) |
-| Memory median (`docker stats`) | 7.03 MiB (max 7.24 MiB) | **5.18 MiB** (max 5.75 MiB) |
-| Resident memory (`top` RSS) | 12.30 MiB (max 12.41 MiB) | **9.33 MiB** (max 9.46 MiB) |
+| CPU mean (% of 1 core) | 0.40% (median 0.47%) | **0.32%** (median 0.39%) |
+| Memory median (`docker stats`) | 6.72 MiB (max 6.93 MiB) | **5.18 MiB** (max 5.75 MiB) |
+| Resident memory (`top` RSS) | 12.54 MiB (max 12.66 MiB) | **9.33 MiB** (max 9.46 MiB) |
 
 Optimization progression for ARBO under the same 500-monitor workload:
 
@@ -57,7 +57,8 @@ Optimization progression for ARBO under the same 500-monitor workload:
 - Blood `0.0.23` (includes `anomalyco/blood#3975` Argon2id `mmap`/`munmap` fix): `7.65 MiB` median (`17.91 MiB` RSS), `9.34 MB` image (`7.84 MB` static binary)
 - Blood `0.0.25` (`v0.1.5`, interval drift catch-up and pre-gzipped assets): `7.07 MiB` median (`12.49 MiB` RSS, `0.62%` CPU mean), `9.04 MB` image (`7.20 MB` static binary)
 - Blood `0.0.25` + 60 s SipHash DNS cache (`v0.1.6`): `6.93 MiB` median (`12.57 MiB` RSS, `0.51%` CPU mean), `9.08 MB` image (`7.24 MB` static binary)
-- Blood `0.0.26` (`v0.1.7`, shared TLS receive buffer and SQL/codegen improvements): **`7.03 MiB` median (max `7.24 MiB`), `12.30 MiB` RSS (max `12.41 MiB`), `0.49%` CPU mean, `9.01 MB` image (`7.17 MB` static binary)**
+- Blood `0.0.26` (`v0.1.7`, shared TLS receive buffer and SQL/codegen improvements): `7.03 MiB` median (max `7.24 MiB`), `12.30 MiB` RSS (max `12.41 MiB`), `0.49%` CPU mean, `9.01 MB` image (`7.17 MB` static binary)
+- Blood `0.0.26` + `http.Client.Reactor` keep-alive pool (`v0.1.8`): **`6.72 MiB` median (max `6.93 MiB`), `12.54 MiB` RSS (max `12.66 MiB`), `0.40%` CPU mean, `9.25 MB` image (`7.40 MB` static binary)**
 
 ### Idle footprint (`/proc/1/smaps_rollup`)
 
@@ -73,7 +74,7 @@ Freshly started container with zero monitors (measured from `/proc/1/smaps_rollu
 | Virtual memory (`VmSize`) | **17,748 kB** | 32,312 kB |
 | OS threads | **1** | 11 |
 
-A minimal Blood `0.0.25` musl binary (`233 KB`) uses `264 kB` RSS (`20 kB` anon, `4 kB` stack). The gap under 500 active monitors (`6.93 MiB` vs `5.18 MiB`) therefore comes from active working-set allocations and the lack of HTTP keep-alive pooling in `http.ClientFetch` (not Blood's idle runtime baseline).
+A minimal Blood `0.0.25` musl binary (`233 KB`) uses `264 kB` RSS (`20 kB` anon, `4 kB` stack). In `v0.1.8`, enabling `http.Client.Reactor` keep-alive pooling dropped active 500-monitor median memory from `7.03 MiB` to `6.72 MiB` (max `6.93 MiB`) and CPU mean from `0.49%` to `0.40%` (idle threads remain `1`, `VmSize: 17860 kB`, `VmRSS: 8804 kB`); the remaining gap vs Monita `v1.4.1` (`6.72 MiB` vs `5.18 MiB`) comes from active working-set allocations (not Blood's idle runtime baseline).
 
 ### Scheduler micro-benchmark
 
@@ -85,7 +86,7 @@ In-process deterministic test (`sql.sqlite.Memory`, `Prober.Stub`, 500 monitors 
 
 ### Honest notes on current limits
 
-- Memory usage is `7.03 MiB` median (max `7.24 MiB`, `12.30 MiB` RSS) vs Monita `v1.4.1`'s `5.18 MiB` (`9.33 MiB` RSS) under 500 active monitors. Across static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, `PRAGMA cache_size = -1024`, DNS cache, and Blood `0.0.26`, median RAM dropped 76.0% (`29.26 MiB` to `7.03 MiB`), RSS dropped 68.7% (`39.36 MiB` to `12.30 MiB`), CPU mean dropped to `0.49%`, the static binary is 23.6% smaller than Monita `v1.4.1` (`7.17 MB` vs `9.38 MB`), and the Docker image is 6.2% smaller (`9.01 MB` vs `9.61 MB`).
+- Memory usage is `6.72 MiB` median (max `6.93 MiB`, `12.54 MiB` RSS) vs Monita `v1.4.1`'s `5.18 MiB` (`9.33 MiB` RSS) under 500 active monitors. Across static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, `PRAGMA cache_size = -1024`, DNS cache, Blood `0.0.26`, and `http.Client.Reactor` keep-alive pooling, median RAM dropped 77.0% (`29.26 MiB` to `6.72 MiB`), RSS dropped 68.1% (`39.36 MiB` to `12.54 MiB`), CPU mean dropped to `0.40%`, the static binary is 21.1% smaller than Monita `v1.4.1` (`7.40 MB` vs `9.38 MB`), and the Docker image is 3.8% smaller (`9.25 MB` vs `9.61 MB`).
 - Blood `0.0.26` README marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited. Put ARBO behind Caddy or nginx for inbound HTTPS.
 - `pkg/http` client currently dials IPv4 only and speaks TLS 1.3 only without `skip_tls_verify`. `Prober` is isolated behind a Blood service so an audited TLS 1.2 / IPv6 adapter can plug in without changing domain code.
 - `pkg/http` `serve_on_signals` executes scheduler ticks and `/api/v1/probe/work` inline on the single-threaded reactor. Idle ticks are non-blocking and query-free.

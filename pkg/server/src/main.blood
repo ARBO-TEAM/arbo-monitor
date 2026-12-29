@@ -3,7 +3,7 @@ namespace arbo.server
 pub const VERSION: str = arbo.server.state.VERSION
 
 priv const USAGE: str = """
-arbo 0.1.7 - self-hosted uptime, heartbeat, incident and status page server
+arbo 0.1.8 - self-hosted uptime, heartbeat, incident and status page server
 
 Usage:
   arbo [--env-file PATH] serve
@@ -151,7 +151,7 @@ priv fn run_migrate(env_file: Option<str>) -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run_serve(env_file: Option<str>) -> u8 needs { std.sys.Host } {
+priv fn run_serve(env_file: Option<str>) -> u8 needs { std.sys.Host, http.Client } {
     let (cfg, _) = match load_config(env_file) {
         .Ok(pair) => pair,
         .Err(msg) => {
@@ -403,7 +403,28 @@ pub fn main() -> u8 {
             return run_migrate(parsed.env_file)
         }
         if arg == "serve" {
-            return run_serve(parsed.env_file)
+            let dns_key = std.crypto.SipKey.random() catch {
+                _ => {
+                    std.sys.Stdio.eprintln("arbo serve: failed to initialize DNS cache key")
+                    return 1
+                }
+            }
+            let reactor_cfg = http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                max_idle_per_host: 4,
+                max_idle_total: 16,
+                idle_pool_timeout_ms: 75_000,
+            }
+            return provide {
+                std.tasks.PoolTasks,
+                http.DnsLookup,
+                http.HostLookup.CachedWithKey(dns_key, 60_000_000_000u64),
+                std.sys.TlsRoots.Live,
+                http.Client.Reactor(reactor_cfg),
+            } {
+                run_serve(parsed.env_file)
+            }
         }
         if arg == "setup" {
             return run_setup(parsed.env_file, rest.view_of())

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-29
+
+Enables `http.Client.Reactor` HTTP keep-alive connection pooling for `arbo serve`, dropping 500-monitor median memory to `6.72 MiB` and CPU mean to `0.40%`.
+
+### Changed
+
+- Moved outbound HTTP client, DNS cache, TLS roots, and `std.tasks.PoolTasks` provisioning to `main.blood` (`serve` command) using `http.Client.Reactor` (`max_idle_per_host: 4`, `max_idle_total: 16`, `idle_pool_timeout_ms: 75_000`, `allow_http: true`, `allow_private_ips: true`).
+- Added `SharedArboApp` in `pkg/server/src/app.blood` (backed by `std.sync.Shared<std.sync.Mutex<AppState>>`) so `std.tasks.PoolTasks` / `http.Client.Reactor` sees a `Portable + Shareable` layer handle while keeping `ArboApp` for existing tests; extracted shared `register_all_routes` and `handle_request` helpers used by both layers.
+- Under the 500 HTTP monitors / 60 s Docker benchmark vs `v0.1.7`: `docker stats` median dropped from `7.03 MiB` to `6.72 MiB` (max `7.24` to `6.93 MiB`), CPU mean from `0.49%` to `0.40%`, CPU median from `0.54%` to `0.47%`, and start-to-first-`/healthz` median from `0.699 s` to `0.698 s` (`[0.696, 0.7, 0.7, 0.694, 0.698]`, `500` checks/min, `0` failed). Static binary grew from `7.17 MB` (`7,166,496 B`) to `7.40 MB` (`7,402,784 B`), Docker image (`inspect`) from `9.01 MB` (`9,010,626 B`) to `9.25 MB` (`9,246,914 B`), Docker unpacked (`export`) from `9.04 MB` to `9.28 MB` (`9,276,416 B`), and RSS median from `12.30 MiB` to `12.54 MiB` (max `12.66 MiB`). Idle threads stayed `1` (`VmSize: 17860 kB`, `VmRSS: 8804 kB`).
+
 ## [0.1.7] - 2026-12-29
 
 Toolchain upgrade to Blood `0.0.26` (zero code changes needed), shrinking the static binary to `7.17 MB`, Docker image to `9.01 MB`, 500-monitor RSS median to `12.30 MiB`, and CPU mean to `0.49%`.
