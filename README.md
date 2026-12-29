@@ -10,11 +10,11 @@
 
 <p align="center">
   <a href="https://github.com/ARBO-TEAM/arbo-monitor/actions/workflows/ci.yml"><img src="https://github.com/ARBO-TEAM/arbo-monitor/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.25-16171a" alt="Blood 0.0.25" />
+  <img src="https://img.shields.io/badge/Blood-0.0.26-16171a" alt="Blood 0.0.26" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
 </p>
 
-ARBO (`arbo-monitor`) is a single-binary, single-SQLite-file rewrite of [Monita v1.3.0](https://github.com/PT-Perkasa-Pilar-Utama/monita) in Blood `0.0.25`. It keeps the full API and React 19 UI experience rebranded for ARBO while isolating I/O behind Blood services and layers, proving critical state machines with `pkg/verify`, and optimizing scheduler throughput with zero-query idle ticks and micro-batch check commits.
+ARBO (`arbo-monitor`) is a single-binary, single-SQLite-file rewrite of [Monita v1.3.0](https://github.com/PT-Perkasa-Pilar-Utama/monita) in Blood `0.0.26`. It keeps the full API and React 19 UI experience rebranded for ARBO while isolating I/O behind Blood services and layers, proving critical state machines with `pkg/verify`, and optimizing scheduler throughput with zero-query idle ticks and micro-batch check commits.
 
 ## Screenshots
 
@@ -38,16 +38,16 @@ Both tools ran on the same machine under Docker `linux/x86_64`, checking **500 H
 bun scripts/benchmark/run.ts --only arbo,monita --warm 60 --measure 120
 ```
 
-| Metric | ARBO v0.1.6 (Blood `0.0.25`, static musl + DNS cache) | Monita v1.4.1 (Rust) |
+| Metric | ARBO v0.1.7 (Blood `0.0.26`, static musl + DNS cache) | Monita v1.4.1 (Rust) |
 | --- | ---: | ---: |
-| Linux x86-64 release binary | **7.24 MB** (`7,235,488 B`, static) | 9.38 MB (published) |
-| Docker image size (`inspect`) | **9.08 MB** (`9,079,618 B`) | 9.61 MB (`9,611,442 B`) |
-| Docker unpacked (`export`) | **9.11 MB** (`9,108,992 B`) | 9.63 MB (`9,630,208 B`) |
-| Start to first `/healthz` (median of 5) | 0.703 s | **0.697 s** |
+| Linux x86-64 release binary | **7.17 MB** (`7,166,496 B`, static) | 9.38 MB (published) |
+| Docker image size (`inspect`) | **9.01 MB** (`9,010,626 B`) | 9.61 MB (`9,611,442 B`) |
+| Docker unpacked (`export`) | **9.04 MB** (`9,040,384 B`) | 9.63 MB (`9,630,208 B`) |
+| Start to first `/healthz` (median of 5) | 0.699 s | **0.697 s** |
 | Checks completed per minute (of 500) | 500 (0 failed) | 500 (0 failed) |
-| CPU mean (% of 1 core) | 0.51% (median 0.47%) | **0.32%** (median 0.39%) |
-| Memory median (`docker stats`) | 6.93 MiB (max 7.11 MiB) | **5.18 MiB** (max 5.75 MiB) |
-| Resident memory (`top` RSS) | 12.57 MiB (max 12.66 MiB) | **9.33 MiB** (max 9.46 MiB) |
+| CPU mean (% of 1 core) | 0.49% (median 0.54%) | **0.32%** (median 0.39%) |
+| Memory median (`docker stats`) | 7.03 MiB (max 7.24 MiB) | **5.18 MiB** (max 5.75 MiB) |
+| Resident memory (`top` RSS) | 12.30 MiB (max 12.41 MiB) | **9.33 MiB** (max 9.46 MiB) |
 
 Optimization progression for ARBO under the same 500-monitor workload:
 
@@ -56,7 +56,8 @@ Optimization progression for ARBO under the same 500-monitor workload:
 - Static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, `PRAGMA cache_size = -1024` (Blood `0.0.22`): `7.70 MiB` median (`20.07 MiB` RSS), `10.87 MB` image
 - Blood `0.0.23` (includes `anomalyco/blood#3975` Argon2id `mmap`/`munmap` fix): `7.65 MiB` median (`17.91 MiB` RSS), `9.34 MB` image (`7.84 MB` static binary)
 - Blood `0.0.25` (`v0.1.5`, interval drift catch-up and pre-gzipped assets): `7.07 MiB` median (`12.49 MiB` RSS, `0.62%` CPU mean), `9.04 MB` image (`7.20 MB` static binary)
-- Blood `0.0.25` + 60 s SipHash DNS cache (`http.HostLookup.CachedWithKey`): **`6.93 MiB` median (max `7.11 MiB`), `12.57 MiB` RSS (max `12.66 MiB`), `0.51%` CPU mean (median `0.47%`), `9.08 MB` image**
+- Blood `0.0.25` + 60 s SipHash DNS cache (`v0.1.6`): `6.93 MiB` median (`12.57 MiB` RSS, `0.51%` CPU mean), `9.08 MB` image (`7.24 MB` static binary)
+- Blood `0.0.26` (`v0.1.7`, shared TLS receive buffer and SQL/codegen improvements): **`7.03 MiB` median (max `7.24 MiB`), `12.30 MiB` RSS (max `12.41 MiB`), `0.49%` CPU mean, `9.01 MB` image (`7.17 MB` static binary)**
 
 ### Idle footprint (`/proc/1/smaps_rollup`)
 
@@ -84,8 +85,8 @@ In-process deterministic test (`sql.sqlite.Memory`, `Prober.Stub`, 500 monitors 
 
 ### Honest notes on current limits
 
-- Memory usage is `6.93 MiB` median (max `7.11 MiB`, `12.57 MiB` RSS) vs Monita `v1.4.1`'s `5.18 MiB` (`9.33 MiB` RSS) under 500 active monitors. Across static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, `PRAGMA cache_size = -1024`, Blood `0.0.25`, and the 60 s DNS cache, median RAM dropped 76.3% (`29.26 MiB` to `6.93 MiB`), RSS dropped 68.1% (`39.36 MiB` to `12.57 MiB`), CPU median dropped to `0.47%`, the static binary is 22.8% smaller than Monita `v1.4.1` (`7.24 MB` vs `9.38 MB`), and the Docker image is 5.5% smaller (`9.08 MB` vs `9.61 MB`).
-- Blood `0.0.25` README marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited. Put ARBO behind Caddy or nginx for inbound HTTPS.
+- Memory usage is `7.03 MiB` median (max `7.24 MiB`, `12.30 MiB` RSS) vs Monita `v1.4.1`'s `5.18 MiB` (`9.33 MiB` RSS) under 500 active monitors. Across static musl (`--opt z`), `BLOOD_RT_NOCACHE=1`, `PRAGMA cache_size = -1024`, DNS cache, and Blood `0.0.26`, median RAM dropped 76.0% (`29.26 MiB` to `7.03 MiB`), RSS dropped 68.7% (`39.36 MiB` to `12.30 MiB`), CPU mean dropped to `0.49%`, the static binary is 23.6% smaller than Monita `v1.4.1` (`7.17 MB` vs `9.38 MB`), and the Docker image is 6.2% smaller (`9.01 MB` vs `9.61 MB`).
+- Blood `0.0.26` README marks `std.crypto` and `pkg/tls` as pre-alpha and unaudited. Put ARBO behind Caddy or nginx for inbound HTTPS.
 - `pkg/http` client currently dials IPv4 only and speaks TLS 1.3 only without `skip_tls_verify`. `Prober` is isolated behind a Blood service so an audited TLS 1.2 / IPv6 adapter can plug in without changing domain code.
 - `pkg/http` `serve_on_signals` executes scheduler ticks and `/api/v1/probe/work` inline on the single-threaded reactor. Idle ticks are non-blocking and query-free.
 - The `scratch` container image omits the system `ping` binary, so HTTP/TCP/DNS checks run while ICMP `ping` checks return a clear refusal message.
@@ -130,7 +131,7 @@ docker compose run --rm -T arbo admin create --email admin@example.com
 
 ### Build from source
 
-Requirements: Blood `0.0.25`, Clang 16+ / `lld`, and Bun (for `web/dist`).
+Requirements: Blood `0.0.26`, Clang 16+ / `lld`, and Bun (for `web/dist`).
 
 ```sh
 # Frontend

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-29
+
+Toolchain upgrade to Blood `0.0.26` (zero code changes needed), shrinking the static binary to `7.17 MB`, Docker image to `9.01 MB`, 500-monitor RSS median to `12.30 MiB`, and CPU mean to `0.49%`.
+
+### Changed
+
+- Upgraded Blood toolchain pin from `0.0.25` to `0.0.26` in `workspace.blood`, `package.lock`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (verified SHA-256).
+- Brings upstream shared TLS receive buffer for outbound HTTPS (`anomalyco/blood#9915`), SQL bulk-query reuse (`#10071`), tighter enum calling convention (`#10026`), multi-service provide fix (`#10472`), and redacted `std.crypto` JSON/`Show`.
+- Static Linux musl binary shrunk from `7.24 MB` to `7.17 MB` (`7,166,496 B`), Docker image from `9.08 MB` to `9.01 MB` (`9,010,626 B`), 500-monitor RSS median from `12.57 MiB` to `12.30 MiB` (max `12.41 MiB`), CPU mean from `0.51%` to `0.49%`, and start median to `0.699 s`.
+- Kept `ensure_pragmas()` because `anomalyco/blood#2657` and `#3982` remain open.
+
 ## [0.1.6] - 2026-12-28
 
 Adds a 60 s SipHash-keyed DNS cache for outbound checks and documents idle `/proc/1/smaps_rollup` measurements against Monita v1.4.1.
