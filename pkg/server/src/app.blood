@@ -189,7 +189,7 @@ pub fn init_database() -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Er
 }
 
 /// Opens the configured database, binds the HTTP listener, and serves until SIGINT/SIGTERM.
-pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host, http.Client } {
+pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host, http.Client, tls.Tls } {
     let bind_addr = parse_bind_ipv4(config.bind_host)
     // Bind before touching the database so a second instance fails cleanly.
     let listener = std.sys.Net.listen(

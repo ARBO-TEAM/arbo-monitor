@@ -167,7 +167,7 @@ pub fn run_daily_if_due(
     backup_keep: u64,
     now: i64,
     last_day_slot: std.sync.Shared<std.sync.Atomic<i64>>,
-) -> bool needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, arbo.server.storage.BlobStore } fails { sql.Error } {
+) -> bool needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, arbo.server.storage.BlobStore } fails { sql.Error } {
     let today = arbo.core.time.day_start(now)
     let last = arbo.server.state.atomic_get_i64(last_day_slot)
     if today <= last {

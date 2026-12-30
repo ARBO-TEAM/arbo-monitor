@@ -664,14 +664,17 @@ test "scheduler enforces zero-query idle, fair-share, claim-before-probe, missed
         arbo.server.checks.refresh_due_caches(state)?
         assert arbo.server.state.atomic_get_i64(state.next_monitor_at) == now + 300
 
-        let stub_table = arbo.server.checks.probe.StubTable.new(arbo.server.checks.probe.CheckResult {
-            checked_at: now,
-            ok: true,
-            status_code: .Some(200),
-            latency_ms: 15,
-            error: .None,
-            cert_expires_at: .None,
-        })
+        let stub_table = arbo.server.checks.probe.StubTable {
+            fallback: arbo.server.checks.probe.CheckResult {
+                checked_at: now,
+                ok: true,
+                status_code: .Some(200),
+                latency_ms: 15,
+                error: .None,
+                cert_expires_at: .None,
+            },
+            by_monitor: std.Map.new<i64, arbo.server.checks.probe.CheckResult>(),
+        }
 
         // Zero-query idle check enforced by both TickReport and sql.QueryBudget.
         let idle_used = provide { sql.QueryBudget(100), arbo.server.checks.probe.Prober.Stub(stub_table), http.Client.Stub(http.ClientStubConfig.empty()), arbo.server.notify.smtp.Mailer.LogOnly } {
@@ -685,7 +688,7 @@ test "scheduler enforces zero-query idle, fair-share, claim-before-probe, missed
 
         // Fair-share and claim-before-probe check with check_concurrency = 10 when all 500 become due.
         let _ = sql"UPDATE monitors SET next_check_at = $now".exec()?
-        arbo.server.settings.set("check_concurrency", 10)?
+        arbo.server.settings.set_raw("check_concurrency", "10")?
         arbo.server.checks.refresh_due_caches(state)?
         let fair_trace = c_new_trace_slot()
         defer std.sync.Shared.release_mutex<OrderTrace>(move fair_trace)
@@ -727,7 +730,7 @@ test "scheduler enforces zero-query idle, fair-share, claim-before-probe, missed
         // 500-monitor micro-benchmark with check_concurrency = 500 and micro-batch commits (<= 16 per tx).
         let _ = sql"DELETE FROM check_results".exec()?
         let _ = sql"UPDATE monitors SET next_check_at = $now".exec()?
-        arbo.server.settings.set("check_concurrency", 500)?
+        arbo.server.settings.set_raw("check_concurrency", "500")?
         arbo.server.checks.refresh_due_caches(state)?
         let bench_trace = c_new_trace_slot()
         defer std.sync.Shared.release_mutex<OrderTrace>(move bench_trace)

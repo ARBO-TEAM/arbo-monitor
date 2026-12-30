@@ -73,7 +73,7 @@ pub fn get_or(key: str, default: i64) -> i64 needs { sql.Db } {
 }
 
 /// Returns all UI-exposed runtime limit settings in display order.
-pub fn all() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error, Error } {
+priv fn all() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error, Error } {
     let specs = arbo.core.config.setting_keys()
     let out: Vec<(str, i64)> = Vec.with_capacity(specs.len())
     for i in 0..specs.len() {
@@ -85,7 +85,7 @@ pub fn all() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error, Error } {
 }
 
 /// Validates and stores a known runtime limit setting.
-pub fn set(key: str, value: i64) needs { sql.Db } fails { sql.Error, Error } {
+priv fn set(key: str, value: i64) needs { sql.Db } fails { sql.Error, Error } {
     let .Some(max) = arbo.core.config.max_for_setting(key) else {
         fail Error.UnknownKey { key: key.clone() }
     }
@@ -125,7 +125,7 @@ pub fn utc_offset() -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 /// Persists the UTC offset when valid; returns `false` without writing otherwise.
-pub fn set_utc_offset(min: i64) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn set_utc_offset(min: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if !valid_offset(min) {
         return false
     }

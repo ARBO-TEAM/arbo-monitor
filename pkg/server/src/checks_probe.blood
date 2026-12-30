@@ -1,7 +1,7 @@
 namespace arbo.server.checks.probe
 
 /// User-Agent sent on outgoing ARBO HTTP uptime checks.
-pub const USER_AGENT: str = "ARBO/0.1.8 (uptime check)"
+pub const USER_AGENT: str = "ARBO/0.1.9 (uptime check)"
 
 /// Failure message recorded when a monitor's referenced secret no longer exists.
 pub const SECRET_GONE: str = "The secret this monitor signs in with was deleted, so pick another one in Edit."
@@ -65,7 +65,7 @@ pub struct StubTable {
 }
 
 /// Creates a stub table that returns `fallback` for monitors without an explicit override.
-pub fn StubTable.new(fallback: CheckResult) -> StubTable {
+priv fn StubTable.new(fallback: CheckResult) -> StubTable {
     StubTable {
         fallback: fallback.clone(),
         by_monitor: std.Map.new<i64, CheckResult>(),

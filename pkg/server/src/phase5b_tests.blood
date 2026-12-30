@@ -41,6 +41,21 @@ priv fn p5b_config() -> arbo.core.config.Config {
     }
 }
 
+priv fn p5b_pending_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND failed_at IS NULL".scalar_opt<i64>()? ?? 0
+}
+
+priv fn p5b_record_check(
+    monitor: arbo.server.checks.Monitor,
+    result: arbo.server.checks.probe.CheckResult,
+    base_url: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = arbo.server.checks.record_check_batch(
+        [arbo.server.checks.CheckCommit { monitor: monitor.clone(), result: result.clone() }],
+        base_url,
+    )?
+}
+
 priv fn p5b_sip_key() -> std.crypto.SipKey {
     let bytes: [u8; 16] = [9, 1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9, 7, 9, 8]
     std.crypto.SipKey.from_bytes(bytes)
@@ -400,9 +415,9 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
             assert false
             return
         }
-        arbo.server.checks.record_check(mon, p5b_check_res(t0 + 10, false, .Some("HTTP 503"), .None), P5B_BASE)?
+        p5b_record_check(mon, p5b_check_res(t0 + 10, false, .Some("HTTP 503"), .None), P5B_BASE)?
         assert sql"SELECT count(*) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()? == 1
-        assert arbo.server.notify.pending_count()? == 1
+        assert p5b_pending_count()? == 1
 
         // Cert warning fires once per expires_at without opening a second incident.
         let .Some(mon2) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
@@ -410,42 +425,42 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
             return
         }
         let exp = t0 + 10 * 86_400
-        arbo.server.checks.record_check(mon2, p5b_check_res(t0 + 20, true, .None, .Some(exp)), P5B_BASE)?
+        p5b_record_check(mon2, p5b_check_res(t0 + 20, true, .None, .Some(exp)), P5B_BASE)?
         let .Some(mon3) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
             assert false
             return
         }
-        arbo.server.checks.record_check(mon3, p5b_check_res(t0 + 30, true, .None, .Some(exp)), P5B_BASE)?
+        p5b_record_check(mon3, p5b_check_res(t0 + 30, true, .None, .Some(exp)), P5B_BASE)?
         assert sql"SELECT count(*) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()? == 1
         // 1 opened + 1 resolved (recovery) + 1 cert warning (deduped on repeat) = 3.
-        assert arbo.server.notify.pending_count()? == 3
+        assert p5b_pending_count()? == 3
 
         // Hand resolve, reclassify, delete_monitor, record_ping, sweep_missed hooks all queue alerts.
         let .Some(mon4) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
             assert false
             return
         }
-        arbo.server.checks.record_check(mon4, p5b_check_res(t0 + 40, false, .Some("timeout"), .None), P5B_BASE)?
+        p5b_record_check(mon4, p5b_check_res(t0 + 40, false, .Some("timeout"), .None), P5B_BASE)?
         let inc2 = sql"SELECT max(id) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()?
         assert arbo.server.incidents.post_update(p.id, inc2, "resolved", "fixed manually", .User { id: admin.id }, t0 + 50, P5B_BASE)?
-        assert arbo.server.notify.pending_count()? == 5
+        assert p5b_pending_count()? == 5
 
         let .Some(mon5) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
             assert false
             return
         }
-        arbo.server.checks.record_check(mon5, p5b_check_res(t0 + 60, false, .Some("502"), .None), P5B_BASE)?
+        p5b_record_check(mon5, p5b_check_res(t0 + 60, false, .Some("502"), .None), P5B_BASE)?
         let inc3 = sql"SELECT max(id) FROM incidents WHERE project_id = ${p.id}".scalar<i64>()?
         assert arbo.server.incidents.reclassify(p.id, inc3, .Planned, admin.email, .User { id: admin.id }, t0 + 70, P5B_BASE)?
-        assert arbo.server.notify.pending_count()? == 7
+        assert p5b_pending_count()? == 7
 
         let .Some(mon6) = arbo.server.checks.find_monitor(p.id, mon_id)? else {
             assert false
             return
         }
-        arbo.server.checks.record_check(mon6, p5b_check_res(t0 + 80, false, .Some("500"), .None), P5B_BASE)?
+        p5b_record_check(mon6, p5b_check_res(t0 + 80, false, .Some("500"), .None), P5B_BASE)?
         assert arbo.server.checks.delete_monitor(p.id, mon_id, t0 + 90, P5B_BASE)?
-        assert arbo.server.notify.pending_count()? == 9
+        assert p5b_pending_count()? == 9
 
         let hb_in = arbo.server.checks.input.HeartbeatInput.defaults()
         hb_in.name = "Nightly"
@@ -459,9 +474,12 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
             assert false
             return
         }
-        let lim = arbo.core.rate_limit.Limiter.with_key(p5b_sip_key())
-        let .Admitted { admitted } = arbo.server.checks.admit_ping(
-            mut lim,
+        let lim = std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(
+            arbo.core.rate_limit.Limiter.with_key(p5b_sip_key()),
+        )
+        defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move lim)
+        let .Admitted { admitted } = arbo.server.checks.admit_ping_shared(
+            lim,
             arbo.server.checks.Ping { token: hb.token, kind: .Fail, source_ip: .None },
             t0 + 100,
         )? else {
@@ -469,7 +487,7 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
             return
         }
         assert arbo.server.checks.record_ping(admitted, .Some("disk full"), t0 + 100, P5B_BASE)?
-        assert arbo.server.notify.pending_count()? == 10
+        assert p5b_pending_count()? == 10
 
         let hb_in2 = arbo.server.checks.input.HeartbeatInput.defaults()
         hb_in2.name = "Backup"
@@ -481,7 +499,7 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
         }
         let _ = sql"UPDATE heartbeats SET deadline_at = ${t0 + 105} WHERE id = $hb2_id".exec()?
         assert arbo.server.checks.sweep_missed(t0 + 110, P5B_BASE)? == 2
-        assert arbo.server.notify.pending_count()? == 11
+        assert p5b_pending_count()? == 11
 
         // 120s lease test on claim_due_tx.
         let lease_rows = sql.tx_write(|mut tx: sql.Tx| -> Vec<arbo.server.outbox.Row> {
@@ -505,14 +523,17 @@ test "atomic incident alerts, cert warnings, all hooks, outbox lease/backoff/cle
             assert sent_n == 11
             let captured = arbo.server.notify.smtp.Mailer.sent_emails()
             assert captured.len() == 11
-            assert arbo.server.notify.pending_count()? == 0
+            assert p5b_pending_count()? == 0
             assert arbo.server.state.atomic_get_i64(state.next_outbox_at) == std.i64.MAX
             let left_body = sql"SELECT count(*) FROM outbox WHERE body <> ''".scalar<i64>()?
             assert left_body == 0
         }
 
         // Idle scheduler tick runs 0 SQLite queries once outbox is empty.
-        let idle_table = arbo.server.checks.probe.StubTable.new(p5b_check_res(t0, true, .None, .None))
+        let idle_table = arbo.server.checks.probe.StubTable {
+            fallback: p5b_check_res(t0, true, .None, .None),
+            by_monitor: std.Map.new<i64, arbo.server.checks.probe.CheckResult>(),
+        }
         let idle_used = provide {
             sql.QueryBudget(100),
             arbo.server.checks.probe.Prober.Stub(idle_table),

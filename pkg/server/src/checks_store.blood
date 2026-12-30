@@ -470,11 +470,6 @@ pub fn min_next_heartbeat_at() -> Option<i64> needs { sql.Db } fails { sql.Error
     sql"SELECT min(deadline_at) FROM heartbeats WHERE paused_at IS NULL AND deadline_at IS NOT NULL".scalar_opt<i64>()?
 }
 
-/// Read-only probe answering whether any unpaused monitor is due at or before `at`.
-pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT EXISTS (SELECT 1 FROM monitors WHERE next_check_at <= $at AND paused_at IS NULL)".scalar<i64>()? == 1
-}
-
 /// Selects up to `limit` due monitors in one SQL read using `arbo.core.scheduler_pick`
 /// for fair-share ordering across projects without N+1 row lookups or window CTEs.
 pub fn due(at: i64, limit: u64) -> Vec<RawMonitorRow> needs { sql.Db } fails { sql.Error } {
@@ -957,30 +952,6 @@ pub fn pin_ids(
             ORDER BY p.pinned_at, p.heartbeat_id LIMIT $limit
         """.query_as<RawIdRow>()?
     }
-    let out: Vec<i64> = Vec.with_capacity(rows.len())
-    for i in 0..rows.len() {
-        out.push(rows[i].id)
-    }
-    out
-}
-
-/// Lists paused (or all) monitor and heartbeat ids inside `project_id`.
-pub fn paused_monitor_ids(project_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
-        SELECT id FROM monitors WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
-    """.query_as<RawIdRow>()?
-    let out: Vec<i64> = Vec.with_capacity(rows.len())
-    for i in 0..rows.len() {
-        out.push(rows[i].id)
-    }
-    out
-}
-
-/// Lists paused heartbeat ids inside `project_id`.
-pub fn paused_heartbeat_ids(project_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
-        SELECT id FROM heartbeats WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
-    """.query_as<RawIdRow>()?
     let out: Vec<i64> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
         out.push(rows[i].id)

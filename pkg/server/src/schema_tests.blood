@@ -20,7 +20,7 @@ priv struct FkViolationRow {
 }
 
 test "apply_init creates all 40 tables, 26 indexes, and 2 triggers idempotently" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let applied_first = apply_init()?
         assert applied_first == 1
         let applied_second = apply_init()?
@@ -41,7 +41,7 @@ test "apply_init creates all 40 tables, 26 indexes, and 2 triggers idempotently"
 }
 
 test "check_slots_add and ping_slots_add triggers populate slots accurately" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = apply_init()?
 
         let user_id = sql"INSERT INTO users (email, role) VALUES (${"owner@example.com"}, ${"super_admin"}) RETURNING id".scalar<i64>()?
@@ -77,7 +77,7 @@ test "check_slots_add and ping_slots_add triggers populate slots accurately" {
 }
 
 test "CHECK and FOREIGN KEY constraints are enforced" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = apply_init()?
 
         let bad_role = try sql"INSERT INTO users (email, role) VALUES (${"bad@example.com"}, ${"invalid_role"})".exec()

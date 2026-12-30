@@ -591,7 +591,7 @@ priv enum Conn {
     Tls { stream: tls.io.Stream }
 }
 
-priv fn conn_close(move conn: Conn) needs { std.sys.Net } {
+priv fn conn_close(move conn: Conn) needs { std.sys.Net, tls.Tls } {
     match move conn {
         .Plain { fd } => { std.sys.Net.close(move fd) ?? () }
         .Tls { stream } => {
@@ -614,7 +614,7 @@ priv fn tls_handshake_blocking(
     move fd: std.os.Fd,
     host: str,
     timeout_ms: u64,
-) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     // Blood's `pkg/tls` is TLS 1.3 only and always validates against `TrustStore.system()`
     // (no TLS 1.2 fallback and no certificate-skip toggle).
     std.sys.Net.set_nonblocking(fd, true) catch {
@@ -648,7 +648,9 @@ priv fn tls_handshake_blocking(
         sig_schemes: [],
     }
     let start = now_ms()
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_timestamp(), start, timeout_ms)
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_timestamp(), start, timeout_ms) catch {
+        err => fail smtp_err("TLS 1.3 handshake failed to start: $err"),
+    }
     loop (cur: tls.io.Handshake = hs) {
         let now = now_ms()
         let step: Result<tls.io.Drive, tls.io.HandshakeError> = try {
@@ -669,7 +671,7 @@ priv fn tls_handshake_blocking(
     }
 }
 
-priv fn conn_write_all(move conn: Conn, data: str, deadline_ms: u64) -> Conn needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn conn_write_all(move conn: Conn, data: str, deadline_ms: u64) -> Conn needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
     let bytes = std.bytes.of_str(data)
     match move conn {
         .Plain { fd } => {
@@ -743,7 +745,7 @@ priv fn conn_write_all(move conn: Conn, data: str, deadline_ms: u64) -> Conn nee
     }
 }
 
-priv fn conn_read_reply(move conn: Conn, deadline_ms: u64) -> (Conn, Reply) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn conn_read_reply(move conn: Conn, deadline_ms: u64) -> (Conn, Reply) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
     let buf = std.bytes.Bytes.with_capacity(1024)
     loop (cur: Conn = conn) {
         if buf.len() > MAX_REPLY_BYTES {
@@ -814,7 +816,7 @@ priv fn smtp_cmd(
     want2: u16,
     step: str,
     deadline_ms: u64,
-) -> (Conn, Reply) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+) -> (Conn, Reply) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
     let c1 = conn_write_all(move conn, "$cmd\r\n", deadline_ms)?
     let (c2, reply) = conn_read_reply(move c1, deadline_ms)?
     if reply.code != want1 && reply.code != want2 {
@@ -837,7 +839,7 @@ priv fn smtp_auth(
     user: str,
     password: str,
     deadline_ms: u64,
-) -> Conn needs { std.sys.Net, std.sys.Clock } fails { Error } {
+) -> Conn needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
     if ehlo_supports(ehlo_text, "PLAIN") || !ehlo_supports(ehlo_text, "LOGIN") {
         let token = encode_auth_plain(user, password)
         let (c1, _) = smtp_cmd(move conn, "AUTH PLAIN $token", 235, 235, "AUTH PLAIN", deadline_ms)?
@@ -854,7 +856,7 @@ priv fn smtp_auth(
 priv fn open_smtp(
     m: arbo.core.config.MailSettings,
     deadline_ms: u64,
-) -> (Conn, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> (Conn, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if m.skip_verify && m.security != "none" {
         fail smtp_err("skip_verify is not supported by Blood's pkg/tls verifier; install a trusted certificate or choose security \"none\" on a private relay")
     }
@@ -893,7 +895,7 @@ priv fn open_smtp(
     (c4, caps_text)
 }
 
-priv fn quit_smtp(move conn: Conn, deadline_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+priv fn quit_smtp(move conn: Conn, deadline_ms: u64) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let written: Result<Conn, Error> = try {
         .Ok(conn_write_all(move conn, "QUIT\r\n", deadline_ms)?)
     } catch {
@@ -908,7 +910,7 @@ priv fn quit_smtp(move conn: Conn, deadline_ms: u64) needs { std.sys.Net, std.sy
 /// Connects, negotiates TLS/STARTTLS if configured, and authenticates without sending mail.
 pub fn test_connection_live(
     m: arbo.core.config.MailSettings,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if parse_mailbox(m.from) is .None {
         fail smtp_err("invalid sender mailbox")
     }
@@ -921,7 +923,7 @@ pub fn test_connection_live(
 pub fn send_live(
     m: arbo.core.config.MailSettings,
     email: SentEmail,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let .Some(from_addr) = bare_address(m.from) else {
         fail smtp_err("invalid sender mailbox")
     }
@@ -951,7 +953,7 @@ pub fn send_live(
 ///
 /// Note on Blood `pkg/tls`: `pkg/tls` supports TLS 1.3 only (no TLS 1.2 fallback) and always
 /// verifies certificates against the system trust store (no insecure skip-verify toggle).
-pub layer Mailer.SmtpLive: Mailer needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Mailer.SmtpLive: Mailer needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     fn send(email: SentEmail, target: Option<arbo.core.config.MailSettings>) fails { Error } {
         match target {
             .Some(m) => send_live(m, email)?,

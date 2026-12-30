@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-30
+
+Toolchain upgrade to Blood `0.0.27` with explicit `tls.Tls` and `std.sys.Random` capabilities, `bsqlite` SQLite `3.55.0` optimizations, and `-87` lines of `unwired_export` cleanup.
+
+### Changed
+
+- Upgraded Blood toolchain pin from `0.0.26` to `0.0.27` in `workspace.blood`, `package.lock`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (verified SHA-256).
+- Added `source: .Blood` to root `Grant` entries in `workspace.blood` and added `.Random` capability to `sql.sqlite` / `bsqlite` in `workspace.blood` and `pkg/server/package.blood`.
+- Migrated `arbo serve`, `arbo probe`, and `notify_smtp.blood` to Blood `0.0.27`'s explicit `tls.Tls` capability (root-scoped `tls.Unaudited`, fallible `tls.io.Handshake.client`) and threaded `std.sys.Random` through `backup.blood`, `checks_scheduler.blood`, and test suites.
+- Resolved all 22 `unwired_export` lint findings (16 initial + 6 transitive) without loosening `blood-lint.json` by narrowing helpers to `priv fn`, deleting dead test-only wrappers, and extracting X.509 certificate tests into `pkg/server/src/checks_cert_tests.blood` (`154/154` tests passing; `blood lint` exits `0` with 2 `unused_needs` advice entries on `backup.blood:verify_integrity`).
+- Static Linux musl binary is `7.42 MB` (`7,420,032 B`, `+17 KB` vs `v0.1.8`, build time improved from `107.3 s` to `93.3 s`), Docker image is `9.26 MB` (`9,264,162 B`), idle `Threads: 1` (`VmRSS: 9036 kB`). Under 500 HTTP monitors / 60 s, non-THP steady state measured `6.32–7.23 MiB` (`12.20–12.87 MiB` RSS, `RssAnon 6,480 kB`, `RssFile 6,392 kB`, `0.42–0.43%` CPU mean, WAL `27.5%` smaller in parallel compare: `2.56 MB` vs `3.53 MB`); runs hit by WSL2 `transparent_hugepage=[always]` 2 MiB collapses measured `11.29 MiB` median (`16.54 MiB` RSS, `0.706 s` start).
+- Kept `ensure_pragmas()` because `anomalyco/blood#2657` and `#3982` remain open.
+
 ## [0.1.8] - 2026-12-29
 
 Enables `http.Client.Reactor` HTTP keep-alive connection pooling for `arbo serve`, dropping 500-monitor median memory to `6.72 MiB` and CPU mean to `0.40%`.

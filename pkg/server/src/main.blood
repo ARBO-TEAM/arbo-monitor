@@ -3,7 +3,7 @@ namespace arbo.server
 pub const VERSION: str = arbo.server.state.VERSION
 
 priv const USAGE: str = """
-arbo 0.1.8 - self-hosted uptime, heartbeat, incident and status page server
+arbo 0.1.9 - self-hosted uptime, heartbeat, incident and status page server
 
 Usage:
   arbo [--env-file PATH] serve
@@ -151,7 +151,7 @@ priv fn run_migrate(env_file: Option<str>) -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run_serve(env_file: Option<str>) -> u8 needs { std.sys.Host, http.Client } {
+priv fn run_serve(env_file: Option<str>) -> u8 needs { std.sys.Host, http.Client, tls.Tls } {
     let (cfg, _) = match load_config(env_file) {
         .Ok(pair) => pair,
         .Err(msg) => {
@@ -421,6 +421,7 @@ pub fn main() -> u8 {
                 http.DnsLookup,
                 http.HostLookup.CachedWithKey(dns_key, 60_000_000_000u64),
                 std.sys.TlsRoots.Live,
+                tls.Unaudited,
                 http.Client.Reactor(reactor_cfg),
             } {
                 run_serve(parsed.env_file)

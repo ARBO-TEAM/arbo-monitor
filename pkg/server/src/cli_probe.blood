@@ -5,7 +5,7 @@ pub const MAX_CONCURRENCY: u16 = 50
 /// Default probe concurrency when `--concurrency` is omitted.
 pub const DEFAULT_CONCURRENCY: u16 = 10
 
-priv const USER_AGENT: str = "ARBO-probe/0.1.8"
+priv const USER_AGENT: str = "ARBO-probe/0.1.9"
 priv const REQUEST_TIMEOUT_MS: u64 = 30_000
 priv const BACKOFF_S: u64 = 5
 priv const IDLE_SLEEP_S: u64 = 1
@@ -405,6 +405,7 @@ pub fn run(config: Config) -> u8 needs { std.sys.Host } {
     provide {
         http.DnsLookup,
         std.sys.TlsRoots.Live,
+        tls.Unaudited,
         http.ClientFetch(fetch_cfg),
         arbo.server.checks.probe.Prober.Live,
     } {

@@ -39,6 +39,17 @@ priv fn p6_config() -> arbo.core.config.Config {
     }
 }
 
+priv fn p6_record_check(
+    monitor: arbo.server.checks.Monitor,
+    result: arbo.server.checks.probe.CheckResult,
+    base_url: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = arbo.server.checks.record_check_batch(
+        [arbo.server.checks.CheckCommit { monitor: monitor.clone(), result: result.clone() }],
+        base_url,
+    )?
+}
+
 priv fn p6_sip_key() -> std.crypto.SipKey {
     let bytes: [u8; 16] = [6, 1, 6, 2, 6, 3, 6, 4, 6, 5, 6, 6, 6, 7, 6, 8]
     std.crypto.SipKey.from_bytes(bytes)
@@ -373,12 +384,12 @@ test "public status HTTP: SEC-21 redaction, tab switches, offer_indonesian, upti
                 return
             }
             let _ = sql"UPDATE monitors SET created_at = ${prev_day - 86_400} WHERE id = $pub_mon_id".exec()?
-            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 10, true, .None), P6_BASE)?
-            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 100, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
-            arbo.server.checks.record_check(pub_mon, p6_check_res(prev_day + 3700, true, .None), P6_BASE)?
+            p6_record_check(pub_mon, p6_check_res(prev_day + 10, true, .None), P6_BASE)?
+            p6_record_check(pub_mon, p6_check_res(prev_day + 100, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
+            p6_record_check(pub_mon, p6_check_res(prev_day + 3700, true, .None), P6_BASE)?
 
             // Open an auto incident now (so it shows in open incidents) and post a TL update.
-            arbo.server.checks.record_check(pub_mon, p6_check_res(t0 - 10, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
+            p6_record_check(pub_mon, p6_check_res(t0 - 10, false, .Some("dial tcp 10.9.8.7:5432 refused")), P6_BASE)?
             let open_list = arbo.server.incidents.list(project.id, .Some(true), .None, .None)?
             assert open_list.len() == 1
             let auto_id = open_list[0].id

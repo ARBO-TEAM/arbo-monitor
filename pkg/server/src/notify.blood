@@ -187,11 +187,6 @@ pub fn email_health(since: i64) -> arbo.server.outbox.EmailHealth needs { sql.Db
     arbo.server.outbox.email_health(since)?
 }
 
-/// Pending outbox row count for `/healthz`.
-pub fn pending_count() -> i64 needs { sql.Db } fails { sql.Error } {
-    arbo.server.outbox.pending_count()?
-}
-
 /// True when any pending outbox row is due at or before `at`.
 pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
     arbo.server.outbox.any_due(at)?

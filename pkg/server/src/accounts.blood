@@ -710,7 +710,7 @@ pub fn invite(
 }
 
 /// Creates a TL account and queues its invite email.
-pub fn invite_tl(
+priv fn invite_tl(
     base_url: str,
     email_raw: str,
     now: i64,
@@ -834,16 +834,22 @@ pub fn active_email(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Er
 }
 
 /// Returns whether `user_id` is an active tech lead.
-pub fn is_active_tl(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    arbo.server.accounts.store.active_tl_email(user_id)? is .Some(_)
+priv fn is_active_tl(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT email FROM users
+        WHERE id = $user_id AND role = ${"tl"} AND disabled_at IS NULL
+    """.scalar_opt<str>()? is .Some(_)
 }
 
 /// Returns whether `user_id` may own projects (active TL or active super admin).
-pub fn can_own_projects(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if arbo.server.accounts.store.active_tl_email(user_id)? is .Some(_) {
+priv fn can_own_projects(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if is_active_tl(user_id)? {
         return true
     }
-    arbo.server.accounts.store.is_active_super_admin(user_id)?
+    sql"""
+        SELECT count(*) FROM users
+        WHERE id = $user_id AND role = ${"super_admin"} AND disabled_at IS NULL
+    """.scalar<i64>()? == 1
 }
 
 /// Deletes up to `limit` expired rows each from sessions, invites, challenges, and pending 2FA secrets.

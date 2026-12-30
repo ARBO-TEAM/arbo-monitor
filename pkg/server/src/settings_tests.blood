@@ -1,7 +1,7 @@
 namespace arbo.server.settings
 
 test "seed_defaults populates Monita defaults idempotently" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = arbo.server.schema.apply_init()?
         seed_defaults()?
         seed_defaults()?
@@ -21,7 +21,7 @@ test "seed_defaults populates Monita defaults idempotently" {
 }
 
 test "get, get_or, set validate keys and bounds" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = arbo.server.schema.apply_init()?
         seed_defaults()?
 
@@ -129,7 +129,7 @@ test "get, get_or, set validate keys and bounds" {
 }
 
 test "get_raw and set_raw upsert cleanly" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = arbo.server.schema.apply_init()?
         assert get_raw("last_rollup_day")? == .None
         set_raw("last_rollup_day", "2026-12-23")?
@@ -140,7 +140,7 @@ test "get_raw and set_raw upsert cleanly" {
 }
 
 test "utc_offset validates range and quarter-hour steps" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = arbo.server.schema.apply_init()?
         assert utc_offset()? == 0
         assert set_utc_offset(420)?
@@ -157,7 +157,7 @@ test "utc_offset validates range and quarter-hour steps" {
 }
 
 test "MailSettings round-trips through JSON and clears on None" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = arbo.server.schema.apply_init()?
         assert mail()? == .None
 

@@ -39,6 +39,17 @@ priv fn p5_config() -> arbo.core.config.Config {
     }
 }
 
+priv fn p5_record_check(
+    monitor: arbo.server.checks.Monitor,
+    result: arbo.server.checks.probe.CheckResult,
+    base_url: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = arbo.server.checks.record_check_batch(
+        [arbo.server.checks.CheckCommit { monitor: monitor.clone(), result: result.clone() }],
+        base_url,
+    )?
+}
+
 priv fn p5_sip_key() -> std.crypto.SipKey {
     let bytes: [u8; 16] = [5, 1, 5, 2, 5, 3, 5, 4, 5, 5, 5, 6, 5, 7, 5, 8]
     std.crypto.SipKey.from_bytes(bytes)
@@ -354,8 +365,8 @@ test "maintenance CRUD, validation, state edits, cap 20, in_window, and monitor 
             assert false
             return
         }
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 10, false, .Some("HTTP 502")), P5_BASE)?
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 20, false, .Some("HTTP 502")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 10, false, .Some("HTTP 502")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 20, false, .Some("HTTP 502")), P5_BASE)?
         assert sql"SELECT count(*) FROM check_results WHERE monitor_id = $m1 AND in_window = 1".scalar<i64>()? == 2
         assert arbo.server.incidents.open_count(p.id)? == 0
         assert sql"SELECT fail_streak FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m1".scalar<i64>()? == 2
@@ -381,7 +392,7 @@ test "maintenance CRUD, validation, state edits, cap 20, in_window, and monitor 
         })
         assert edit_ended_refused
 
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 40, false, .Some("HTTP 503")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 40, false, .Some("HTTP 503")), P5_BASE)?
         assert arbo.server.incidents.open_count(p.id)? == 1
         assert sql"SELECT count(*) FROM check_results WHERE monitor_id = $m1 AND in_window = 0".scalar<i64>()? == 1
 
@@ -444,8 +455,11 @@ test "heartbeat fail and miss held in maintenance window then open with held cau
             items: ["heartbeat:$hb_fail_id", "heartbeat:$hb_miss_id"],
         }, t0)?
 
-        let limiter = arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([3u8; 16]))
-        let adm = arbo.server.checks.admit_ping(mut limiter, arbo.server.checks.Ping {
+        let limiter = std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(
+            arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([3u8; 16])),
+        )
+        defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move limiter)
+        let adm = arbo.server.checks.admit_ping_shared(limiter, arbo.server.checks.Ping {
             token: hb_fail.token.clone(),
             kind: .Fail,
             source_ip: .Some("127.0.0.1"),
@@ -520,14 +534,14 @@ test "incidents engine caps, hand resolve rearm, reclassify, exclusions, rollup,
             return
         }
 
-        arbo.server.checks.record_check(mon, p5_check_res(t0, false, .Some("timeout")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0, false, .Some("timeout")), P5_BASE)?
         assert arbo.server.incidents.open_count(p.id)? == 0
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 60, false, .Some("timeout")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 60, false, .Some("timeout")), P5_BASE)?
         assert arbo.server.incidents.open_count(p.id)? == 1
 
         let open_auto = arbo.server.incidents.list(p.id, .Some(true), .None, .None)?
         let inc1 = open_auto[0].id
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 660, true, .None), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 660, true, .None), P5_BASE)?
         assert arbo.server.incidents.open_count(p.id)? == 0
 
         let spans_before = arbo.server.incidents.history_spans(
@@ -569,7 +583,7 @@ test "incidents engine caps, hand resolve rearm, reclassify, exclusions, rollup,
         assert restored.0.excluded is .None
         assert restored.0.resolved_at is .Some(_)
 
-        arbo.server.checks.record_check(mon_q, p5_check_res(t0 + 100, false, .Some("refused")), P5_BASE)?
+        p5_record_check(mon_q, p5_check_res(t0 + 100, false, .Some("refused")), P5_BASE)?
         assert arbo.server.incidents.open_count(p_quiet.id)? == 0
         let (down_ids, issue_ids) = arbo.server.incidents.troubled_projects()?
         assert down_ids.len() == 1 && down_ids[0] == p_quiet.id
@@ -688,14 +702,14 @@ test "incidents engine caps, hand resolve rearm, reclassify, exclusions, rollup,
         })
         assert manual_full
 
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 910, false, .Some("500")), P5_BASE)?
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 920, false, .Some("500")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 910, false, .Some("500")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 920, false, .Some("500")), P5_BASE)?
         assert arbo.server.checks.set_paused(p.id, .Monitor, m_id, true, t0 + 930)?
         assert sql"SELECT count(*) FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m_id".scalar<i64>()? == 0
 
         assert arbo.server.checks.set_paused(p.id, .Monitor, m_id, false, t0 + 940)?
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 950, false, .Some("502")), P5_BASE)?
-        arbo.server.checks.record_check(mon, p5_check_res(t0 + 960, false, .Some("502")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 950, false, .Some("502")), P5_BASE)?
+        p5_record_check(mon, p5_check_res(t0 + 960, false, .Some("502")), P5_BASE)?
         let del_ev = sql.tx_write(|mut tx: sql.Tx| -> Option<arbo.server.incidents.Event> {
             arbo.server.incidents.source_deleted_tx(mut tx, mon.source(), t0 + 970)?
         })?
@@ -703,7 +717,7 @@ test "incidents engine caps, hand resolve rearm, reclassify, exclusions, rollup,
 
         let (del_down, _) = arbo.server.incidents.troubled_projects()?
         assert del_down.is_empty()
-        arbo.server.checks.record_check(mon_q, p5_check_res(t0 + 980, false, .Some("down")), P5_BASE)?
+        p5_record_check(mon_q, p5_check_res(t0 + 980, false, .Some("down")), P5_BASE)?
         arbo.server.projects.delete(p_quiet, "QuietProj")?
         assert sql"SELECT count(*) FROM incident_sources WHERE source_kind = ${"monitor"} AND source_id = $m_quiet_id".scalar<i64>()? == 0
     }
@@ -806,7 +820,7 @@ test "Phase 5A HTTP routes, project filters, tab_counts, and api_v1 scoped RBAC"
                 assert false
                 return
             }
-            arbo.server.checks.record_check(mon_row, p5_check_res(t0, false, .Some("500")), P5_BASE)?
+            p5_record_check(mon_row, p5_check_res(t0, false, .Some("500")), P5_BASE)?
 
             let down_list = p5_body(http.Call.execute(p5_ui_req(.Get, "/api/ui/projects?state=down", admin, "")?)?)?
             assert down_list.contains("\"slug\":\"$slug1\"")

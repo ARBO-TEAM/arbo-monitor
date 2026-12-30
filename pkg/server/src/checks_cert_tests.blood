@@ -1,0 +1,82 @@
+namespace arbo.server.checks.cert
+
+priv fn push_der_len(mut out: Vec<u8>, len: u64) {
+    if len < 0x80 {
+        out.push(len.to_u8())
+    } else if len <= 0xff {
+        out.push(0x81)
+        out.push(len.to_u8())
+    } else {
+        out.push(0x82)
+        out.push(((len >> 8) & 0xff).to_u8())
+        out.push((len & 0xff).to_u8())
+    }
+}
+
+priv fn der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(body.len() + 4)
+    out.push(tag)
+    push_der_len(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+priv fn make_test_cert_der(not_after_tag: u8, not_after_bytes: [u8]) -> Vec<u8> {
+    let version = der_tlv(0xa0, der_tlv(0x02, [0x02]).view_of())
+    let serial = der_tlv(0x02, [0x01])
+    let sig_alg = der_tlv(0x30, [0x05, 0x00])
+    let issuer = der_tlv(0x30, [])
+    let not_before = der_tlv(0x17, std.bytes.of_str("260101000000Z").view_of())
+    let not_after = der_tlv(not_after_tag, not_after_bytes)
+    let val_body: Vec<u8> = []
+    val_body.push_bytes(not_before.view_of())
+    val_body.push_bytes(not_after.view_of())
+    let validity = der_tlv(0x30, val_body.view_of())
+    let tbs_body: Vec<u8> = []
+    tbs_body.push_bytes(version.view_of())
+    tbs_body.push_bytes(serial.view_of())
+    tbs_body.push_bytes(sig_alg.view_of())
+    tbs_body.push_bytes(issuer.view_of())
+    tbs_body.push_bytes(validity.view_of())
+    let tbs = der_tlv(0x30, tbs_body.view_of())
+    der_tlv(0x30, tbs.view_of())
+}
+
+test "cert not_after extracts UTCTime and GeneralizedTime from minimal DER" {
+    let utc_der = make_test_cert_der(
+        TAG_UTC_TIME,
+        std.bytes.of_str("261120043048Z").view_of(),
+    )
+    assert not_after(utc_der.view_of()) == .Some(1_795_149_048)
+
+    let gen_der = make_test_cert_der(
+        TAG_GENERALIZED_TIME,
+        std.bytes.of_str("20590829043048Z").view_of(),
+    )
+    assert not_after(gen_der.view_of()) == .Some(2_829_357_048)
+
+    assert not_after([]) == .None
+    assert not_after(utc_der.view_of()[0..12]) == .None
+    assert not_after([0x30, 0x84, 0xff, 0xff, 0xff, 0xff]) == .None
+
+    assert parse_time(
+        TAG_UTC_TIME,
+        std.bytes.of_str("261320043048Z").view_of(),
+    ) == .None
+    assert parse_time(
+        TAG_UTC_TIME,
+        [0x32, 0x36, 0x31, 0x31, 0x32, 0x30, 0x30, 0x34, 0x33, 0x30, 0xc3, 0xa9, 0x5a],
+    ) == .None
+    assert parse_time(
+        TAG_GENERALIZED_TIME,
+        std.bytes.of_str("261120043048Z").view_of(),
+    ) == .None
+    assert parse_time(
+        TAG_UTC_TIME,
+        std.bytes.of_str("491231235959Z").view_of(),
+    ) == .Some(2_524_607_999)
+    assert parse_time(
+        TAG_UTC_TIME,
+        std.bytes.of_str("500101000000Z").view_of(),
+    ) == .Some(-631_152_000)
+}

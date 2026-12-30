@@ -164,11 +164,6 @@ pub fn queue_telegram_tx(
     queue_tx(mut tx, "telegram", chat_id, .None, body, at)?
 }
 
-/// Outbox rows not yet sent or permanently failed, retries included.
-pub fn pending_count() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM outbox WHERE sent_at IS NULL AND failed_at IS NULL".scalar_opt<i64>()? ?? 0
-}
-
 /// True when at least one pending outbox row is due at or before `at`.
 pub fn any_due(at: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let flag = sql"""

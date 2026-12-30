@@ -39,6 +39,17 @@ priv layer P8FixedClock: std.sys.Clock {
     }
 }
 
+priv fn p8_record_check(
+    monitor: arbo.server.checks.Monitor,
+    result: arbo.server.checks.probe.CheckResult,
+    base_url: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = arbo.server.checks.record_check_batch(
+        [arbo.server.checks.CheckCommit { monitor: monitor.clone(), result: result.clone() }],
+        base_url,
+    )?
+}
+
 priv fn p8_config() -> arbo.core.config.Config {
     arbo.core.config.Config {
         env: .Test,
@@ -474,7 +485,7 @@ test "locations enforce cap 10, al_ 9-char prefix, stale open_claims reset, quor
             t_stale,
         )?
         assert stored_ok == 1 && skipped_ok == 0
-        arbo.server.checks.record_check(mon, p8_make_fail(t_stale, "Local 500"), P8_BASE)?
+        p8_record_check(mon, p8_make_fail(t_stale, "Local 500"), P8_BASE)?
         assert arbo.server.incidents.open_count(pid)? == 0
 
         // Claim again, post remote fail, then local fail -> 2 of 2 failed opens outage!
@@ -486,7 +497,7 @@ test "locations enforce cap 10, al_ 9-char prefix, stale open_claims reset, quor
             t_stale + 60,
         )?
         assert stored_f == 1
-        arbo.server.checks.record_check(mon, p8_make_fail(t_stale + 60, "Local 500"), P8_BASE)?
+        p8_record_check(mon, p8_make_fail(t_stale + 60, "Local 500"), P8_BASE)?
         assert arbo.server.incidents.open_count(pid)? == 1
 
         // Stale remote location (> 2*60 + 30 = 150s old) auto-degrades quorum to 1 even if remote was OK.
@@ -497,11 +508,11 @@ test "locations enforce cap 10, al_ 9-char prefix, stale open_claims reset, quor
             [arbo.server.checks.locations.Reported { monitor_id: mid, ok: true, status_code: .Some(200u16), latency_ms: 20, error: .None }],
             t_stale + 120,
         )?
-        arbo.server.checks.record_check(mon, p8_make_ok(t_stale + 120), P8_BASE)?
+        p8_record_check(mon, p8_make_ok(t_stale + 120), P8_BASE)?
         assert arbo.server.incidents.open_count(pid)? == 0
 
         let t_later = t_stale + 400
-        arbo.server.checks.record_check(mon, p8_make_fail(t_later, "Solo local fail"), P8_BASE)?
+        p8_record_check(mon, p8_make_fail(t_later, "Solo local fail"), P8_BASE)?
         assert arbo.server.incidents.open_count(pid)? == 1
 
         // Deleting a monitor before probe posts results skips it cleanly.

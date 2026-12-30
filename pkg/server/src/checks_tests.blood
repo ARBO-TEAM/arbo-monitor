@@ -24,46 +24,13 @@ priv fn repeat_str(count: u64, unit: str) -> str {
     out
 }
 
-priv fn push_der_len(mut out: Vec<u8>, len: u64) {
-    if len < 0x80 {
-        out.push(len.to_u8())
-    } else if len <= 0xff {
-        out.push(0x81)
-        out.push(len.to_u8())
-    } else {
-        out.push(0x82)
-        out.push(((len >> 8) & 0xff).to_u8())
-        out.push((len & 0xff).to_u8())
+priv fn field_error_for(errors: [arbo.server.checks.input.FieldError], field: str) -> Option<str> {
+    for i in 0..errors.len() {
+        if errors[i].field == field {
+            return .Some(errors[i].message.clone())
+        }
     }
-}
-
-priv fn der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity_u8(body.len() + 4)
-    out.push(tag)
-    push_der_len(mut out, body.len())
-    out.push_bytes(body)
-    out
-}
-
-priv fn make_test_cert_der(not_after_tag: u8, not_after_bytes: [u8]) -> Vec<u8> {
-    let version = der_tlv(0xa0, der_tlv(0x02, [0x02]).view_of())
-    let serial = der_tlv(0x02, [0x01])
-    let sig_alg = der_tlv(0x30, [0x05, 0x00])
-    let issuer = der_tlv(0x30, [])
-    let not_before = der_tlv(0x17, std.bytes.of_str("260101000000Z").view_of())
-    let not_after = der_tlv(not_after_tag, not_after_bytes)
-    let val_body: Vec<u8> = []
-    val_body.push_bytes(not_before.view_of())
-    val_body.push_bytes(not_after.view_of())
-    let validity = der_tlv(0x30, val_body.view_of())
-    let tbs_body: Vec<u8> = []
-    tbs_body.push_bytes(version.view_of())
-    tbs_body.push_bytes(serial.view_of())
-    tbs_body.push_bytes(sig_alg.view_of())
-    tbs_body.push_bytes(issuer.view_of())
-    tbs_body.push_bytes(validity.view_of())
-    let tbs = der_tlv(0x30, tbs_body.view_of())
-    der_tlv(0x30, tbs.view_of())
+    .None
 }
 
 priv fn eval_cause(chunks: [Vec<u8>]) -> Option<str> {
@@ -169,44 +136,7 @@ test "cause cuts at 1 KiB on UTF-8 boundary, skips split whitespace, and handles
     assert eval_cause([invalid]) == .Some("\u{fffd}ab")
 }
 
-test "cert parses minimal DER UTCTime and GeneralizedTime and checks warning_due edges" {
-    let utc_der = make_test_cert_der(
-        arbo.server.checks.cert.TAG_UTC_TIME,
-        std.bytes.of_str("261120043048Z").view_of(),
-    )
-    assert arbo.server.checks.cert.not_after(utc_der.view_of()) == .Some(1_795_149_048)
-
-    let gen_der = make_test_cert_der(
-        arbo.server.checks.cert.TAG_GENERALIZED_TIME,
-        std.bytes.of_str("20590829043048Z").view_of(),
-    )
-    assert arbo.server.checks.cert.not_after(gen_der.view_of()) == .Some(2_829_357_048)
-
-    assert arbo.server.checks.cert.not_after([]) == .None
-    assert arbo.server.checks.cert.not_after(utc_der.view_of()[0..12]) == .None
-    assert arbo.server.checks.cert.not_after([0x30, 0x84, 0xff, 0xff, 0xff, 0xff]) == .None
-
-    assert arbo.server.checks.cert.parse_time(
-        arbo.server.checks.cert.TAG_UTC_TIME,
-        std.bytes.of_str("261320043048Z").view_of(),
-    ) == .None
-    assert arbo.server.checks.cert.parse_time(
-        arbo.server.checks.cert.TAG_UTC_TIME,
-        [0x32, 0x36, 0x31, 0x31, 0x32, 0x30, 0x30, 0x34, 0x33, 0x30, 0xc3, 0xa9, 0x5a],
-    ) == .None
-    assert arbo.server.checks.cert.parse_time(
-        arbo.server.checks.cert.TAG_GENERALIZED_TIME,
-        std.bytes.of_str("261120043048Z").view_of(),
-    ) == .None
-    assert arbo.server.checks.cert.parse_time(
-        arbo.server.checks.cert.TAG_UTC_TIME,
-        std.bytes.of_str("491231235959Z").view_of(),
-    ) == .Some(2_524_607_999)
-    assert arbo.server.checks.cert.parse_time(
-        arbo.server.checks.cert.TAG_UTC_TIME,
-        std.bytes.of_str("500101000000Z").view_of(),
-    ) == .Some(-631_152_000)
-
+test "cert warning_due checks edges" {
     let day: i64 = 86_400
     let expires = 100 * day
     assert !arbo.server.checks.cert.warning_due(expires, 0, .None, .None)
@@ -277,8 +207,6 @@ test "input validators check headers, status codes, redirects, targets, and form
     assert !arbo.server.checks.input.same_server(http_a, http_b)
     assert !arbo.server.checks.input.same_server(http_a_8080, http_a_8081)
     assert !arbo.server.checks.input.same_server(http_a_8080, https_a)
-    assert arbo.server.checks.input.same_host(http_a_8080, http_a_8080)
-    assert !arbo.server.checks.input.same_host(http_a_8080, http_a_8081)
 
     let valid_mon = make_monitor_input("API", "https://api.example.test/health")
     assert valid_mon.validate().is_empty()
@@ -288,10 +216,10 @@ test "input validators check headers, status codes, redirects, targets, and form
     bad_mon.method = "GET"
     bad_mon.body = .Some("hello")
     let errs = bad_mon.validate()
-    assert arbo.server.checks.input.field_error_for(errs.view_of(), "name") is .Some(_)
-    assert arbo.server.checks.input.field_error_for(errs.view_of(), "url") is .Some(_)
-    assert arbo.server.checks.input.field_error_for(errs.view_of(), "body") is .Some(_)
-    assert arbo.server.checks.input.field_error_for(errs.view_of(), "cert_warn_days") is .Some(_)
+    assert field_error_for(errs.view_of(), "name") is .Some(_)
+    assert field_error_for(errs.view_of(), "url") is .Some(_)
+    assert field_error_for(errs.view_of(), "body") is .Some(_)
+    assert field_error_for(errs.view_of(), "cert_warn_days") is .Some(_)
 
     let tcp_dirty = make_monitor_input("DB", "  db.internal:5432  ")
     tcp_dirty.kind = "tcp"
@@ -437,20 +365,23 @@ test "heartbeats CRUD, cap 100, admit_ping buckets, record_ping deadline, and sw
         }
         assert hb.deadline_at == .Some(1120)
 
-        let limiter = arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([7u8; 16]))
-        let unk = admit_ping(mut limiter, Ping { token: "nope", kind: .Ok, source_ip: .None }, 1010)?
+        let limiter = std.sync.Shared.new_mutex<arbo.core.rate_limit.Limiter>(
+            arbo.core.rate_limit.Limiter.with_key(std.crypto.SipKey.from_bytes([7u8; 16])),
+        )
+        defer std.sync.Shared.release_mutex<arbo.core.rate_limit.Limiter>(move limiter)
+        let unk = admit_ping_shared(limiter, Ping { token: "nope", kind: .Ok, source_ip: .None }, 1010)?
         assert unk is .UnknownToken
 
-        let ok1 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .Some("127.0.0.1") }, 1010)?
+        let ok1 = admit_ping_shared(limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .Some("127.0.0.1") }, 1010)?
         let .Admitted { admitted: adm_ok } = ok1 else {
             assert false
             return
         }
-        let ok2 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1010)?
+        let ok2 = admit_ping_shared(limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1010)?
         assert ok2 is .Limited { .. }
 
         // Fail ping uses separate `pingfail:` bucket so it passes in the same second.
-        let fail1 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Fail, source_ip: .Some("127.0.0.1") }, 1010)?
+        let fail1 = admit_ping_shared(limiter, Ping { token: hb.token.clone(), kind: .Fail, source_ip: .Some("127.0.0.1") }, 1010)?
         let .Admitted { admitted: adm_fail } = fail1 else {
             assert false
             return
@@ -475,7 +406,7 @@ test "heartbeats CRUD, cap 100, admit_ping buckets, record_ping deadline, and sw
 
         // Paused heartbeat keeps ping without altering last_ping_at's incident hook.
         assert set_paused(p.id, .Heartbeat, hb_id, true, 1020)?
-        let ok3 = admit_ping(mut limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1025)?
+        let ok3 = admit_ping_shared(limiter, Ping { token: hb.token.clone(), kind: .Ok, source_ip: .None }, 1025)?
         let .Admitted { admitted: adm_paused } = ok3 else {
             assert false
             return
@@ -553,7 +484,10 @@ test "Prober.Stub run_check reads secrets, handles SECRET_GONE, micro-batches co
         error: .None,
         cert_expires_at: .Some(9_999_999),
     }
-    let table = arbo.server.checks.probe.StubTable.new(fallback)
+    let table = arbo.server.checks.probe.StubTable {
+        fallback,
+        by_monitor: std.Map.new<i64, arbo.server.checks.probe.CheckResult>(),
+    }
 
     provide { std.sys.Clock.Fixed, SeqRandom, sql.sqlite.Memory, arbo.server.checks.probe.Prober.Stub(table) } {
         let _ = arbo.server.app.init_database()?
@@ -693,7 +627,7 @@ test "Prober.Stub run_check reads secrets, handles SECRET_GONE, micro-batches co
             let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 12 WHERE id = $f3")?
             let _ = tx.exec(sql"UPDATE monitors SET next_check_at = 13 WHERE id = $f4")?
         })?
-        assert arbo.server.checks.store.any_due(15)?
+        assert sql"SELECT EXISTS (SELECT 1 FROM monitors WHERE next_check_at <= 15 AND paused_at IS NULL)".scalar<i64>()? == 1
         let picked = arbo.server.checks.store.due(15, 2)?
         assert picked.len() == 2
         assert picked[0].project_id == p1.id

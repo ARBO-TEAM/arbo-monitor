@@ -81,16 +81,6 @@ pub struct FieldError {
     pub message: str
 }
 
-/// Returns the first error message recorded for `field`, if any.
-pub fn field_error_for(errors: [FieldError], field: str) -> Option<str> {
-    for i in 0..errors.len() {
-        if errors[i].field == field {
-            return .Some(errors[i].message.clone())
-        }
-    }
-    .None
-}
-
 /// Validated monitor form input mirroring Monita `MonitorInput`.
 @derive(Eq, Show)
 pub struct MonitorInput {
@@ -476,11 +466,6 @@ pub fn same_server(from: http.Url, to: http.Url) -> bool {
         return true
     }
     from.scheme is .Http && to.scheme is .Https && from.port == 80 && to.port == 443
-}
-
-/// True when `answered` matches `monitored`'s host and effective port regardless of scheme.
-pub fn same_host(monitored: http.Url, answered: http.Url) -> bool {
-    monitored.host == answered.host && monitored.port == answered.port
 }
 
 priv fn push_err(mut out: Vec<FieldError>, field: str, message: str) {

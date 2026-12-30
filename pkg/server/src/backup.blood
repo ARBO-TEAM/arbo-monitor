@@ -182,7 +182,7 @@ priv fn copy_stream_atomic(src_path: str, dst_path: str) needs { std.sys.Fs } fa
     }
 }
 
-priv fn verify_integrity(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn verify_integrity(path: str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let check_res: Result<str, sql.Error> = try {
         provide { sql.sqlite.Open(path, .{}) } {
             .Ok(sql.sqlite.Sqlite.pragma_str("integrity_check")?)
@@ -235,7 +235,7 @@ priv fn run_core(
     dir: str,
     keep: u64,
     now: i64,
-) -> Outcome needs { sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> Outcome needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let ck = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) catch {
         err => fail .Sql { message: "WAL checkpoint failed before backup: $err" },
     }
@@ -304,7 +304,7 @@ pub fn run_detailed(
     backup_dir: Option<str>,
     keep: u64,
     now: i64,
-) -> Option<Outcome> needs { sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> Option<Outcome> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(raw_dir) = backup_dir else {
         return .None
     }
@@ -320,19 +320,3 @@ pub fn run_detailed(
     .Some(run_core(clean_db, dir, effective_keep, now)?)
 }
 
-/// Writes a verified `arbo-YYYYMMDD.db` snapshot and prunes older files past `keep`.
-/// Fails explicitly if backup creation, verification, or pruning fails.
-pub fn run(
-    db_path: str,
-    backup_dir: Option<str>,
-    keep: u64,
-    now: i64,
-) -> Option<str> needs { sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let .Some(out) = run_detailed(db_path, backup_dir, keep, now)? else {
-        return .None
-    }
-    if out.prune_error is .Some(msg) {
-        fail .Io { message: msg }
-    }
-    .Some(out.path)
-}

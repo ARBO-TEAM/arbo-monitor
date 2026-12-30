@@ -73,7 +73,7 @@ priv fn parse_digits(b: [u8], start: u64, count: u64) -> Option<i64> {
 
 /// Parses a DER `UTCTime` (`YYMMDDHHMMSSZ`, years 1950 to 2049) or `GeneralizedTime`
 /// (`YYYYMMDDHHMMSSZ`) value slice into Unix seconds.
-pub fn parse_time(tag: u8, bytes: [u8]) -> Option<i64> {
+priv fn parse_time(tag: u8, bytes: [u8]) -> Option<i64> {
     let len = bytes.len()
     if len == 0 {
         return .None
@@ -117,7 +117,7 @@ pub fn parse_time(tag: u8, bytes: [u8]) -> Option<i64> {
 
 /// Extracts `tbsCertificate.validity.notAfter` in Unix seconds from a DER-encoded X.509
 /// certificate, returning `None` for malformed or truncated DER.
-pub fn not_after(der: [u8]) -> Option<i64> {
+priv fn not_after(der: [u8]) -> Option<i64> {
     let cert = tlv(der, 0, der.len())?
     if cert.tag != TAG_SEQUENCE {
         return .None

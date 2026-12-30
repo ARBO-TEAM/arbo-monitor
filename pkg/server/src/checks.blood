@@ -661,28 +661,6 @@ priv fn ping_rate_limit_for(heartbeat_id: i64, kind: PingKind) -> (str, u32) nee
     (bucket, clamped)
 }
 
-/// Validates a ping's token and applies separate `ping:` and `pingfail:` per-second rate limits.
-pub fn admit_ping(
-    mut limiter: arbo.core.rate_limit.Limiter,
-    ping: Ping,
-    now: i64,
-) -> Admission needs { sql.Db } fails { sql.Error } {
-    let .Some(hb) = arbo.server.checks.store.find_heartbeat_by_token(ping.token)? else {
-        return .UnknownToken
-    }
-    let (bucket, clamped) = ping_rate_limit_for(hb.id, ping.kind)
-    match limiter.hit(bucket, clamped, 1, now) {
-        .Allow => .Admitted {
-            admitted: Admitted {
-                token: hb.token,
-                kind: ping.kind,
-                source_ip: ping.source_ip.clone(),
-            },
-        },
-        .Deny { retry_after_s } => .Limited { retry_after_s },
-    }
-}
-
 /// Same as `admit_ping`, locking a shared limiter only for the in-memory token bucket check.
 pub fn admit_ping_shared(
     limiter: view std.sync.Shared<std.sync.Mutex<arbo.core.rate_limit.Limiter>>,
@@ -844,16 +822,25 @@ pub fn set_paused(
     })?
 }
 
+@derive(Copy, sql.Row)
+priv struct PausedIdRow {
+    id: i64
+}
+
 /// Lists all paused `(SourceKind, id)` pairs in `project_id`.
-pub fn paused_keys(project_id: i64) -> Vec<(arbo.core.incidents.SourceKind, i64)> needs { sql.Db } fails { sql.Error } {
-    let mons = arbo.server.checks.store.paused_monitor_ids(project_id)?
-    let hbs = arbo.server.checks.store.paused_heartbeat_ids(project_id)?
+priv fn paused_keys(project_id: i64) -> Vec<(arbo.core.incidents.SourceKind, i64)> needs { sql.Db } fails { sql.Error } {
+    let mons = sql"""
+        SELECT id FROM monitors WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
+    """.query_as<PausedIdRow>()?
+    let hbs = sql"""
+        SELECT id FROM heartbeats WHERE project_id = $project_id AND paused_at IS NOT NULL ORDER BY id
+    """.query_as<PausedIdRow>()?
     let out: Vec<(arbo.core.incidents.SourceKind, i64)> = Vec.with_capacity(mons.len() + hbs.len())
     for i in 0..mons.len() {
-        out.push((.Monitor, mons[i]))
+        out.push((.Monitor, mons[i].id))
     }
     for i in 0..hbs.len() {
-        out.push((.Heartbeat, hbs[i]))
+        out.push((.Heartbeat, hbs[i].id))
     }
     out
 }
@@ -1066,15 +1053,6 @@ pub fn record_check_batch(items: [CheckCommit], base_url: str) -> u64 needs { sq
         }
         written
     })?
-}
-
-/// Stores one check result for `monitor` inside a single write transaction.
-pub fn record_check(
-    monitor: Monitor,
-    result: arbo.server.checks.probe.CheckResult,
-    base_url: str,
-) needs { sql.Db } fails { sql.Error } {
-    let _ = record_check_batch([CheckCommit { monitor: monitor.clone(), result: result.clone() }], base_url)?
 }
 
 /// Deletes `daily_summaries` for every monitor and heartbeat in `project_id` inside `tx`
