@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.11] - 2027-01-01
+
+Tunes SQLite page/statement caches and `http.Client.Reactor` buffers to cut active 500-monitor `top` RSS by `10.1%` (`12.05` -> `10.83 MiB`) and `docker stats` median memory by `6.9%` (`6.79` -> `6.32 MiB`) with zero extra binary size.
+
+### Changed
+
+- Lowered `PRAGMA cache_size` in `ensure_pragmas()` (`pkg/server/src/app.blood`) from `-1024` (1 MiB) to `-256` (256 KiB), matching the ~667 KB 500-monitor SQLite database footprint.
+- Lowered `sql.sqlite.Open` `stmt_cache` in `pkg/server/src/app.blood` from the default LRU cap of `64` to `16`.
+- Tuned `http.ClientReactorConfig` in `pkg/server/src/main.blood`: `read_chunk_bytes: 4_096` (from `16_384`), `max_idle_per_host: 2` (from `4`), and `max_idle_total: 4` (from `16`).
+- Under 500 HTTP monitors / 60 s (`--warm 60 --measure 120`): `docker stats` median dropped from `6.79 MiB` to `6.32 MiB` (max `7.62 MiB`), `top` RSS median from `12.05 MiB` to `10.83 MiB` (max `10.87 MiB`), CPU median from `0.52%` to `0.45%` (mean `0.48%`), and start median stayed `0.699 s` (`500` checks/min, `0` failed, binary `6.69 MB`, image `8.54 MB`).
+
 ## [0.1.10] - 2027-01-01
 
 Toolchain upgrade from Blood `0.0.27` to `0.0.30` (zero code changes needed), shrinking the static binary by `9.8%` to `6.69 MB`, Docker image to `8.54 MB`, idle RSS by `12.6%` to `7,896 kB` (below Monita `v1.4.1`), and active 500-monitor RSS to a new low of `12.05 MiB`.

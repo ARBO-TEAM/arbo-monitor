@@ -65,7 +65,7 @@ test "healthz reports ok, pending outbox count, and 503 when scheduler lags" {
             assert b0.db == "ok"
             assert b0.scheduler_lag_s == 0
             assert b0.outbox_pending == .Some(0)
-            assert b0.version == "0.1.10"
+            assert b0.version == "0.1.11"
             assert r0.header("vary") == .Some("accept-encoding")
             assert r0.header("x-content-type-options") == .Some("nosniff")
             assert r0.header("referrer-policy") == .Some("same-origin")
@@ -129,7 +129,7 @@ test "ensure_pragmas restores durability and cache_size after writer replacement
                 ensure_pragmas()?
                 assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
                 assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
-                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -1024
+                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -256
 
                 std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 26, space: 0 })
                 let errs = 0i64
@@ -146,7 +146,7 @@ test "ensure_pragmas restores durability and cache_size after writer replacement
                 ensure_pragmas()?
                 assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
                 assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
-                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -1024
+                assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -256
             }
         }
     }

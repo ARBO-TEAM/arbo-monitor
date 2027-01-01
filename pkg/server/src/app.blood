@@ -177,7 +177,7 @@ pub layer SharedArboApp(
 pub fn ensure_pragmas() needs { sql.sqlite.Sqlite } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
-    sql.sqlite.Sqlite.pragma_exec("cache_size = -1024")?
+    sql.sqlite.Sqlite.pragma_exec("cache_size = -256")?
 }
 
 /// Ensures SQLite durability pragmas, runs forward migrations, and seeds default settings.
@@ -219,7 +219,7 @@ pub fn serve(config: arbo.core.config.Config) -> u8 needs { std.sys.Host, http.C
     }
 
     let db_res: Result<u8, sql.Error> = try {
-        provide { sql.sqlite.Open(config.db_path, .{}) } {
+        provide { sql.sqlite.Open(config.db_path, stmt_cache: .Lru { cap: 16u64 }) } {
             let _ = init_database()?
             let static_dir_env: Option<str> = match std.sys.Env.var("ARBO_STATIC_DIR") {
                 .Some(v) => {

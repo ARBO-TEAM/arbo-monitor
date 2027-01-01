@@ -3,7 +3,7 @@ namespace arbo.server
 pub const VERSION: str = arbo.server.state.VERSION
 
 priv const USAGE: str = """
-arbo 0.1.10 - self-hosted uptime, heartbeat, incident and status page server
+arbo 0.1.11 - self-hosted uptime, heartbeat, incident and status page server
 
 Usage:
   arbo [--env-file PATH] serve
@@ -412,9 +412,10 @@ pub fn main() -> u8 {
             let reactor_cfg = http.ClientReactorConfig {
                 allow_http: true,
                 allow_private_ips: true,
-                max_idle_per_host: 4,
-                max_idle_total: 16,
+                max_idle_per_host: 2,
+                max_idle_total: 4,
                 idle_pool_timeout_ms: 75_000,
+                read_chunk_bytes: 4_096,
             }
             return provide {
                 std.tasks.PoolTasks,
