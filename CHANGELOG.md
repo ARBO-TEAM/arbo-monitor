@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.10] - 2027-01-01
+
+Toolchain upgrade from Blood `0.0.27` to `0.0.30` (zero code changes needed), shrinking the static binary by `9.8%` to `6.69 MB`, Docker image to `8.54 MB`, idle RSS by `12.6%` to `7,896 kB` (below Monita `v1.4.1`), and active 500-monitor RSS to a new low of `12.05 MiB`.
+
+### Changed
+
+- Upgraded Blood toolchain pin from `0.0.27` to `0.0.30` in `workspace.blood`, `package.lock`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (verified SHA-256).
+- Brings Blood `0.0.28`–`0.0.30` improvements including LLVM `-Oz` shared string-append/SSO-pack helpers, cold `optsize` placement, zero-copy first HTTP response chunk, pooled TLS 1.3 retry survival, in-place WAL append refresh, skipped redundant shared-WAL checkpoint syncs, IPv6 dialing in `pkg/http` (`fetch`/`ClientFetch`/`HttpStream`), `sql.sqlite` writer-reopen recovery, and `trim_heap` cache flushing.
+- Static Linux musl binary shrunk from `7.42 MB` (`7,420,032 B`) to `6.69 MB` (`6,693,120 B`, `-28.6%` vs Monita `v1.4.1`'s `9.38 MB`).
+- Docker image (`inspect`) shrunk from `9.26 MB` (`9,264,162 B`) to `8.54 MB` (`8,537,250 B`, `-11.2%` vs Monita `v1.4.1`'s `9.61 MB`); unpacked (`export`) `8.57 MB` (`8,566,784 B`).
+- Idle `VmRSS` dropped from `9,036 kB` to `7,896 kB` (`RssAnon: 2,660 kB`, `RssFile: 5,236 kB`, `VmSize: 17,136 kB`, `1` thread), `724 kB` (`8.4%`) lower than Monita `v1.4.1`'s `8,620 kB`.
+- Under 500 HTTP monitors / 60 s (`--warm 60 --measure 120`): `docker stats` median `6.79 MiB` (max `7.01 MiB`), `top` RSS median `12.05 MiB` (max `12.15 MiB`, new low), CPU mean `0.42%` (median `0.52%`), start median `0.699 s` (`500` checks/min, `0` failed).
+- Kept `ensure_pragmas()` because `anomalyco/blood#2657` and `#3982` remain open.
+
 ## [0.1.9] - 2026-12-30
 
 Toolchain upgrade to Blood `0.0.27` with explicit `tls.Tls` and `std.sys.Random` capabilities, `bsqlite` SQLite `3.55.0` optimizations, and `-87` lines of `unwired_export` cleanup.

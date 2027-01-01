@@ -9,9 +9,9 @@ RUN bun run build \
     && find /src/web/dist/assets -name '*.br' -delete
 
 FROM debian:bookworm-slim AS builder
-ARG BLOOD_VERSION=0.0.27
+ARG BLOOD_VERSION=0.0.30
 ARG BLOOD_URL=https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz
-ARG BLOOD_SHA256=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+ARG BLOOD_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
